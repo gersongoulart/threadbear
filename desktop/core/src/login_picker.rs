@@ -235,10 +235,10 @@ pub fn unpin_target(
 /// What Auto says under its name in the list.
 pub const AUTO_HELP: &str = "The pool picks, and moves on when one runs out";
 
-/// The closed line, in two parts: "Login: Auto" and "(acme for now)" for a
+/// The closed line, in two parts: "Login: Auto" and "(Claude alex for now)" for a
 /// thread in a pool, the second only when its login is one of the pool's;
 /// "Login: gmail" and nothing for one pinned to a pooled login; or
-/// "Login: cannstudios" and "(not in a pool)" when pinned to an unpooled login.
+/// "Login: Claude mike" and "(not in a pool)" when pinned to an unpooled login.
 pub fn login_line(
     account_id: &str,
     accounts: &[Account],
@@ -438,7 +438,10 @@ mod tests {
         };
         assert_eq!(
             login_line("claude-main", &accounts, Some(&pool)),
-            ("Login: Auto".to_owned(), Some("(acme for now)".to_owned()))
+            (
+                "Login: Auto".to_owned(),
+                Some("(Claude alex@acme.io for now)".to_owned())
+            )
         );
         let other = Pool {
             account_ids: vec!["claude-1".into()],
@@ -455,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             login_line("claude-1", &accounts, None),
-            ("Login: globex".to_owned(), None)
+            ("Login: Claude alex@globex.io".to_owned(), None)
         );
     }
 
@@ -502,7 +505,12 @@ mod tests {
         let rows = pool_login_rows(&pool, &accounts, Some("claude"), None, &now());
         assert_eq!(
             rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
-            ["Auto", "acme", "globex", "initech"]
+            [
+                "Auto",
+                "Claude alex@acme.io",
+                "Claude alex@globex.io",
+                "Claude alex@initech.io"
+            ]
         );
         assert!(
             rows[0].is_selected && rows.iter().skip(1).all(|r| !r.is_selected),
@@ -544,7 +552,7 @@ mod tests {
                 .filter(|r| r.is_selected)
                 .map(|r| r.title.as_str())
                 .collect::<Vec<_>>(),
-            ["globex"]
+            ["Claude alex@globex.io"]
         );
         // Pinned to a login the pool hasn't got: listed first, ticked.
         let outside = pool_login_rows(&pool, &accounts, None, Some("claude-9"), &now());
@@ -554,7 +562,7 @@ mod tests {
                 outside[1].is_selected,
                 outside[1].room_words()
             ),
-            ("umbrella", true, None)
+            ("Claude alex@umbrella.io", true, None)
         );
         // In another pool: nothing here ticked.
         assert!(
@@ -568,9 +576,9 @@ mod tests {
                 &rows[..2]
             ),
             [
-                "--- Login: Auto (acme for now)",
+                "--- Login: Auto (Claude alex@acme.io for now)",
                 &format!("[x] Auto - {AUTO_HELP}"),
-                "[ ] acme - 5h 19% · week 61%"
+                "[ ] Claude alex@acme.io - 5h 19% · week 61%"
             ]
         );
     }
@@ -824,7 +832,7 @@ mod tests {
         assert_eq!(
             login_line_for("claude-solo", &accounts, None, true),
             (
-                "Login: cannstudios".to_owned(),
+                "Login: Claude mike@cannstudios.co".to_owned(),
                 Some("(not in a pool)".to_owned())
             )
         );
@@ -838,7 +846,7 @@ mod tests {
         );
         assert_eq!(
             rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
-            vec!["cannstudios", "studio"]
+            vec!["Claude mike@cannstudios.co", "Claude mike@studio.io"]
         );
         assert!(rows.iter().all(|r| r.id.is_some()), "no Auto row");
         assert!(!rows[0].is_selected && rows[1].is_selected);

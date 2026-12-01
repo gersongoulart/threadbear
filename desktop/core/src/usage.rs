@@ -4114,7 +4114,7 @@ mod tests {
         );
         assert_eq!(login_colour("claude-2", &l.accounts, false), Some(0xEB6834));
         assert_eq!(login_colour("nobody", &l.accounts, false), None);
-        assert_eq!(login_label("claude-main", &l.accounts), "alex");
+        assert_eq!(login_label("claude-main", &l.accounts), "Claude alex");
         assert_eq!(login_label("codex-main", &l.accounts), "Codex");
     }
 

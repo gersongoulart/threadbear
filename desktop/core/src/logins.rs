@@ -1234,10 +1234,12 @@ pub fn twin_label(account: &Account, accounts: &[Account]) -> Option<String> {
     })
 }
 
-/// AccountName.short: the part of a Claude email before the @, unless
-/// another Claude account shares it; "Codex", or "Codex sam.lee" if there
-/// are several. A login whose whole email another shares goes by its note
-/// or id (twin_label).
+/// AccountName.short: "Claude" or "Codex" when it's the only login of that
+/// provider, "Claude sam.lee" / "Codex sam.lee" when there are several
+/// (the whole address after the provider when two share that part).
+/// Other providers: the part of the email before the @, unless another
+/// login of theirs shares it. A login whose whole email another shares
+/// goes by its note or id (twin_label).
 pub fn short_account_name(id: &str, accounts: &[Account]) -> String {
     let Some(account) = accounts.iter().find(|a| a.id == id) else {
         return id.to_owned();
@@ -1251,12 +1253,14 @@ pub fn short_account_name(id: &str, accounts: &[Account]) -> String {
         .iter()
         .filter(|a| a.id != id && a.provider_id() == account.provider_id())
         .collect();
-    if account.provider_id() == "codex" {
-        return if siblings.is_empty() {
-            "Codex".to_owned()
-        } else {
-            format!("Codex {}", local(&full))
-        };
+    if let Some(provider) = provider_named_login(account) {
+        if siblings.is_empty() {
+            return provider.to_owned();
+        }
+        // Two logins sharing the part before the @ keep the whole address.
+        let mine = local(&full);
+        let clash = siblings.iter().any(|a| local(&a.name()) == mine);
+        return format!("{provider} {}", if clash { full.clone() } else { mine });
     }
     if !full.contains('@') {
         return full;
@@ -1266,6 +1270,16 @@ pub fn short_account_name(id: &str, accounts: &[Account]) -> String {
         full
     } else {
         mine
+    }
+}
+
+/// Gerson: Claude and Codex logins are named after their provider
+/// ("Claude", "Codex sam.lee"), so a pool says which is which.
+pub fn provider_named_login(account: &Account) -> Option<&'static str> {
+    match account.provider_id() {
+        "claude" => Some("Claude"),
+        "codex" => Some("Codex"),
+        _ => None,
     }
 }
 
@@ -1521,7 +1535,7 @@ mod tests {
     #[test]
     fn account_names() {
         let l = logins();
-        assert_eq!(short_account_name("claude-main", &l.accounts), "alex");
+        assert_eq!(short_account_name("claude-main", &l.accounts), "Claude");
         assert_eq!(short_account_name("codex-main", &l.accounts), "Codex");
         assert_eq!(l.account("claude-main").unwrap().name(), "alex@example.com");
         assert_eq!(l.account("codex-main").unwrap().name(), "sam@example.com");
@@ -1551,7 +1565,7 @@ mod tests {
         );
         assert_eq!(twin_label(&accounts[2], &accounts), None);
         assert_eq!(short_account_name("claude-2", &accounts), "Hooks");
-        assert_eq!(short_account_name("claude-3", &accounts), "sam");
+        assert_eq!(short_account_name("claude-3", &accounts), "Claude sam");
     }
 
     #[test]

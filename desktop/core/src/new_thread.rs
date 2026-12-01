@@ -4,7 +4,9 @@
 // in DetailView.swift, AccountName, AccountUsageText). The Swift types' names
 // are in the comments; `desktop/gpui/src/new_thread.rs` draws what's here.
 use crate::inbox::{folder_name, parse_ms};
-use crate::logins::{provider_title, short_account_name, Account, Pool, RunnerLogins};
+use crate::logins::{
+    provider_named_login, provider_title, short_account_name, Account, Pool, RunnerLogins,
+};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -236,12 +238,12 @@ fn domain_part(address: &str) -> Option<String> {
 
 /// `AccountName.login`: the first part of its email's domain ("acme" for
 /// sam@acme.io), or the part before the @ when another login shares that
-/// domain, else the whole address. Codex reads as `short` has it.
+/// domain, else the whole address. Claude and Codex read as `short` has them.
 pub fn login_name(id: &str, accounts: &[Account]) -> String {
     let Some(account) = accounts.iter().find(|a| a.id == id) else {
         return id.to_owned();
     };
-    if account.provider_id() == "codex" {
+    if provider_named_login(account).is_some() {
         return short_account_name(id, accounts);
     }
     let full = account.name();
@@ -272,7 +274,7 @@ pub fn account_label(id: &str, accounts: &[Account]) -> String {
     let Some(account) = accounts.iter().find(|a| a.id == id) else {
         return id.to_owned();
     };
-    if account.provider_id() == "codex" {
+    if provider_named_login(account).is_some() {
         return short_account_name(id, accounts);
     }
     let full = account.name();
@@ -1305,7 +1307,7 @@ mod tests {
         // Three Claude logins share "mike", so the whole address (AccountName.short).
         assert_eq!(
             switch_title(target, &l.accounts),
-            "Switch to alex@home.example (52% left)"
+            "Switch to Claude alex@home.example (52% left)"
         );
         // The noted one is never offered, and codex has no room known.
         assert_eq!(
@@ -1314,7 +1316,7 @@ mod tests {
         );
         assert_eq!(
             continue_title(target, &l.accounts),
-            "alex@home.example (52% left)"
+            "Claude alex@home.example (52% left)"
         );
         // The Continue now on menu: the same choice first, then the rest.
         let ids: Vec<&str> = switch_targets(&l.accounts, "claude-3")
@@ -1475,7 +1477,10 @@ mod tests {
         let d = draft(&l, &picks, &mem);
         assert_eq!(d.pool_id(), None);
         assert_eq!(d.account_id(), "claude-3");
-        assert_eq!(d.note(None, true), "Starts in misc on studio");
+        assert_eq!(
+            d.note(None, true),
+            "Starts in misc on Claude alex@studio.example"
+        );
         assert_eq!(d.note_tip(None), "~/code/misc on alex@studio.example");
     }
 
@@ -1487,7 +1492,10 @@ mod tests {
         // claude-3 has the least room (20), so the note follows the picked
         // account: claude-main (67) wins, and its email's local part is shared.
         assert_eq!(d.account_id(), "claude-main");
-        assert_eq!(d.note(None, true), "Starts in misc on alex@home.example");
+        assert_eq!(
+            d.note(None, true),
+            "Starts in misc on Claude alex@home.example"
+        );
     }
 
     #[test]
@@ -1522,8 +1530,12 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                ("home", "5h 52% · week 67% left", false),
-                ("studio", "5h 20% · week 88% left", false)
+                ("Claude alex@home.example", "5h 52% · week 67% left", false),
+                (
+                    "Claude alex@studio.example",
+                    "5h 20% · week 88% left",
+                    false
+                )
             ]
         );
         assert_eq!(cards[1].look, RoomLook::Low);
@@ -1827,10 +1839,19 @@ mod tests {
     #[test]
     fn labels_tell_the_logins_apart() {
         let l = no_pools();
-        assert_eq!(account_label("claude-main", &l.accounts), "home");
-        assert_eq!(account_label("claude-3", &l.accounts), "studio");
+        assert_eq!(
+            account_label("claude-main", &l.accounts),
+            "Claude alex@home.example"
+        );
+        assert_eq!(
+            account_label("claude-3", &l.accounts),
+            "Claude alex@studio.example"
+        );
         assert_eq!(account_label("codex-main", &l.accounts), "Codex");
-        assert_eq!(login_name("claude-2", &l.accounts), "work");
+        assert_eq!(
+            login_name("claude-2", &l.accounts),
+            "Claude alex@work.example"
+        );
     }
 
     #[test]
