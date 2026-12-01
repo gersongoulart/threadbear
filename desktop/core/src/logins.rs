@@ -1260,7 +1260,7 @@ pub fn short_account_name(id: &str, accounts: &[Account]) -> String {
         // Two logins sharing the part before the @ keep the whole address.
         let mine = local(&full);
         let clash = siblings.iter().any(|a| local(&a.name()) == mine);
-        return format!("{provider} {}", if clash { full.clone() } else { mine });
+        return format!("{provider} {}", if clash { full } else { mine });
     }
     if !full.contains('@') {
         return full;
