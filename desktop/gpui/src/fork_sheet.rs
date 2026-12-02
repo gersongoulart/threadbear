@@ -165,7 +165,9 @@ impl ForkSheet {
                             if let Some(app) = this.app.upgrade() {
                                 app.update(cx, |app, cx| {
                                     let id = child.id.clone();
-                                    if child.runner_id.is_some() { app.remote.made.insert(id.clone()); }
+                                    if child.runner_id.is_some() {
+                                        app.remote.made.note_created(id.clone(), crate::now_ms());
+                                    }
                                     app.threads.insert(id.clone(), Arc::new(child));
                                     app.open(id, window, cx);
                                 });

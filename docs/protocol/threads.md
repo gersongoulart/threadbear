@@ -296,32 +296,27 @@ after the ones it does.
 
 ## Forking a conversation
 
-Native conversation copies are available for
-Claude and Codex. `threads.forkInfo { threadId }` returns `{ available,
-reason?, workspace?: { root, head, untracked: string[] } }`. Available means
+Claude and Codex support native forks. `threads.forkInfo { threadId }` returns
+`{ available, reason?, workspace?: { root, head, untracked: string[] } }`. Available means
 the source is idle, has a saved native session, and has no queued messages,
 pending approvals, background work, edit or move. Workspace information is
 absent outside Git. The client shows the destination choice before creating.
 
 `threads.fork { threadId, workspace: "same" | "worktree", requestId, throughTurnId?: string }`
 returns `{ thread: ThreadSummary }`. `requestId` is a client UUID: retries
-return the existing fork even after reconnect or restart. A new worktree
-starts from the source HEAD and includes tracked working-file changes;
+return the existing fork across reconnects and restarts. A new worktree includes tracked edits atop source HEAD;
 untracked and ignored files stay out, as the chooser says. It never falls
 back to sharing files. The source index is not changed or staged. A source
 that changes during capture causes a refusal. Same-folder forks bypass
-automatic worktree allocation. Neither option starts a model turn.
-If Same folder borrows a Threadbear-managed worktree, the child keeps a
+automatic worktree allocation. Neither option starts a turn. A child sharing a managed worktree keeps a
 `worktree.shared` reference. Cleanup retains that checkout while any sharing
 thread is active, and the last archived thread performs normal cleanup.
-Borrowers have no independent Land action for the source's branch.
+Borrowers have no independent Land action.
 
-The new native session and Threadbear thread IDs differ from the source.
-Model, effort, account/pool preference, access, confinement and projects
-carry over. A source folder held as unvouched stays held in a separate
+The fork gets new native session and thread IDs. Model, effort, account/pool preference,
+access, confinement and projects carry over. A source folder held as unvouched stays held in a separate
 worktree, including after a runner restart; its copied patches do not gain trust.
-Native tools and environment bind to the destination. Normalized
-history, media and blobs are independent copies, with a source-link note;
+Native tools and environment bind to the destination. The fork copies history, media and blobs and links to its source;
 historical controls never become current approvals, cards or actions.
 Copied usage does not count as new spend. Missing native history and
 unsupported providers cause an error, never a summary-based substitute.
@@ -338,15 +333,12 @@ Completed events keep an optional native cumulative cost snapshot for nested
 forks. Older replies whose baseline cannot be reconstructed reliably are
 refused rather than recharging copied spend.
 
-The GPUI thread menu and `/fork` open the same chooser. This fork's backend API 100 includes
-the validated owner-key relay calls for fork creation and preview. Requests for another
-runner's thread execute on its owner through the relay. The relay uses
-`threads.forkInfoAt` and `threads.forkAt` for a selected reply, so older
-owners fail the request instead of copying later replies. A virtual runner
-can only host its assigned thread, so it refuses fork requests. Phone and web read
-the copied history through normal mirroring; their creation controls are
-not included in this first version. Code rewind is outside this operation. Older clients ignore its new fields, and newer
-clients hide the action unless `hello.experiments` enables it.
+The GPUI thread menu and `/fork` open the same chooser. Clients show the action when
+`hello.experiments` advertises it. The fork's backend API 124 supports owner-key relay
+calls for preview and creation. For a selected reply the relay calls `threads.forkInfoAt`
+and `threads.forkAt` on the owner, so older owners refuse the request. Virtual runners
+refuse forks because they host only their assigned thread. Phone and web mirror the
+copied history. Fork creation is available in GPUI. Code rewind is separate.
 
 ## Editing a message
 
