@@ -21,6 +21,12 @@ import { CodexNormalizer } from '../../src/adapters/codex/normalize.ts';
 import { fileContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 
+// The scanner checks words in patch titles against PATH. On macOS a
+// fixture titled 'Codex' can otherwise find the user's codex login symlink.
+if (process.platform !== 'win32') {
+  process.env.PATH = '/usr/bin:/bin';
+}
+
 // A patch file that leaves a mark when it's imported, so a test can tell
 // whether any of its code ran, not just whether its actions came through.
 // Where a test patch says it ran: outside its folder. A file the patch
