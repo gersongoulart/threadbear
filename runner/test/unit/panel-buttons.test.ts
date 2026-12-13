@@ -13,6 +13,12 @@ import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { borrowedPanelId } from '../../src/runner/buttons.ts';
 import { SHELL } from '../helpers/platform.ts';
 
+// The badge runs `node`; the program check turns down a PATH folder another
+// user owns (Homebrew's can be). Keep only this node's folder and the system's.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 // A folder like yt-channel-manager: a web panel whose badge starts its
 // server (here, leaves a file), and a list panel.
 function youtubeFolder(): { dir: string; file: string } {
