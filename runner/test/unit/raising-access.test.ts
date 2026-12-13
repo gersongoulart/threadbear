@@ -18,6 +18,12 @@ import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { ApprovalDecision, PermissionMode } from '../../src/protocol.ts';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 type H = ReturnType<typeof makeHarness>;
 
 function start(h: H, text: string, permissionMode: PermissionMode = 'full') {
