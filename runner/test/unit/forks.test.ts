@@ -26,6 +26,43 @@ function finished(h: ReturnType<typeof harness>) {
   return thread.id;
 }
 
+test('forks keep an outside hold and carry-on ceiling after restart', async () => {
+  const h = harness(), id = finished(h);
+  const parent = h.runner.mustGet(id);
+  parent.rec.permissionMode = 'full';
+  h.runner.markOutside(parent, 'email');
+  h.runner.noteTurnCeiling(parent, 'ask');
+  const { thread } = await h.runner.forkThread(id, { workspace: 'same', requestId: crypto.randomUUID() });
+  h.runner.flush();
+  const next = h.restart().runner;
+  const child = next.mustGet(thread.id);
+  assert.deepEqual(child.rec.outside, parent.rec.outside);
+  assert.equal(child.rec.outsideAt, parent.rec.outsideAt);
+  assert.equal(next.modeOf(child.rec), 'auto');
+  assert.equal(next.carryOnCeiling(child).ceiling, 'ask');
+  next.liftOutside(child);
+  assert.equal(next.modeOf(child.rec), 'full');
+  assert.equal(next.modeOf(next.mustGet(id).rec), 'auto');
+});
+
+test('forking at a held reply preserves the hold lifted later on its parent', async () => {
+  const h = harness(), id = finished(h);
+  const parent = h.runner.mustGet(id);
+  parent.rec.permissionMode = 'full';
+  h.runner.markOutside(parent, 'email');
+  h.runner.send(id, 'Continue', [], { outside: 'email' });
+  await tick();
+  h.adapter.last.text('held', 'Reply');
+  h.adapter.last.result();
+  const end = h.runner.events(id).events.findLast(e => e.type === 'turn.completed')!;
+  h.runner.liftOutside(parent);
+  const { thread } = await h.runner.forkThread(id, { workspace: 'same', requestId: crypto.randomUUID(), throughTurnId: end.turnId });
+  assert.equal(thread.outside?.source, 'email');
+  assert.equal(thread.permissionMode, 'auto');
+  const latest = await h.runner.forkThread(id, { workspace: 'same', requestId: crypto.randomUUID() });
+  assert.equal(latest.thread.permissionMode, 'full');
+});
+
 test('a single-thread virtual runner cannot publish a conversation fork', async () => {
   const h = harness(), id = finished(h);
   h.runner.boxThread = id;

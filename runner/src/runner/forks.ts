@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { Runner, ThreadState } from '../runner.ts';
+import { holdOfNote } from './outside.ts';
 import { newRuntime } from './runtime.ts';
 import type { RunnerPart } from './part.ts';
 import type { ThreadRecord } from '../store.ts';
@@ -44,6 +45,7 @@ function forkBoundary(runner: Runner, rec: ThreadRecord, throughTurnId?: string)
   const throughSeq = end.seq;
   let userMessageId: string | undefined;
   let anchor: { assistantItemId?: string; toolCallId?: string; toolResultId?: string } = {};
+  let outside: ThreadRecord['outside'];
   let legacyTotal = 0, legacyPrefix = 0;
   for (let seq = 1; seq <= rec.lastSeq; seq += 500) {
     for (const event of runner.store.log(rec.id).read(seq, Math.min(seq + 499, rec.lastSeq))) {
@@ -51,6 +53,10 @@ function forkBoundary(runner: Runner, rec: ThreadRecord, throughTurnId?: string)
       if (event.type === 'turn.completed' && typeof event.costUsd === 'number') {
         legacyTotal += event.costUsd;
         if (event.seq <= throughSeq) legacyPrefix += event.costUsd;
+      }
+      if (event.seq <= throughSeq && event.type === 'system.note' && event.outside) {
+        const source = holdOfNote(event.text);
+        if (source !== undefined) outside = source === null ? undefined : { source, since: event.ts };
       }
       if (event.seq > throughSeq || event.turnId !== end.turnId) continue;
       if (event.type === 'user.message' && !userMessageId) userMessageId = event.turnId;
@@ -70,7 +76,7 @@ function forkBoundary(runner: Runner, rec: ThreadRecord, throughTurnId?: string)
     if (rec.provider === 'claude' && Math.abs(legacyTotal - (rec.sessionCostTotal ?? 0)) > 0.00001) throw new RpcError(ErrorCode.badParams, 'This older reply has no reliable saved cost boundary. Fork a newer reply instead.');
     costTotal = Math.round(legacyPrefix * 1e6) / 1e6;
   }
-  return { seq: throughSeq, costTotal, native: { userMessageId, ...anchor } };
+  return { seq: throughSeq, costTotal, outside, native: { userMessageId, ...anchor } };
 }
 
 function copyFiles(source: string, destination: string): void {
@@ -239,10 +245,16 @@ export const forksPart = {
         text: `Forked from [${rec.title.replace(/[\[\]]/g, '')}](thread:${rec.id}). ${options.workspace === 'same' ? 'This conversation shares the original folder and files.' : 'This conversation has a separate worktree; untracked and ignored files were not copied.'}` });
       let childWorktree = workspace?.worktree;
       if (!childWorktree && rec.worktree && !rec.worktree.removedAt) childWorktree = { ...rec.worktree, shared: true };
+      // A historical fork can stop before the owner lifted the hold. A
+      // current hold also follows the session, even at an earlier boundary.
+      const outside = rec.outside ?? through?.outside;
+      const { ceiling } = this.carryOnCeiling(source);
       const child: ThreadRecord = {
         id: childId, title, titleSet: true,
         cwd: destinationCwd, accountId: rec.accountId, provider: rec.provider,
         permissionMode: rec.permissionMode, ...(rec.confined ? { confined: true } : {}),
+        ...(outside ? { outside: { ...outside }, outsideAt: rec.outside ? rec.outsideAt ?? outside.since : outside.since } : {}),
+        ...(ceiling !== undefined ? { carryCeiling: ceiling } : {}),
         ...(rec.poolId ? { poolId: rec.poolId } : {}),
         ...(rec.model ? { model: rec.model } : {}), ...(rec.effort ? { effort: rec.effort } : {}),
         status: 'idle', createdAt: now, updatedAt: now, lastActivityAt: now,
