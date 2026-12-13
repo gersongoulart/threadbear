@@ -27,7 +27,6 @@
 //                   runs after trash.
 
 export const WORKTREE_RT_FIELDS = ['preparing', 'cleaning', 'archivePending', 'trashed'] as const;
-export type WorktreeRtField = (typeof WORKTREE_RT_FIELDS)[number];
 
 export type WorktreeRtFields = {
   preparing?: Promise<void>;
@@ -36,14 +35,14 @@ export type WorktreeRtFields = {
   trashed?: boolean;
 };
 
-export type WorktreeOpKind = 'idle' | 'preparing' | 'cleaning';
+type WorktreeOpKind = 'idle' | 'preparing' | 'cleaning';
 
 export type WorktreeOp =
   | { kind: 'idle'; archivePending: boolean; trashed: boolean }
   | { kind: 'preparing'; promise: Promise<void>; archivePending: boolean; trashed: boolean }
   | { kind: 'cleaning'; promise: Promise<void>; archivePending: boolean; trashed: boolean };
 
-export type TrashAction =
+type TrashAction =
   | { kind: 'cleanNow' }
   | { kind: 'deferToPrepare' }
   | { kind: 'chainAfterCleaning'; wait: Promise<void> };
@@ -57,7 +56,7 @@ export type WorktreeOpEvent =
   | { kind: 'endCleanup'; promise: Promise<void> }
   | { kind: 'trash' };
 
-export type WorktreeOpOut = {
+type WorktreeOpOut = {
   /** `endPrepare` / `endCleanup`: true only when the ending promise matched the active op. */
   matched?: boolean;
   /** `takeArchive`: true when `archivePending` was taken (only from `idle` and not trashed). */
@@ -96,7 +95,7 @@ export function worktreeOpOf(rt: WorktreeRtFields): WorktreeOp {
   return { kind: 'idle', archivePending, trashed };
 }
 
-export function moveWorktreeOp(state: WorktreeOp, event: WorktreeOpEvent): WorktreeOpMove {
+function moveWorktreeOp(state: WorktreeOp, event: WorktreeOpEvent): WorktreeOpMove {
   switch (event.kind) {
     case 'requestArchive': {
       if (state.trashed) return { ok: true, state, out: {} };

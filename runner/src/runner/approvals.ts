@@ -15,9 +15,10 @@ import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN, type SecretFiles } 
 import { START_CARD, type RequestAnswer } from '../cross-runner.ts';
 import { noAppToAllow } from '../app-seen.ts';
 import { REMOTE_ALLOW_REFUSED, remoteCardShowsAll } from '../tools.ts';
-import { reviewCard, reviewerLeftIt, reviewsCards, type CardForReview, type CardVerdict } from './card-review.ts';
+import { reviewCard, reviewerLeftIt, reviewerMissedIt, reviewsCards, type CardForReview, type CardVerdict } from './card-review.ts';
 import { cliHears } from '../cli-session.ts';
 import { HELPER_REPORT } from '../coordinator-policy.ts';
+import { heldMode } from './outside.ts';
 
 export type SecretRequest = { label: string; reason: string; placeholder?: string; timeoutMinutes?: number; toolUseId?: string; signal?: AbortSignal };
 export type SecretAnswer = ({ status: 'saved' } & SecretFiles) | { status: 'declined' | 'expired'; message?: string };
@@ -32,6 +33,11 @@ export function settleDeclined(p: PendingApproval, decision: 'deny' | 'expired',
   else if (p.kind === 'request' && p.start.phase === 'authorized') p.resolve({ status: 'authorized' });
   else if (p.kind === 'request') p.resolve({ status: decision === 'deny' ? 'declined' : 'expired', ...(message ? { message } : {}) });
   else p.resolve({ status: decision === 'deny' ? 'declined' : 'expired', message });
+}
+
+// The mode a thread goes back to when its plan is approved: the one it had before plan mode.
+function planExit(rec: ThreadState['rec']): PermissionMode {
+  return rec.modeBeforePlan && rec.modeBeforePlan !== 'plan' ? rec.modeBeforePlan : 'full';
 }
 
 // The answers for calls that were queued on the card, or nothing.
@@ -103,8 +109,12 @@ export const approvalsPart = {
         throw new RpcError(ErrorCode.badParams, 'An approval takes "allow", "allowAlways" or "deny".');
       }
       this.resolveApproval(st, pending.approvalId, params.decision, params.message);
+      // Only an Allow from a view that showed the hold's card whole (never the
+    // phone's or another Mac's): the card it stands in for is Mac-only.
+    if (params.decision !== 'deny' && !params.remote) this.noteHoldPass(st, pending);
       // An approved plan goes ahead in the mode resolveApproval just left plan mode for.
-      const mode = pending.plan && params.decision !== 'deny' ? st.rec.permissionMode : undefined;
+      // Held below Full while an email holds the thread back (runner/outside.ts).
+      const mode = pending.plan && params.decision !== 'deny' ? heldMode(st.rec) : undefined;
       // Only calls the card listed, and never from a view that didn't show them.
       const queued = params.remote ? undefined : listedAnswers(pending.queued, params.queued);
       pending.resolve({ decision: params.decision, message: params.message, ...(mode ? { mode } : {}), ...(queued ? { queued } : {}) });
@@ -128,22 +138,29 @@ export const approvalsPart = {
     rt.session?.setPermissionMode(mode).catch(() => {
       this.cli(st, { kind: 'leave', gen });
     });
-    this.send(params.threadId, PLAN_GO_AHEAD);
+    // Approving a plan isn't writing here: it doesn't lift outside content's
+    // hold (runner/outside.ts; Codex's review, 3 Dec 2026).
+    this.send(params.threadId, PLAN_GO_AHEAD, [], { notOwner: true, mikesAct: true });
     return {};
   },
 
   // Approving the plan: back to the mode the thread had before plan mode.
-  // Returns that mode; the caller tells the CLI.
+  // Returns the mode its agent works on now (that one, held below Full while
+  // an email holds the thread back, runner/outside.ts); the caller tells the CLI.
   leavePlan(this: Runner, st: ThreadState): PermissionMode {
     const { rec, rt } = st;
-    const mode = rec.modeBeforePlan && rec.modeBeforePlan !== 'plan' ? rec.modeBeforePlan : 'full';
-    if (rec.permissionMode === 'plan') this.checkHelperPermissionChange(st, mode);
+    const mode = planExit(rec);
+    if (rec.permissionMode === 'plan') this.checkRaiseOverCeiling(st, mode);
     if (rec.openPlan) this.emit(st, { type: 'plan.resolved', itemId: rec.openPlan, decision: 'go' }, rt.turn?.turnId);
     delete rec.openPlan;
     delete rec.modeBeforePlan;
-    if (rec.permissionMode === 'plan') rec.permissionMode = mode;
+    // Back to the mode it had: a Plan first told for the next message is stale.
+    if (rec.permissionMode === 'plan') {
+      delete rec.modeNews;
+      rec.permissionMode = mode;
+    }
     this.markDirty(st);
-    return rec.permissionMode;
+    return heldMode(rec);
   },
 
   // A card for the agent's own call can come just before its turn does, so
@@ -191,7 +208,7 @@ export const approvalsPart = {
       resolveCancel(a);
     };
     const id = crypto.randomUUID();
-    const entry: { main: boolean; fullAllows?: boolean; cancel: typeof cancel; stale?: boolean } = { main, ...(fullAllows ? { fullAllows: true } : {}), cancel };
+    const entry: { main: boolean; fullAllows?: boolean; cancel: typeof cancel; stale?: boolean; agentRaised?: boolean } = { main, ...(fullAllows ? { fullAllows: true } : {}), cancel };
     (rt.reviews ??= new Map()).set(id, entry);
     const onAbort = () => cancel({ decision: 'expired', message: 'Cancelled.' });
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -208,16 +225,24 @@ export const approvalsPart = {
     }
     if (cliHears(rt, gen) !== 'current' || rt.deleted || this.stopping) return { decision: 'expired', message: 'The thread is shutting down.' };
     // Switched to Full meanwhile: a card Full wouldn't have asked goes ahead
-    // rather than popping under a Full composer.
-    if (st.rec.permissionMode === 'full' && fullAllows) return { decision: 'allow', message: 'Allowed by Full access' };
+    // rather than popping under a Full composer. Not on an agent's raise
+    // (Runner.update marks the review), which answers no card of Mike's.
+    if (heldMode(st.rec) === 'full' && fullAllows && !entry.agentRaised) return { decision: 'allow', message: 'Allowed by Full access' };
     // Still on Auto: switched to Ask or Plan meanwhile, it's Mike's card.
     if (verdict.allow && !entry.stale && reviewsCards(this, st)) {
       this.emit(st, { type: 'system.note', text: `Allowed by the reviewer: ${card.title}. ${verdict.why}` }, rt.turn?.turnId);
       return { decision: 'allow' };
     }
     // Switched out of Auto meanwhile, it's an ordinary card.
-    const why = verdict.allow || entry.stale || !reviewsCards(this, st) ? undefined : verdict.why;
-    if (!why) return show();
+    const left = verdict.allow || entry.stale || !reviewsCards(this, st) ? undefined : verdict;
+    const why = left?.why;
+    if (!why) {
+      if (!left?.missed) return show();
+      // It timed out or failed: said plainly, so the card doesn't read as one it doubted.
+      this.emit(st, { type: 'system.note', text: left.missed }, rt.turn?.turnId);
+      const a = await show();
+      return a.decision === 'deny' && !a.stopped && !a.noApp ? { ...a, reviewer: reviewerMissedIt(left.missed) } : a;
+    }
     this.emit(st, { type: 'system.note', text: `The reviewer left this one for you: ${why}` }, rt.turn?.turnId);
     // The agent sees only the answer, so without this it guessed why it was
     // asked and told Mike it was Claude's own safety check (20 Nov 2026).
@@ -250,7 +275,7 @@ export const approvalsPart = {
       // be revised, which the phone and other Macs can do.
       if (macOnly && req.name !== 'ExitPlanMode' && this.appCanAllow && !this.appCanAllow()) return resolve(this.refuseNoApp(st, String(body.title)));
       const queued = req.toolUseId && req.queued?.length ? new Set(req.queued.map((c) => c.itemId)) : undefined;
-      this.addApproval(st, { approvalId, kind: 'tool', title: String(body.title), main: Boolean(req.toolUseId), ...(plan ? { plan } : {}), ...(macOnly ? { macOnly } : {}), ...(req.toolUseId ? { itemId: req.toolUseId } : {}), ...(queued ? { queued } : {}), ...(req.fullAllows && !plan ? { fullAllows: true } : {}), resolve: answer }, body, req.signal);
+      this.addApproval(st, { approvalId, kind: 'tool', title: String(body.title), main: Boolean(req.toolUseId), ...(plan ? { plan } : {}), ...(macOnly ? { macOnly } : {}), ...(req.toolUseId ? { itemId: req.toolUseId } : {}), ...(queued ? { queued } : {}), ...(req.fullAllows && !plan ? { fullAllows: true } : {}), ...(req.outsideHold ? { outsideHold: true as const } : {}), ...(req.outsideHold && req.toolUseId ? { holdPass: req.name } : {}), resolve: answer }, body, req.signal);
       if (queued) this.emit(st, { type: 'approval.queued', approvalId, calls: req.queued! }, st.rt.turn?.turnId);
     });
   },
@@ -266,11 +291,20 @@ export const approvalsPart = {
       this.coordinators?.recordHelperQuestion(st.rec.id, [{ question: `Approval needed: ${req.title}`, header: 'Approval', options: [], multiSelect: false }]);
       return Promise.resolve({ decision: 'deny', message: HELPER_REPORT });
     }
-    if (!req.noReview && reviewsCards(this, st)) return this.reviewThenCard(st, st.rt.generation, req, req.signal, () => this.agentApprovalCard(st, req));
-    return this.agentApprovalCard(st, req);
+    // Only the hold asked it, and Mike allowed this call on the hold's card
+    // a moment ago: one card per call (runner/outside.ts, holdPass).
+    if (req.fullAllows && req.holdPassable && (!this.appCanAllow || this.appCanAllow()) && this.takeHoldPass(st, req.name)) {
+      this.emit(st, { type: 'system.note', text: `Allowed with your OK on the card before: ${req.title}.` }, st.rt.turn?.turnId);
+      return Promise.resolve({ decision: 'allow' });
+    }
+    // Full access wouldn't have asked it, but for the hold: lifting the hold
+    // with Full access answers it (Runner.update).
+    const fullAllows = Boolean(req.fullAllows) && this.onlyHoldAsks(st.rec);
+    if (!req.noReview && reviewsCards(this, st)) return this.reviewThenCard(st, st.rt.generation, req, req.signal, () => this.agentApprovalCard(st, req, fullAllows), true, fullAllows);
+    return this.agentApprovalCard(st, req, fullAllows);
   },
 
-  agentApprovalCard(this: Runner, st: ThreadState, req: AgentApprovalRequest): Promise<ToolApprovalAnswer> {
+  agentApprovalCard(this: Runner, st: ThreadState, req: AgentApprovalRequest, fullAllows = false): Promise<ToolApprovalAnswer> {
     // Only the app connected straight to this runner can allow one.
     if (this.appCanAllow && !this.appCanAllow()) return Promise.resolve(this.refuseNoApp(st, req.title));
     const approvalId = crypto.randomUUID();
@@ -279,7 +313,7 @@ export const approvalsPart = {
     const body: EventBody = { type: 'approval.requested', approvalId, name: req.name, title: req.title, input: req.input, options: ['allow', 'deny'], reason: req.title };
     return new Promise((resolve) => {
       const answer = (a: ToolApprovalAnswer) => resolve(a.decision === 'allowAlways' ? { ...a, decision: 'allow' } : a);
-      this.addApproval(st, { approvalId, kind: 'tool', main: true, macOnly: true, resolve: answer }, body, req.signal ?? new AbortController().signal);
+      this.addApproval(st, { approvalId, kind: 'tool', main: true, macOnly: true, ...(fullAllows ? { fullAllows: true, holdOnly: true } : {}), resolve: answer }, body, req.signal ?? new AbortController().signal);
     });
   },
 
@@ -415,6 +449,12 @@ export const approvalsPart = {
   resolveApproval(this: Runner, st: ThreadState, approvalId: string, decision: ApprovalDecision, message?: string): void {
     const { rec, rt } = st;
     const pending = rt.approvals.get(approvalId);
+    // A plan approved while its mode would go above a message its agent
+    // hasn't started on (leavePlan): refused before the card is touched,
+    // so it stays up to approve again.
+    if (pending?.kind === 'tool' && pending.plan && pending.plan === rec.openPlan && (decision === 'allow' || decision === 'allowAlways') && rec.permissionMode === 'plan') {
+      this.checkRaiseOverCeiling(st, planExit(rec));
+    }
     rt.approvals.delete(approvalId);
     rec.pendingApprovals = rec.pendingApprovals.filter((x) => x !== approvalId);
     if (pending?.kind === 'request' && pending.start.phase === 'authorized' && (decision === 'deny' || decision === 'expired')) {

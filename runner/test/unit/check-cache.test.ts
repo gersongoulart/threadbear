@@ -79,6 +79,13 @@ test("a step's key changes with what it reads, its command, the check and Node, 
   assert.equal(lint(new Map([...tree, ['docs/guide.md', 'b2']])), lint(tree));
   assert.notEqual(lint(new Map([...tree, ['runner/src/x.ts', 'c2']])), lint(tree));
   assert.notEqual(lint(new Map([...tree, ['site/build.mjs', 'a2']])), lint(tree), 'code it could import');
+  // The unused exports check reads every module, wherever it is, the pages
+  // that load them and its own list of what passes, but no docs.
+  const unused = (t: Map<string, string>) => stepKey(t, 'unused exports', ['node', 'scripts/unused-exports.mjs']);
+  assert.equal(unused(new Map([...tree, ['docs/guide.md', 'b2']])), unused(tree));
+  assert.notEqual(unused(new Map([...tree, ['site/build.mjs', 'a2']])), unused(tree));
+  assert.notEqual(unused(new Map([...tree, ['web/index.html', 'h1']])), unused(tree));
+  assert.notEqual(unused(new Map([...tree, ['scripts/unused-exports-allow.txt', 'l1']])), unused(tree));
   // The runner's typecheck follows its imports out of runner/ (convex/,
   // web/), so any code counts; docs don't.
   const tsc = (t: Map<string, string>) => stepKey(t, 'runner typecheck', ['npm', 'run', 'typecheck']);
@@ -98,6 +105,9 @@ test("a step's key changes with what it reads, its command, the check and Node, 
   // Installs and end-to-end runs are never skipped.
   assert.equal(stepKey(tree, 'runner packages', ['npm', 'ci']), '');
   assert.equal(stepKey(tree, 'runner e2e', ['node']), '');
+  // Nor the raised lint counts: the same files pass against one main and
+  // fail against another, and main's copy of the file is no part of the tree.
+  assert.equal(stepKey(tree, 'lint suppressions', ['node', 'scripts/check-suppressions.mjs']), '');
 });
 
 test("a test file's key follows its imports and the files it names, and the test helpers change them all", () => {

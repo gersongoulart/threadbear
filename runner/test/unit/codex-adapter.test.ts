@@ -21,6 +21,7 @@ import { nullLogger } from '../../src/log.ts';
 import type { Account } from '../../src/protocol.ts';
 import { FakeCodex } from '../helpers/fake-app-server.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
+import { ACCESS_OFF_HOLD_MS, refusalHoldMs } from '../../src/sign-in-state.ts';
 import { CODEX_END_TURN_NUDGE } from '../../src/needs.ts';
 
 const dirs: string[] = [];
@@ -845,13 +846,13 @@ test('subagents: traffic is marked with the child id, approvals reach this sink 
   await h.session.end();
 });
 
-test("a file change that renames a file into .threadbear/patches asks, past the thread's file-change rule, with no Always allow", async () => {
+test("a file change that renames a file into one that runs as code asks, past the thread's file-change rule, with no Always allow; into .threadbear it's declined", async () => {
   const h = await open({ permissionMode: 'ask', allowRules: [FILE_CHANGE_RULE] });
   await started(h);
   h.session.send({ id: 'm1', text: 'tidy up', images: [] });
   await turnStarts(h, 'u1');
   const cwd = h.opts.cwd;
-  const change = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  const change = { path: path.join(cwd, 'notes.json'), kind: { type: 'update', move_path: path.join(cwd, '.claude', 'settings.json') }, diff: '' };
   h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-m', changes: [change], status: 'inProgress' } });
   await sleep(30);
   const asked = h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-m', reason: null, grantRoot: null });
@@ -859,6 +860,14 @@ test("a file change that renames a file into .threadbear/patches asks, past the 
   assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
   assert.match(h.rec.approvals[0].title, /Threadbear runs this file as code/);
   await asked;
+  // A patch folder is Full access's alone to write (code-writes.ts,
+  // inPatchFolder): no card to say yes on.
+  const patch = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-p', changes: [patch], status: 'inProgress' } });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/started' && (c.params as { item?: { id?: string } } | undefined)?.item?.id === 'fc-p'));
+  const declined = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-p', reason: null, grantRoot: null });
+  assert.deepEqual(declined.result, { decision: 'decline' });
+  assert.equal(h.rec.approvals.length, 1);
   await h.session.end();
 });
 
@@ -904,7 +913,9 @@ test('notifications with no thread id belong to the session; configWarning is a 
   // that used to let the older reading win).
   const readAnswer = h.conn.auto.get('account/rateLimits/read')!;
   h.conn.auto.delete('account/rateLimits/read');
+  const multiAgentDeprecation = '`[features].multi_agent` is deprecated. It still controls the V1 fallback.';
   h.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
+  h.conn.notify('configWarning', { summary: multiAgentDeprecation, details: null });
   await started(h);
   const read = await h.conn.request('account/rateLimits/read');
   h.conn.notify('warning', { threadId: null, message: 'something' });
@@ -1063,6 +1074,71 @@ test('models() asks a short-lived process for model/list without hidden models',
   await conn.closed;
   assert.deepEqual(adapter.binariesInUse(), []);
   assert.deepEqual(codexModelChoices([{ id: 'gpt-reserve', hidden: true }, null, { id: '' }]), []);
+});
+
+// THREADBEAR-3T (8 Dec 2026): Codex's usage read doesn't renew an expired
+// access token (a turn would), and a login held out of room runs no turns, so
+// every recheck got a 401. Ask Codex to refresh it and read once more.
+const EXPIRED = 'failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; body={"error":{"message":"Your authentication token has expired. Please try refreshing it.","code":"token_expired"}}';
+
+test('readLimits refreshes an expired token and reads again; a refresh that fails leaves the 401', async () => {
+  const f = await fake();
+  const adapter = new CodexAdapter({ codexBinary: () => f.bin, registry: new ProcessRegistry(tmp(), nullLogger), log: nullLogger, normalizer: spyNormalizer().factory });
+  const p = adapter.readLimits(account);
+  const conn = await f.next();
+  const answer = conn.auto.get('account/rateLimits/read')!;
+  conn.auto.delete('account/rateLimits/read');
+  await conn.init();
+  conn.fail((await conn.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  await conn.request('account/rateLimits/read').then((req) => conn.respond(req.id, answer(null, {})));
+  const l = await p;
+  assert.equal(l?.windows[0]?.remainingPercent, 95);
+  assert.ok(conn.sent('account/read').some((m) => (m.params as { refreshToken?: boolean } | undefined)?.refreshToken === true), 'asked Codex to refresh the token');
+
+  // A spent refresh token: the refresh's own error comes back, which says
+  // so (a day's hold, refusalHoldMs), and no second read.
+  const isRefresh = (m: { params?: unknown }) => (m.params as { refreshToken?: boolean } | null | undefined)?.refreshToken === true;
+  const q = adapter.readLimits(account);
+  const c2 = await f.next();
+  c2.auto.delete('account/rateLimits/read');
+  c2.auto.delete('account/read');
+  await c2.init();
+  c2.fail((await c2.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  c2.fail(((await c2.next((m) => m.method === 'account/read' && isRefresh(m))) as { id: number }).id, -32603, 'Your refresh token was already used. Please log out and sign in again.');
+  await assert.rejects(q, (e: Error) => refusalHoldMs(String(e)) === ACCESS_OFF_HOLD_MS);
+  assert.equal(c2.sent('account/rateLimits/read').length, 1);
+
+  // Refreshed, but refused again: the second read's 401.
+  const t = adapter.readLimits(account);
+  const c5 = await f.next();
+  c5.auto.delete('account/rateLimits/read');
+  await c5.init();
+  c5.fail((await c5.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  c5.fail((await c5.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  await assert.rejects(t, /401 Unauthorized/);
+  assert.equal(c5.sent('account/rateLimits/read').length, 2);
+
+  // A refresh that fails for another reason (offline) says nothing about the
+  // sign-in: its own error comes back, not the 401, and no second read.
+  const s = adapter.readLimits(account);
+  const c4 = await f.next();
+  c4.auto.delete('account/rateLimits/read');
+  c4.auto.delete('account/read');
+  await c4.init();
+  c4.fail((await c4.request('account/rateLimits/read')).id, -32603, EXPIRED);
+  c4.fail(((await c4.next((m) => m.method === 'account/read' && isRefresh(m))) as { id: number }).id, -32603, 'error sending request for url (https://auth.openai.com/oauth/token)');
+  await assert.rejects(s, (e: Error) => /error sending request/.test(String(e)) && !/401/.test(String(e)));
+  assert.equal(c4.sent('account/rateLimits/read').length, 1);
+
+  // Any other failure isn't retried.
+  const r = adapter.readLimits(account);
+  const c3 = await f.next();
+  c3.auto.delete('account/rateLimits/read');
+  await c3.init();
+  c3.fail((await c3.request('account/rateLimits/read')).id, -32603, 'failed to fetch codex rate limits: 503 Service Unavailable');
+  await assert.rejects(r, /503/);
+  assert.equal(c3.sent('account/rateLimits/read').length, 1);
+  assert.ok(!c3.sent('account/read').some((m) => (m.params as { refreshToken?: boolean } | undefined)?.refreshToken));
 });
 
 test('archive() archives in a short-lived process and closes it', async () => {
@@ -1277,6 +1353,8 @@ test('/<skill> adds the skill to the turn; other commands and paths go as words'
   await started(h);
   h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
   const sk = await h.conn.request('skills/list');
+  // Waiting on the folder's skills, it hasn't gone yet (Codex's fifth review).
+  assert.deepEqual(h.session.unstarted(), ['m1']);
   h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
   const req = await turnStarts(h, 'u1');
   assert.deepEqual(req.params.input, [
@@ -1325,6 +1403,21 @@ test('/review with a folder move still to send is a turn, which carries the move
   const req = await turnStarts(h, 'u1');
   assert.equal(req.params.cwd, other);
   assert.equal(h.conn.sent('review/start').length, 0);
+  await h.session.end();
+});
+
+// Daybreak 249: reading the runner's MCP servers is also what unlinks the
+// skills of an agent plugin changed since it was trusted, so it comes before
+// the app-server (which reads ~/.codex/skills) starts.
+test("the runner's MCP servers are read before the app-server starts", async () => {
+  const f = await fake();
+  const before = f.all.length;
+  const startedWhenRead: number[] = [];
+  const h = await open({ deps: { mcpServers: () => (startedWhenRead.push(f.all.length - before), {}) } });
+  assert.equal(startedWhenRead[0], 0, 'no app-server had started when they were first read');
+  await started(h);
+  // And again for the thread's config, once it has (a plugin turned off meanwhile isn't passed).
+  assert.deepEqual(startedWhenRead.slice(1), [1]);
   await h.session.end();
 });
 
@@ -1862,4 +1955,48 @@ test('fileChange approval omitting threadId fails closed as fromChild, and faile
   } finally {
     fs.rmSync(dirB, { recursive: true, force: true });
   }
+});
+
+// Daybreak finding 224 (Codex's review): what Codex hasn't yet started a turn
+// on, or taken as a steer, is unstarted, so the runner won't raise the thread
+// above its ceiling meanwhile (runner/ceiling.ts).
+// Gemini's sixth review: stopped while a /<skill> waited for the folder's
+// skills, it never goes to Codex.
+test('a /<skill> stopped while its skills are fetched never starts', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
+  const sk = await h.conn.request('skills/list');
+  await h.session.interrupt();
+  h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
+  await waitFor(() => h.session.unstarted().length === 0);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(h.conn.sent('turn/start').length, 0, 'no turn/start');
+  await h.session.end();
+});
+
+test('unstarted names a message held while starting, a steer in flight or refused, until Codex has it', async () => {
+  const h = await open();
+  h.session.send({ id: 'm1', text: 'start', images: [] });
+  assert.deepEqual(h.session.unstarted(), ['m1'], 'held while the CLI starts');
+  await started(h);
+  await turnStarts(h, 'u1');
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm2', text: 'late', images: [] });
+  const steer = await h.conn.request('turn/steer');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'steer in flight');
+  complete(h, 'u1');
+  h.conn.fail(steer.id, -32600, 'expected turn u1 is not active');
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  const next = await h.conn.request('turn/start');
+  assert.equal(next.params.clientUserMessageId, 'm2');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'until Codex answers its turn/start');
+  h.conn.respond(next.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm3', text: 'taken', images: [] });
+  const steer3 = await h.conn.request('turn/steer');
+  h.conn.respond(steer3.id, { turnId: 'u2' });
+  await waitFor(() => h.session.unstarted().length === 0);
+  complete(h, 'u2');
+  await h.session.end();
 });

@@ -25,12 +25,120 @@ pub struct ProjectTask {
     pub answer: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub due: Option<String>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub list: Option<String>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub priority: Option<Priority>,
+    #[serde(rename = "kind", default, deserialize_with = "crate::wire::field")]
+    pub work_kind: Option<WorkKind>,
+    #[serde(default)]
+    pub links: Vec<TaskLink>,
     #[serde(default)]
     pub thread_ids: Vec<String>,
     #[serde(default)]
     pub order: f64,
     #[serde(default)]
     pub rev: u64,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Urgent,
+    High,
+    Medium,
+    Low,
+    #[serde(other)]
+    Other,
+}
+
+impl Priority {
+    pub const ALL: [Self; 4] = [Self::Urgent, Self::High, Self::Medium, Self::Low];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::High => "high",
+            Self::Medium | Self::Other => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Urgent => "Urgent",
+            Self::High => "High",
+            Self::Medium => "Medium",
+            Self::Low => "Low",
+            Self::Other => "Medium",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Urgent => "exclamationmark.circle",
+            Self::High => "arrow.up",
+            Self::Medium | Self::Other => "chevron.up",
+            Self::Low => "chevron.down",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Feature,
+    Bug,
+    Chore,
+    #[serde(other)]
+    Other,
+}
+
+impl WorkKind {
+    pub const ALL: [Self; 3] = [Self::Feature, Self::Bug, Self::Chore];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Bug => "bug",
+            Self::Chore | Self::Other => "chore",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Feature => "Feature",
+            Self::Bug => "Bug",
+            Self::Chore | Self::Other => "Chore",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Feature => "sparkle",
+            Self::Bug => "ladybug",
+            Self::Chore | Self::Other => "wrench.and.screwdriver",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct TaskLink {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub title: Option<String>,
+    pub url: String,
+}
+
+impl TaskLink {
+    pub fn label(&self) -> &str {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.url)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -139,10 +247,15 @@ impl ProjectTask {
             _ => {}
         }
         let lives: Vec<ThreadLive> = self.thread_ids.iter().filter_map(|id| thread(id)).collect();
-        if self.is_question()
-            || matches!(self.owner, Some(Owner::You))
-            || lives.contains(&ThreadLive::NeedsYou)
-        {
+        if lives.contains(&ThreadLive::NeedsYou) {
+            return Status::NeedsYou;
+        }
+        // A question whose linked thread is actively running is being worked
+        // on, so don't keep nagging the user as NeedsYou until it stops.
+        if self.is_question() && lives.contains(&ThreadLive::Running) {
+            return Status::Doing;
+        }
+        if self.is_question() || matches!(self.owner, Some(Owner::You)) {
             return Status::NeedsYou;
         }
         if self.state == State::Doing || lives.contains(&ThreadLive::Running) {
@@ -155,8 +268,13 @@ impl ProjectTask {
     }
 }
 
-/// What a thread is doing, for its tasks' status.
+/// What a thread is doing, for its tasks' status. An archived thread is no
+/// longer an active Needs-you thread, so questions pointing to it stay
+/// standalone instead of jumping into the archive.
 pub fn thread_live(thread: &crate::inbox::ThreadSummary) -> ThreadLive {
+    if thread.is_archived() {
+        return ThreadLive::Idle;
+    }
     if thread.on_card() || thread.waiting_on_mike() || thread.review_waiting() {
         ThreadLive::NeedsYou
     } else if thread.busy() || thread.working_in_background() {
@@ -174,6 +292,56 @@ pub fn decode_list(value: &Value) -> Vec<ProjectTask> {
         .flatten()
         .filter_map(|v| serde_json::from_value(v.clone()).ok())
         .collect()
+}
+
+/// Merges a `tasks.list` reply into the current per-project map without
+/// clobbering any project that already received a newer `tasks.updated`
+/// notification while `tasks.list` was in flight, preserving optimistic
+/// `pending:` creates and single-task optimistic edits (when the loaded row
+/// isn't strictly newer).
+pub fn merge_loaded_tasks(
+    current: &std::collections::HashMap<String, Vec<ProjectTask>>,
+    mut loaded: std::collections::HashMap<String, Vec<ProjectTask>>,
+    updated_projects: &std::collections::HashSet<String>,
+    optimistic_tasks: &std::collections::HashMap<String, ProjectTask>,
+) -> std::collections::HashMap<String, Vec<ProjectTask>> {
+    for project_id in updated_projects {
+        match current.get(project_id) {
+            Some(newer) => {
+                loaded.insert(project_id.clone(), newer.clone());
+            }
+            None => {
+                loaded.remove(project_id);
+            }
+        }
+    }
+    for (project_id, existing) in current {
+        if updated_projects.contains(project_id) {
+            continue;
+        }
+        let pending: Vec<ProjectTask> = existing
+            .iter()
+            .filter(|t| t.id.starts_with("pending:"))
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            loaded
+                .entry(project_id.clone())
+                .or_default()
+                .extend(pending);
+        }
+    }
+    for opt in optimistic_tasks.values() {
+        if updated_projects.contains(&opt.project_id) {
+            continue;
+        }
+        if let Some(list) = loaded.get_mut(&opt.project_id) {
+            if let Some(slot) = list.iter_mut().find(|t| t.id == opt.id && t.rev <= opt.rev) {
+                *slot = opt.clone();
+            }
+        }
+    }
+    loaded
 }
 
 /// One row of a grouped list: the task and how deep it nests.
@@ -277,6 +445,84 @@ pub fn open_rows(
     rows
 }
 
+/// Distinct non-empty list names present on a project's tasks, in stable order.
+pub fn lists_in(tasks: &[ProjectTask]) -> Vec<String> {
+    let mut lists = Vec::new();
+    for task in tasks {
+        if let Some(list) = task
+            .list
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !lists
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(list))
+            {
+                lists.push(list.to_owned());
+            }
+        }
+    }
+    lists
+}
+
+/// Filters tasks by optional list name and case-insensitive search query.
+pub fn filtered<'a>(
+    tasks: &'a [ProjectTask],
+    list: Option<&str>,
+    query: &str,
+) -> Vec<&'a ProjectTask> {
+    let list_filter = list.map(str::trim).filter(|s| !s.is_empty());
+    let needle = query.trim().to_lowercase();
+    tasks
+        .iter()
+        .filter(|task| {
+            if let Some(want) = list_filter {
+                let matches_list = task
+                    .list
+                    .as_deref()
+                    .is_some_and(|have| have.eq_ignore_ascii_case(want));
+                if !matches_list {
+                    return false;
+                }
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            let num = format!("#{}", task.number);
+            task.title.to_lowercase().contains(&needle)
+                || num.contains(&needle)
+                || task
+                    .details
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&needle))
+                || task
+                    .list
+                    .as_deref()
+                    .is_some_and(|l| l.to_lowercase().contains(&needle))
+                || task
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.label().to_lowercase().contains(&needle))
+        })
+        .collect()
+}
+
+/// Direct subtasks of `parent_id`, sorted by `order` then `number`.
+pub fn subtasks_of<'a>(tasks: &'a [ProjectTask], parent_id: &str) -> Vec<&'a ProjectTask> {
+    let mut kids: Vec<&ProjectTask> = tasks
+        .iter()
+        .filter(|t| t.parent_id.as_deref() == Some(parent_id) && t.state != State::Dropped)
+        .collect();
+    kids.sort_by(|a, b| {
+        a.order
+            .partial_cmp(&b.order)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.number.cmp(&b.number))
+    });
+    kids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +558,18 @@ mod tests {
             task("t_r", 4, "todo", json!({ "threadIds": ["th_run"] })),
             task("t_w", 5, "waiting", json!({})),
             task("t_d", 6, "done", json!({ "type": "question" })),
+            task(
+                "t_qr",
+                7,
+                "todo",
+                json!({ "type": "question", "threadIds": ["th_run"] })
+            ),
+            task(
+                "t_qw",
+                8,
+                "todo",
+                json!({ "type": "question", "threadIds": ["th_wait"] })
+            ),
         ]));
         let live = |id: &str| match id {
             "th_wait" => Some(ThreadLive::NeedsYou),
@@ -327,7 +585,9 @@ mod tests {
                 Status::NeedsYou,
                 Status::Doing,
                 Status::Waiting,
-                Status::Done
+                Status::Done,
+                Status::Doing,
+                Status::NeedsYou,
             ]
         );
     }
@@ -372,5 +632,119 @@ mod tests {
             .map(|(t, _)| t.number)
             .collect();
         assert_eq!(rows, vec![3, 2, 1, 6]);
+    }
+
+    #[test]
+    fn merge_loaded_tasks_preserves_newer_updates_and_pending_items() {
+        use std::collections::{HashMap, HashSet};
+        let mk = |project: &str, id: &str, num: u32, title: &str| {
+            serde_json::from_value::<ProjectTask>(json!({
+                "id": id,
+                "number": num,
+                "projectId": project,
+                "type": "task",
+                "title": title,
+                "state": "todo",
+                "threadIds": [],
+                "order": num,
+                "by": "agent",
+                "rev": 1,
+                "createdAt": "c",
+                "updatedAt": "u",
+            }))
+            .unwrap()
+        };
+        let current = HashMap::from([
+            ("p_a".into(), vec![mk("p_a", "t_a_new", 2, "Newer A")]),
+            ("p_cleared".into(), Vec::new()),
+            (
+                "p_c".into(),
+                vec![mk("p_c", "pending:1", 0, "Local pending")],
+            ),
+        ]);
+        let loaded = HashMap::from([
+            ("p_a".into(), vec![mk("p_a", "t_a_old", 1, "Stale A")]),
+            (
+                "p_cleared".into(),
+                vec![mk("p_cleared", "t_old", 1, "Deleted")],
+            ),
+            ("p_b".into(), vec![mk("p_b", "t_b", 1, "Project B")]),
+            ("p_c".into(), vec![mk("p_c", "t_c", 1, "Project C")]),
+        ]);
+        let updated = HashSet::from(["p_a".to_owned(), "p_cleared".to_owned()]);
+        let mut opt_c = mk("p_c", "t_c", 1, "Project C");
+        opt_c.state = State::Done;
+        let mut opt_stale = mk("p_b", "t_b", 1, "Stale optimistic B");
+        opt_stale.state = State::Done;
+        let mut loaded = loaded;
+        loaded.get_mut("p_b").unwrap()[0].rev = 2; // server moved ahead on another device
+        let optimistic = HashMap::from([("t_c".to_owned(), opt_c), ("t_b".to_owned(), opt_stale)]);
+
+        let merged = merge_loaded_tasks(&current, loaded, &updated, &optimistic);
+        assert_eq!(
+            merged["p_a"]
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t_a_new"]
+        );
+        assert!(merged["p_cleared"].is_empty());
+        assert_eq!(merged["p_b"][0].state, State::Todo); // newer server rev 2 wins over rev 1 optimistic
+        assert_eq!(
+            merged["p_c"]
+                .iter()
+                .map(|t| (t.id.as_str(), t.state))
+                .collect::<Vec<_>>(),
+            vec![("t_c", State::Done), ("pending:1", State::Todo)]
+        );
+    }
+
+    #[test]
+    fn decodes_lists_priority_kind_links_and_filters() {
+        let list = decode_list(&json!([
+            task(
+                "t_1",
+                1,
+                "doing",
+                json!({
+                    "title": "Build Linear table",
+                    "list": "Milestone 2",
+                    "priority": "high",
+                    "kind": "feature",
+                    "links": [{ "title": "Spec", "url": "https://example.com/spec" }]
+                })
+            ),
+            task(
+                "t_2",
+                2,
+                "todo",
+                json!({
+                    "title": "Fix crash on empty list",
+                    "list": "Backlog",
+                    "priority": "urgent",
+                    "kind": "bug"
+                })
+            ),
+            task(
+                "t_3",
+                3,
+                "todo",
+                json!({
+                    "title": "Subtask row",
+                    "parentId": "t_1",
+                    "list": "Milestone 2"
+                })
+            ),
+        ]));
+        assert_eq!(list[0].list.as_deref(), Some("Milestone 2"));
+        assert_eq!(list[0].priority, Some(Priority::High));
+        assert_eq!(list[0].work_kind, Some(WorkKind::Feature));
+        assert_eq!(list[0].links.len(), 1);
+        assert_eq!(list[0].links[0].label(), "Spec");
+        assert_eq!(lists_in(&list), vec!["Milestone 2", "Backlog"]);
+        assert_eq!(filtered(&list, Some("Milestone 2"), "").len(), 2);
+        assert_eq!(filtered(&list, None, "crash").len(), 1);
+        assert_eq!(filtered(&list, None, "#2").len(), 1);
+        assert_eq!(subtasks_of(&list, "t_1").len(), 1);
     }
 }

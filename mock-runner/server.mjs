@@ -182,8 +182,11 @@ if (process.env.TB_MOCK_REVIEWERS) {
   accounts = [
     ...accounts,
     { id: 'grok-main', provider: 'grok', title: 'Grok · alex@example.com', configDir: '~/.grok', models: [{ id: 'grok-4.7', model: 'grok-4.7', title: 'grok-4.7', effortLevels: ['low', 'medium', 'high'] }] },
-    { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '~/.config/opencode', models: [{ id: 'google/gemini-4-neon', model: 'google/gemini-4-neon', title: 'google/gemini-4-neon', effortLevels: ['low', 'medium', 'high'] }, { id: 'zai/glm-5', model: 'zai/glm-5', title: 'zai/glm-5' }] },
   ];
+}
+// The spend spec uses the same OpenCode login, without adding it to a pool.
+if (process.env.TB_MOCK_REVIEWERS || process.env.TB_MOCK_OPENCODE_SPEND) {
+  accounts.push({ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '~/.config/opencode', models: [{ id: 'google/gemini-4-neon', model: 'google/gemini-4-neon', title: 'google/gemini-4-neon', effortLevels: ['low', 'medium', 'high'] }, { id: 'zai/glm-5', model: 'zai/glm-5', title: 'zai/glm-5' }] });
 }
 // TB_MOCK_GROK_OUT: a Grok login with the reading Grok's _x.ai/billing gave
 // Mike's on 24 Nov 2026 (the week's share used up, back when it resets), for
@@ -309,6 +312,13 @@ let pools = [
   { id: 'personal', title: 'Personal', accountIds: ['codex-main', 'claude-3'], icon: 'hammer' },
   { id: 'weekends', title: 'Weekends', accountIds: ['claude-4'], icon: 'moon' },
 ];
+// TB_MOCK_REVIEWERS's Grok and OpenCode logins get their built-in pools too,
+// one per provider, as the runner works them out.
+if (process.env.TB_MOCK_REVIEWERS) {
+  pools.splice(3, 0,
+    { id: 'grok', title: 'Grok', accountIds: ['grok-main'], builtIn: true },
+    { id: 'opencode', title: 'OpenCode', accountIds: ['opencode-main'], builtIn: true });
+}
 const poolOf = (id) => pools.find((pool) => pool.id === id);
 // The room a login has: the tighter of its 5-hour and weekly windows; none
 // when it's blocked. Unknown usage counts as room.
@@ -357,6 +367,11 @@ const clis = [
 ];
 // The Settings window's settings, as a runner with a key set and a little
 // spent would have them, so a shot of it has something in every row.
+// The Convex panel's made-up deployments (mock.convexPanel): a local one is
+// at this Mac's own address, as the runner sends it.
+const MOCK_LOCAL_DEPLOYMENT = 'local-alex-walkies';
+const mockDeploymentUrl = (deployment) => deployment === MOCK_LOCAL_DEPLOYMENT ? 'http://127.0.0.1:3210'
+  : deployment === 'busy-bear-456' ? 'https://busy-bear-456.ap-southeast-2.convex.cloud' : `https://${deployment}.convex.cloud`;
 // Settings › Phone & browser: what the demo shows as paired. The
 // deployment and site are made up, so a demo pairing link opens nothing.
 const DEMO_DEPLOYMENT = 'https://demo-bear-123.convex.cloud';
@@ -388,7 +403,7 @@ const devicesRefusal = () => {
 
 let mockInstructions = { text: '' };
 const settings = {
-  defaultCwd: defaults.cwd, idleMinutes: 30, maxLiveCLIs: 6, followMain: true, bulletReplies: true, oneReply: true, labReview: true, labReviewers: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'claude', effort: 'xhigh' }], labPanel: [], labPanelLines: 150, keepAwake: true, fullSync: false, spareWeek: true, quietInbox: false,
+  defaultCwd: defaults.cwd, idleMinutes: 30, maxLiveCLIs: 6, followMain: true, bulletReplies: true, oneReply: true, labReview: true, labReviewers: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'claude', effort: 'xhigh' }], labPanel: [], labPanelLines: 150, keepAwake: true, fullSync: false, spareWeek: true, quietInbox: false, prAutoFix: true, prAutoFixAlso: [], prAutoFixNever: [], outsideHold: true,
   models: {
     pool: 'claude',
     privateFolders: ['~/dev/clients/acme'],
@@ -468,6 +483,19 @@ let yearTokenFlow;
 // mac-mini's switch, and its send held by mock.holdShares until
 // mock.releaseShares, so the spinner can be looked at.
 let loginShare;
+// Experiment runnerScreens (RunnerInfo.screen): each runner's shared screen.
+// This Mac's is off; mac-mini's waits for macOS's permission (and keeps its
+// hand-written address, which wins: runners.list gives it without its
+// sign-in, screen.open whole). screen.set answers starting and stays
+// there until mock.screen moves it on, as Voxl's download takes a while.
+const runnerScreens = new Map([
+  ['runner_mock', { state: 'off' }],
+  ['runner_mini', { state: 'needs-permission', needs: ['screen', 'input'], host: 'mac-mini.example.ts.net' }],
+]);
+// mac-mini's hand-written screen address, as this Mac's runner.json has it.
+const MINI_SCREEN_URL = 'https://mac-mini.example.ts.net:6901/?token=handwritten';
+// The demo thread screen.approve answers as the one it started.
+const SCREEN_APPROVE_THREAD = 'demo_settings_tabs';
 let shareHold;
 // Files on mac-mini's Mac that its threads name (docs/protocol/runners.md, "Other
 // runners' threads"): the picture is a real PNG, the rest text. None of
@@ -538,6 +566,10 @@ function mockExperiments() {
     ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
+    // Describing a thread to the librarian in Open Anything, with TB_MOCK_ASK (ASK_ANSWERS).
+    ...(process.env.TB_MOCK_ASK ? ['askBox'] : []),
+    // The Live pages list, with TB_MOCK_PAGES_LIST (addLivePagesList).
+    ...(process.env.TB_MOCK_PAGES_LIST ? ['livePagesList'] : []),
   ];
 }
 
@@ -646,6 +678,44 @@ async function archiveRequest(method, p) {
   };
 }
 
+// TB_MOCK_ASK: the askBox experiment (docs/protocol/threads.md, "Asking for a
+// thread"). No model here, so the librarian's answers are canned, by a word
+// in what was typed: the first of these whose word it has. The upload one's
+// first hit is sure, with a hit for a thread the app hasn't got (left out
+// there) and a maybe after it; the poster is a maybe alone; "offline" fails
+// as a model that didn't answer does; anything else finds nothing.
+// TB_MOCK_ASK_MS slows every answer, for the Looking row. `mock.asked` says
+// how often it was warmed and what it was asked, with the experiment off
+// too, where an app that asks at all is the bug.
+const ASK_ANSWERS = [
+  {
+    words: ['upload', 'crash'],
+    hits: [
+      { threadId: 'demo_upload_resume', sure: true, brief: 'Uploads pick up from the last finished chunk. Waiting on you to try a forced quit.' },
+      { threadId: 'th_on_another_runner', sure: false, brief: 'Not one of the app\'s threads.' },
+      { threadId: 'demo_release_notes', sure: false, brief: 'The 0.4 notes are drafted, with uploads resuming at the top.' },
+    ],
+  },
+  {
+    words: ['poster', 'flyer'],
+    hits: [{ threadId: 'demo_codex_poster', sure: false, brief: 'Stopped at the usage limit before the poster was drawn.' }],
+  },
+];
+const asked = { warms: 0, texts: [] };
+
+async function askRequest(method, p) {
+  if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+  const text = String(p.text ?? '').slice(0, 500).toLowerCase();
+  if (method === 'ask.warm') asked.warms += 1;
+  else asked.texts.push(text);
+  if (!process.env.TB_MOCK_ASK) return method === 'ask.warm' ? { off: 'experiment' } : { hits: [], off: 'experiment' };
+  if (method === 'ask.warm') return {};
+  await sleep(Number(process.env.TB_MOCK_ASK_MS ?? 150));
+  if (text.includes('offline')) throw rpcError(-32000, "The librarian's model didn't answer in 20 seconds.");
+  const answer = ASK_ANSWERS.find((a) => a.words.some((w) => text.includes(w)));
+  return { hits: answer ? answer.hits.slice(0, 3) : [] };
+}
+
 // TB_MOCK_RECIPES: seeds sample recipes in every state (and their demo runs)
 // (docs/protocol/projects.md, "Recipes"): three on with a month of made-up runs, one
 // off, the rest not added. The ones that come with Threadbear use their
@@ -686,7 +756,7 @@ function addRecipesDemo() {
       { title: 'Daily brief', reply: '**Today**\n- 9:00 school assembly\n- 13:00 lunch with Jo\n\n**Needs you**\n- The plumber can come Thursday or Friday: pick one', card: { headline: 'The plumber wants a day', options: ['Thursday', 'Friday', 'Neither'] } },
     ],
     state: 'on', schedules: [{ id: 'sch_daily-brief', title: 'Daily brief', paused: false, nextRunAt: new Date(at(-1, 6, 30)).toISOString(), whenText: 'Every day at 6:30' }] });
-  make({ id: 'email-watcher', name: 'Email watcher', icon: '✉️', color: '#4a7bd8', experiment: 'mailWatch', when: 'Every 5 minutes',
+  make({ id: 'email-watcher', name: 'Email watcher', icon: '✉️', color: '#4a7bd8', feature: 'mailWatch', when: 'Every 5 minutes',
     description: "New emails wake the threads waiting on them, reach the threads they're about, or wait on a twice-daily list.",
     about: 'Every few minutes the runner looks at your new emails and a small model sorts them against your threads. A reply a thread was waiting on wakes it; an email about a thread\'s work is kept for it; anything else that needs you goes on a list that comes twice a day.',
     example: '**4 pm list**\n- Ana: invoice for October, wants it by Friday. *Suggest: reply with the PDF.*\n- GitHub: a security advisory on a package you use. *Suggest: start a thread to update it.*',
@@ -802,6 +872,104 @@ async function recipeRequest(client, method, p) {
   throw rpcError(-32601, `Unknown method ${method}`);
 }
 
+// TB_MOCK_PAGES_LIST: the Live pages list (docs/protocol/connection.md,
+// `artifacts.list`), with the livePagesList experiment on. Seven made-up
+// pages: two in Walkies and three in Threadbear, each from a demo thread of
+// that project, and two in no project. Between them: a shared page that
+// holds data, a private one, some not on the web, two opened only once
+// (which the list's filter hides), one whose file has gone, and one that's
+// only a web copy. The files are real ones in a temp folder, so the app's
+// viewer can show them. Without the switch `artifacts.list` says the list
+// is off, as a runner with the experiment off does.
+const livePages = new Map();
+const pageSource = (file) => crypto.createHash('sha256').update(file).digest('hex');
+function addLivePagesList() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-mock-live-pages-'));
+  const minutes = (n) => Date.now() - n * 60_000;
+  const make = ({ file, title, write = true, ...rest }) => {
+    const full = path.join(dir, file);
+    if (write) fs.writeFileSync(full, `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>body{font:16px system-ui;margin:40px;background:#16181d;color:#e8e8ea}h1{font-size:28px}</style></head><body><h1>${title}</h1><p>A page the mock runner made for the Live pages list.</p></body></html>\n`);
+    livePages.set(pageSource(full), { title, path: full, threads: [], opens: 2, ...rest });
+  };
+  make({ file: 'share-button-colours.html', title: 'Share button colours', threads: ['demo_button_colour'], url: 'https://pages.example.test/a/k3v9share', visibility: 'private', shownByAgent: true, opens: 3, at: minutes(12) });
+  make({ file: 'settings-tabs.html', title: 'Settings tabs mockup', threads: ['demo_settings_tabs'], shownByAgent: true, opens: 1, at: minutes(40) });
+  make({ file: 'release-notes.html', title: 'Release notes 0.4 preview', threads: ['demo_release_notes'], shownByAgent: true, opens: 4, at: minutes(60 * 3) });
+  make({ file: 'scratch-chart.html', title: 'Scratch chart', opens: 1, at: minutes(60 * 26) });
+  make({ file: 'walk-rsvp.html', title: 'Walk sharing RSVP', threads: ['demo_dark_mode', 'demo_button_colour'], url: 'https://pages.example.test/a/p7walkrsvp', visibility: 'public', hasTables: true, shownByAgent: true, opens: 6, at: minutes(60 * 24 * 2) });
+  // Its file was deleted after it was shown.
+  make({ file: 'storage-options.html', title: 'Storage options compared', write: false, threads: ['demo_sqlite_vs_files'], shownByAgent: true, at: minutes(60 * 24 * 5) });
+  // A web copy made on another Mac: no file here to open.
+  livePages.set(pageSource('/Users/alex/Desktop/launch-party.html'), { title: 'Launch party invite', threads: [], url: 'https://pages.example.test/a/q2launch', visibility: 'public', hasTables: true, opens: 0, at: minutes(60 * 24 * 9) });
+}
+if (process.env.TB_MOCK_PAGES_LIST) addLivePagesList();
+
+// `LivePage[]`, newest first: each page's threads and their projects are
+// looked up as the list is read, as the runner's are.
+function livePagesNow() {
+  return [...livePages.entries()].map(([id, page]) => {
+    const from = page.threads.map((t) => threads.get(t)?.summary).filter(Boolean);
+    const seen = new Set();
+    const inProjects = from.flatMap((t) => t.projects ?? []).filter((x) => !seen.has(x.id) && seen.add(x.id)).map((x) => ({ id: x.id, title: x.title }));
+    const oneOff = page.opens <= 1 && page.visibility !== 'public' && !page.hasTables;
+    return {
+      id, title: page.title, ...(page.path ? { path: page.path } : {}), ...(page.path && !fs.existsSync(page.path) ? { missing: true } : {}),
+      ...(page.url ? { url: page.url, visibility: page.visibility ?? 'private' } : {}), ...(page.url && page.hasTables ? { hasTables: true } : {}),
+      threads: from.map((t) => ({ id: t.id, title: t.title })), projects: inProjects,
+      ...(page.shownByAgent ? { shownByAgent: true } : {}), opens: page.opens, ...(oneOff ? { oneOff: true } : {}), at: page.at,
+    };
+  }).sort((a, b) => b.at - a.at);
+}
+function livePagesChanged() {
+  broadcast('artifacts.updated', { pages: livePagesNow() });
+}
+function livePagesRequest(method, p) {
+  if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+  if (!process.env.TB_MOCK_PAGES_LIST) return method === 'artifacts.list' ? { on: false, pages: [] } : method === 'artifacts.forget' ? { forgotten: false } : {};
+  switch (method) {
+    case 'artifacts.list':
+      return { on: true, pages: livePagesNow() };
+    case 'artifacts.recordOpen': {
+      if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path)) throw rpcError(-32602, 'Choose a local HTML file.');
+      const id = pageSource(p.path);
+      const page = livePages.get(id) ?? { title: path.basename(p.path), path: p.path, threads: [], opens: 0 };
+      page.opens += 1;
+      page.at = Date.now();
+      if (typeof p.threadId === 'string' && threads.has(p.threadId)) page.threads = [p.threadId, ...page.threads.filter((t) => t !== p.threadId)];
+      livePages.set(id, page);
+      livePagesChanged();
+      return {};
+    }
+    case 'artifacts.forget': {
+      const page = livePages.get(String(p.id ?? ''));
+      // A web copy still up stays listed, with no path.
+      if (page?.url) delete page.path;
+      else livePages.delete(String(p.id ?? ''));
+      if (page) livePagesChanged();
+      return { forgotten: Boolean(page) && !page.url };
+    }
+  }
+  throw rpcError(-32601, `Unknown method ${method}`);
+}
+// `artifacts.manage` with `source`, a row's id, in place of a path: a web
+// copy with no file on this Mac is looked up, shared, made private or taken
+// down by it.
+function manageLivePage(p) {
+  const page = livePages.get(p.source);
+  const now = () => ({ available: true, url: page?.url ?? null, visibility: page?.url ? page.visibility ?? 'private' : null });
+  if (p.action === 'status') return { ...now(), changed: false };
+  if (!page?.url || (typeof p.expected === 'string' && p.expected !== page.url)) return { ...now(), changed: false };
+  if (p.action === 'setVisibility' && (p.visibility === 'public' || p.visibility === 'private')) page.visibility = p.visibility;
+  else if (p.action === 'unpublish' && typeof p.expected === 'string') {
+    delete page.url;
+    delete page.visibility;
+    delete page.hasTables;
+    // Nothing left of one that was only a web copy.
+    if (!page.path) livePages.delete(p.source);
+  } else throw rpcError(-32602, 'Open the HTML file to change its web copy.');
+  livePagesChanged();
+  return { ...now(), changed: true };
+}
+
 // TB_MOCK_LIVE_PAGES=<an .html file>: demo_live_page, a thread whose reply
 // shows that page as a live page.
 function addLivePageDemo(page) {
@@ -825,6 +993,8 @@ function addLivePageDemo(page) {
 const MOCK_PR_URL = 'https://github.com/acme/app/pull/72';
 // Set once a TB_MOCK_PR_DRAFT draft is marked ready, so it stays open.
 let mockPrReadied = false;
+// The PRs whose auto-fix wand is on (`prWatch.set`).
+const mockPrWatched = new Set();
 const mockPr = {
   url: MOCK_PR_URL, owner: 'acme', repo: 'app', number: 72, title: 'Fewer approvals when a fork brings in a release', author: 'ianmacartney',
   state: 'open', head: 'approvals-fixes', base: 'main', additions: 33, deletions: 11, changedFiles: 2,
@@ -1005,6 +1175,7 @@ async function handle(client, { id, method, params = {} }) {
 }
 
 let mockArtifacts;
+let mockAccessRequests = [];
 
 async function dispatch(client, method, p) {
   if (coordinatorRequest && (method.startsWith('coordinators.') || ['mock.coordinatorFinish', 'mock.coordinatorVerify', 'mock.coordinatorNotesChanged', 'mock.coordinatorAsk', 'mock.coordinatorTaskBoard'].includes(method))) {
@@ -1014,8 +1185,49 @@ async function dispatch(client, method, p) {
   switch (method) {
     case 'mock.artifacts':
       mockArtifacts = new Map();
+      mockAccessRequests = [];
+      broadcast('artifacts.accessRequests', { requests: [] });
       return {};
+    case 'mock.accessRequest': {
+      const req = {
+        id: typeof p.id === 'string' ? p.id : `req_${mockAccessRequests.length + 1}`,
+        slug: typeof p.slug === 'string' ? p.slug : 'mock-artifact',
+        title: typeof p.title === 'string' ? p.title : 'Trip plan',
+        ...(typeof p.requesterName === 'string' && p.requesterName ? { requesterName: p.requesterName } : {}),
+        requestedAt: Date.now(),
+      };
+      mockAccessRequests = [req, ...mockAccessRequests.filter((r) => r.id !== req.id)];
+      broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
+      return { request: req };
+    }
+    case 'artifacts.accessRequests':
+      return { requests: mockAccessRequests };
+    case 'artifacts.resolveAccessRequest': {
+      const req = mockAccessRequests.find((r) => r.id === p.id);
+      if (!req) return { ok: false, changed: false, error: 'Access request not found.' };
+      if (p.action === 'makePublic') {
+        mockAccessRequests = mockAccessRequests.filter((r) => r.slug !== req.slug);
+        if (mockArtifacts) {
+          for (const [k, entry] of mockArtifacts.entries()) {
+            if (entry.url.endsWith(`/a/${req.slug}`)) {
+              mockArtifacts.set(k, { ...entry, visibility: 'public' });
+            }
+          }
+        }
+        broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
+        broadcast('artifacts.visibilityChanged', { slug: req.slug, visibility: 'public' });
+        return { ok: true, slug: req.slug, visibility: 'public', changed: true };
+      }
+      mockAccessRequests = mockAccessRequests.filter((r) => r.id !== req.id);
+      broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
+      return { ok: true, slug: req.slug, changed: true };
+    }
+    case 'artifacts.list':
+    case 'artifacts.recordOpen':
+    case 'artifacts.forget':
+      return livePagesRequest(method, p);
     case 'artifacts.manage': {
+      if (p.path === undefined && typeof p.source === 'string' && process.env.TB_MOCK_PAGES_LIST) return manageLivePage(p);
       if (!mockArtifacts) return { available: false };
       let entry = mockArtifacts.get(p.path) ?? null;
       if (p.action === 'status') {
@@ -1210,7 +1422,31 @@ async function dispatch(client, method, p) {
     case 'usage.stats': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       const days = p.days ?? 8;
-      if (!Number.isInteger(days) || days < 1 || days > 14) throw rpcError(-32602, 'days must be a whole number from 1 to 14');
+      if (!Number.isInteger(days) || days < 1 || days > 92) throw rpcError(-32602, 'days must be a whole number from 1 to 92');
+      return mockUsageStats(days);
+    }
+    // The Usage panel's refresh (docs/protocol/settings.md): a moment's wait
+    // so the spinner shows, then Codex read again, a little lower each time.
+    // The soft one, as the panel opens, takes as long as the real runner's
+    // can (every login read again, up to 20 seconds), so the panel has to
+    // draw what usage.stats already has rather than wait for it.
+    case 'usage.refresh': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      const days = p.days ?? 8;
+      if (!Number.isInteger(days) || days < 1 || days > 92) throw rpcError(-32602, 'days must be a whole number from 1 to 92');
+      if (!p.force) await new Promise((r) => setTimeout(r, 20_000));
+      if (p.force) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const codex = accounts.find((a) => a.provider === 'codex' && a.usage);
+        if (codex) {
+          codex.usage = {
+            ...codex.usage,
+            readAt: new Date().toISOString(),
+            windows: (codex.usage.windows ?? []).map((w) => ({ ...w, remainingPercent: Math.max(0, w.remainingPercent - 6) })),
+          };
+          broadcast('accounts.updated', { accounts: publicAccounts() });
+        }
+      }
       return mockUsageStats(days);
     }
     case 'clis.list':
@@ -1457,6 +1693,11 @@ async function dispatch(client, method, p) {
         s.effort = defaults.efforts[s.provider];
       }
       for (const key of ['title', 'cwd', 'accountId', 'permissionMode']) if (p[key] !== undefined) s[key] = p[key];
+      if (p.permissionMode === 'full' && s.outside) {
+        delete s.outside;
+      } else if (p.permissionMode !== undefined && s.outside) {
+        delete s.outside.savedMode;
+      }
       // A login named pins the thread; null pins it where it is; a pool id
       // puts it in that pool, moving it onto one of the pool's logins if
       // its own isn't in it.
@@ -1494,6 +1735,8 @@ async function dispatch(client, method, p) {
         const untilRestart = p.snoozedUntil === 'restart';
         s.snoozedUntil = untilRestart ? '9999-12-31T00:00:00.000Z' : p.snoozedUntil ?? undefined;
         s.snoozedUntilRestart = untilRestart || undefined;
+        // Or until the Inbox empties, with a time (docs/protocol/hibernation.md, "Or if inbox empties").
+        s.wakeOnEmptyInbox = (p.wakeOnEmptyInbox === true && !untilRestart && Boolean(s.snoozedUntil)) || undefined;
         delete s.wakeWhen;
         delete s.waitingOn;
         delete s.awaitingAppRestart;
@@ -1779,15 +2022,26 @@ async function dispatch(client, method, p) {
       // `key` says how panels.convexKey answers: "none" (the default, the
       // CLI's own error), "ok" (a made-up key), "signedOut" (-32040, until a
       // sign-in through panels.convexLogin) or "noAccess" (-32041).
+      // `local`: the project is on a local deployment (convex dev's own, on
+      // this Mac), with the cloud ones still in its menu.
       const t = need(p.threadId);
-      const deployment = 'happy-otter-123';
+      const deployment = p.local ? MOCK_LOCAL_DEPLOYMENT : 'happy-otter-123';
       t.summary.panels = [{ id: 'convex.dashboard', title: 'Convex', kind: 'url', patch: 'convex',
         url: `https://dashboard.convex.dev/d/${deployment}`,
-        convex: { deployment, deploymentUrl: `https://${deployment}.convex.cloud`, team: 'alex', project: 'walkies' } }];
+        convex: { deployment, deploymentUrl: mockDeploymentUrl(deployment), team: 'alex', project: 'walkies' } }];
+      t.convexLocal = p.local === true;
       t.convexKeyRequests ??= [];
       t.convexKeyMode = p.key ?? 'none';
       broadcastSummary(t.summary.id);
       return { keyRequests: t.convexKeyRequests };
+    }
+    case 'mock.threadByTitle': {
+      // A thread's summary as the mock runner has it, found by title. Not
+      // `mock.thread`, which makes one (further down): a second case of that
+      // name never ran, and this one shadowed it (3 Dec).
+      const t = [...threads.values()].find((x) => x.summary.title === p.title);
+      if (!t) throw rpcError(-32602, `no thread called ${p.title}`);
+      return { thread: t.summary };
     }
     case 'mock.convexKeyRequests': {
       // What the app has asked panels.convexKey for so far.
@@ -1802,19 +2056,19 @@ async function dispatch(client, method, p) {
       return { panels: t.summary.panels };
     }
     case 'panels.convexDeployments': {
-      need(p.threadId);
+      const t = need(p.threadId);
       return { deployments: [
-        { deployment: 'happy-otter-123', deploymentUrl: 'https://happy-otter-123.convex.cloud', label: 'Development' },
-        { deployment: 'busy-bear-456', deploymentUrl: 'https://busy-bear-456.ap-southeast-2.convex.cloud', label: 'Production' },
+        ...(t.convexLocal ? [{ deployment: MOCK_LOCAL_DEPLOYMENT, deploymentUrl: mockDeploymentUrl(MOCK_LOCAL_DEPLOYMENT), label: 'Local' }] : []),
+        { deployment: 'happy-otter-123', deploymentUrl: mockDeploymentUrl('happy-otter-123'), label: 'Development' },
+        { deployment: 'busy-bear-456', deploymentUrl: mockDeploymentUrl('busy-bear-456'), label: 'Production' },
       ] };
     }
     case 'panels.convexKey': {
       const t = need(p.threadId);
       (t.convexKeyRequests ??= []).push({ deployment: p.deployment, renew: p.renew === true });
-      const deployment = p.deployment ?? 'happy-otter-123';
+      const deployment = p.deployment ?? (t.convexLocal ? MOCK_LOCAL_DEPLOYMENT : 'happy-otter-123');
       if (t.convexKeyMode === 'ok') {
-        const deploymentUrl = deployment === 'busy-bear-456' ? 'https://busy-bear-456.ap-southeast-2.convex.cloud' : `https://${deployment}.convex.cloud`;
-        return { deployment, deploymentUrl, adminKey: `mock-admin-key|${deployment}` };
+        return { deployment, deploymentUrl: mockDeploymentUrl(deployment), adminKey: `mock-admin-key|${deployment}` };
       }
       if (t.convexKeyMode === 'signedOut') throw rpcError(-32040, "The runner's Convex CLI isn't signed in.");
       if (t.convexKeyMode === 'noAccess') throw rpcError(-32041, "The runner's Convex login can't reach this deployment.");
@@ -1969,7 +2223,22 @@ async function dispatch(client, method, p) {
         t.highlightsFailed = (t.highlightsFailed ?? 0) + 1;
         throw rpcError(-32000, 'Highlights are temporarily unavailable');
       }
-      return highlights.get(t.summary.id) ?? t.fixtureHighlights ?? { highlights: [], edited: [] };
+      const list = highlights.get(t.summary.id) ?? t.fixtureHighlights ?? { highlights: [], edited: [] };
+      // TB_MOCK_PR_ROW: the mock's PR as a link the thread mentioned, so its
+      // row and its tab have an auto-fix wand. Each PR row says whether its
+      // wand is on, as the runner's does on the way out.
+      const rows = process.env.TB_MOCK_PR_ROW && !list.highlights.some((h) => h.url === MOCK_PR_URL)
+        ? [...list.highlights, { id: `pr:${MOCK_PR_URL}`, kind: 'pr', title: 'acme/app#72', url: MOCK_PR_URL, how: 'mentioned', seq: 1, lastSeq: 1, at: iso() }]
+        : list.highlights;
+      return { ...list, highlights: rows.map((h) => (h.kind === 'pr' && mockPrWatched.has(h.url) ? { ...h, watched: true } : h)) };
+    }
+    case 'prWatch.set': {
+      need(p.threadId);
+      for (const url of p.urls ?? []) {
+        if (p.on) mockPrWatched.add(url);
+        else mockPrWatched.delete(url);
+      }
+      return { watched: [...mockPrWatched] };
     }
     case 'threads.removeHighlight':
     case 'mock.unpin': {
@@ -2166,17 +2435,50 @@ async function dispatch(client, method, p) {
     }
     case 'runners.list':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
-      // With what each one's heartbeat says, for the Runners panel: mac-mini
+      // With what each one's heartbeat says, for Settings > Runners: mac-mini
       // a release behind and up for a day.
       return {
         runners: runners.map((r) => ({
           id: r.id, name: r.name, icon: r.icon, online: true, lastSeenAt: iso(), self: r.self,
           ...(r.self
             ? { version: '0.1.0+20261105T064853Z-c4d90ca', release: '20261105T064853Z-c4d90ca', startedAt: iso(-16 * 60_000) }
-            : { version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-26 * 3_600_000) }),
+            : { version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-26 * 3_600_000),
+              // Experiment runnerScreens: its screen's address, from runner.json.
+              ...(r.name === 'mac-mini' ? { screenUrl: MINI_SCREEN_URL.split('?')[0] } : {}) }),
+          ...(runnerScreens.has(r.id) ? { screen: runnerScreens.get(r.id) } : {}),
         })).concat(MORE_RUNNERS.map((r) => ({ id: r.id, name: r.name, icon: r.icon, online: true, lastSeenAt: iso(), self: false,
           version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-3 * 3_600_000) }))),
       };
+    // Experiment runnerScreens (docs/protocol/types.md RunnerInfo.screen).
+    case 'screen.set': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (!runnerScreens.has(p.runnerId)) throw rpcError(-32602, "That runner can't share its screen.");
+      if (typeof p.on !== 'boolean') throw rpcError(-32602, 'on must be true or false');
+      const screen = p.on ? { state: 'starting' } : { state: 'off' };
+      runnerScreens.set(p.runnerId, screen);
+      return { screen };
+    }
+    case 'screen.open': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (runners.find((r) => r.id === p.runnerId)?.name === 'mac-mini') return { url: MINI_SCREEN_URL };
+      const screen = runnerScreens.get(p.runnerId);
+      if (screen?.state !== 'on') throw rpcError(-32602, "That runner's screen isn't on.");
+      const name = runners.find((r) => r.id === p.runnerId)?.name ?? p.runnerId;
+      return { url: `https://${screen.host ?? `${name}.example.ts.net`}:6901/?token=mock-screen-password` };
+    }
+    case 'screen.approve': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (!runnerScreens.has(p.runnerId)) throw rpcError(-32602, "That runner can't share its screen.");
+      if (p.runnerId === SELF_RUNNER.id) return { opened: 'settings' };
+      return { threadId: SCREEN_APPROVE_THREAD };
+    }
+    case 'mock.screen': {
+      // A runner's screen as its next heartbeat would say: { runnerId, state, needs?, host? }.
+      if (!runnerScreens.has(p.runnerId)) throw rpcError(-32602, `No screen for ${p.runnerId}`);
+      const name = runners.find((r) => r.id === p.runnerId)?.name ?? p.runnerId;
+      runnerScreens.set(p.runnerId, { state: p.state, ...(p.needs ? { needs: p.needs } : {}), host: p.host ?? `${name}.example.ts.net` });
+      return { ok: true };
+    }
     case 'runners.stats': {
       // Each runner's machine figures, a little different each ask.
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
@@ -2257,7 +2559,6 @@ async function dispatch(client, method, p) {
     case 'projects.create':
     case 'projects.update':
     case 'projects.setIcon':
-    case 'projects.refreshTasks':
     case 'projects.merge':
     case 'projects.delete':
     case 'threads.setProjects':
@@ -2288,6 +2589,10 @@ async function dispatch(client, method, p) {
     case 'archive.search':
     case 'archive.read':
       return archiveRequest(method, p);
+    // Describing a thread to the librarian in Open Anything, with TB_MOCK_ASK.
+    case 'ask.warm':
+    case 'ask.threads':
+      return askRequest(method, p);
     case 'connectors.status':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       if (p.refresh) connectors = { ...connectors, checkedAt: iso() };
@@ -2308,6 +2613,46 @@ async function dispatch(client, method, p) {
       return { files: mockPr.files };
     case 'github.prStates':
       return { states: Object.fromEntries((p.urls ?? []).filter((u) => String(u).startsWith(MOCK_PR_URL)).map((u) => [u, mockPr.state])) };
+    case 'github.repoPrs': {
+      const folders = Array.isArray(p.folders) ? p.folders : [];
+      if (!folders.length) return { prs: [], repos: [] };
+      const all = [
+        {
+          url: MOCK_PR_URL,
+          owner: mockPr.owner,
+          repo: mockPr.repo,
+          number: mockPr.number,
+          title: mockPr.title,
+          author: mockPr.author,
+          state: mockPr.state,
+          head: mockPr.head,
+          base: mockPr.base,
+          additions: mockPr.additions,
+          deletions: mockPr.deletions,
+          review: mockPr.review,
+          ci: 'passed',
+          updatedAt: iso(),
+        },
+        {
+          url: `https://github.com/${mockPr.owner}/${mockPr.repo}/pull/${mockPr.number - 1}`,
+          owner: mockPr.owner,
+          repo: mockPr.repo,
+          number: mockPr.number - 1,
+          title: 'Add Watch Tower board across projects',
+          author: 'mikecann',
+          state: 'merged',
+          head: 'feat/watch-tower',
+          base: 'main',
+          additions: 214,
+          deletions: 19,
+          review: 'approved',
+          ci: 'passed',
+          updatedAt: iso(-3600_000),
+        },
+      ];
+      const prs = p.state === 'all' ? all : all.filter((x) => x.state === 'open' || x.state === 'draft');
+      return { prs, repos: [`${mockPr.owner}/${mockPr.repo}`] };
+    }
     case 'github.prAct': {
       await new Promise((resolve) => setTimeout(resolve, 400));
       if (p.action === 'close') mockPr.state = 'closed';
@@ -2362,6 +2707,16 @@ async function dispatch(client, method, p) {
       if (p.fullSync !== undefined) settings.fullSync = Boolean(p.fullSync);
       if (p.spareWeek !== undefined) settings.spareWeek = Boolean(p.spareWeek);
       if (p.quietInbox !== undefined) settings.quietInbox = Boolean(p.quietInbox);
+      if (p.prAutoFix !== undefined) settings.prAutoFix = Boolean(p.prAutoFix);
+      for (const key of ['prAutoFixAlso', 'prAutoFixNever']) {
+        if (p[key] === undefined) continue;
+        // As the runner: owners (acme), repos (acme/api) or *.
+        if (!Array.isArray(p[key]) || p[key].some((e) => typeof e !== 'string' || !/^(?:\*|[A-Za-z0-9_.][A-Za-z0-9_.-]*(?:\/(?:\*|[A-Za-z0-9_.][A-Za-z0-9_.-]*))?)$/.test(e))) {
+          throw rpcError(-32602, `${key} must be a list of up to 100 owners (acme), repos (acme/api) or *`);
+        }
+        settings[key] = [...new Set(p[key])];
+      }
+      if (p.outsideHold !== undefined) settings.outsideHold = Boolean(p.outsideHold);
       const m = p.models ?? {};
       if (m.pool !== undefined) {
         if (m.pool !== null && !poolOf(m.pool)) throw rpcError(-32602, `No pool called ${m.pool}`);
@@ -2447,14 +2802,6 @@ async function dispatch(client, method, p) {
     case 'mock.forgetSubagent': {
       const t = need(p.threadId);
       t.subagentEvents?.delete(p.subagentId);
-      return { ok: true };
-    }
-    case 'mock.boardMore': {
-      const t = need(p.threadId);
-      const project = needProject(t.summary.projects[0].id);
-      const count = Math.min(30, Math.max(0, Math.trunc(p.count ?? 5)));
-      for (let n = 1; n <= count; n += 1) project.tasks.items.push({ id: `board_more_${n}`, title: `Additional board card ${n}`, url: `https://www.notion.so/board_more_${n}`, status: 'To do', who: [] });
-      broadcastProjects();
       return { ok: true };
     }
     case 'mock.phoneOnlyPicture': {
@@ -2583,6 +2930,8 @@ async function dispatch(client, method, p) {
       return { params: lastMove ?? null };
     case 'mock.lastArchive':
       return { params: lastArchive ?? null };
+    case 'mock.asked':
+      return asked;
     case 'mock.quietArchive': {
       // The quiet inbox archived these threads today, a minute apart, the
       // first newest (docs/protocol/threads.md, "Inbox guess"). `refuse`:
@@ -2827,6 +3176,20 @@ async function dispatch(client, method, p) {
       const t = need(p.threadId);
       if (p.needs !== undefined) t.summary.needs = p.needs;
       setStatus(t.summary.id, p.status ?? t.summary.status, p.needsYou);
+      return { thread: t.summary };
+    }
+    case 'mock.outside': {
+      const t = need(p.threadId);
+      if (p.source) {
+        const saved = t.summary.permissionMode || 'full';
+        t.summary.outside = { source: String(p.source), since: iso(), ...(saved === 'full' ? { savedMode: 'full' } : {}) };
+        if (saved === 'full') t.summary.permissionMode = 'auto';
+      } else {
+        const saved = t.summary.outside?.savedMode;
+        delete t.summary.outside;
+        if (saved) t.summary.permissionMode = saved;
+      }
+      broadcastSummary(t.summary.id);
       return { thread: t.summary };
     }
     // A thread with the id and title given, idle with nothing in it, for a
@@ -3101,7 +3464,7 @@ function scriptedTurns() {
 /**
  * MOCK_SCRIPTED_TURNS's `threads`: { <thread id>: { title, preview, ask (its first message's text),
  * review ({ title, note, options: [{ id, title, note, image: { path, width, height } }] }, image
- * paths relative to the file), panels (added to the thread's), asks (its last turn's card) } }, so a
+ * paths relative to the file), cwd (its folder), panels (added to the thread's), asks (its last turn's card) } }, so a
  * clip shows made-up content
  * of its own rather than the demo's.
  */
@@ -3112,6 +3475,8 @@ function applyScriptedThreads() {
     if (!t) continue;
     if (o.title) t.summary.title = o.title;
     if (o.preview) t.summary.preview = o.preview;
+    // A real folder on the filming Mac, so the Files pane has something to list.
+    if (o.cwd) t.summary.cwd = o.cwd;
     if (o.ask) {
       const first = t.events.find((e) => e.type === 'user.message');
       if (first) first.text = o.ask;
@@ -4175,34 +4540,49 @@ function demoTasks() {
     threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso(), updatedAt: iso(), ...extra,
   });
   return [
-    t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', options: [{ label: 'A' }, { label: 'B' }] }),
-    t(2, 'Make uploads resume after a crash', 'doing', { threadIds: ['demo_upload_resume'] }),
-    t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', closedAt: iso() }),
-    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002' }),
-    t(5, 'Relay keys', 'waiting', { owner: { kind: 'person', name: 'Wayne' } }),
-    t(6, 'Compare SQLite and plain files', 'todo', { threadIds: ['demo_sqlite_vs_files'] }),
-    t(7, 'Ship the release notes', 'done', { closedAt: iso() }),
+    t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', list: 'Milestone 1', priority: 'high', options: [{ label: 'A' }, { label: 'B' }] }),
+    t(2, 'Make uploads resume after a crash', 'doing', { list: 'Milestone 1', priority: 'high', kind: 'feature', details: 'Resume chunked uploads from the last acknowledged byte offset.', links: [{ title: 'Upload spec', url: 'https://example.com/upload-spec' }], threadIds: ['demo_upload_resume'] }),
+    t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', list: 'Milestone 1', closedAt: iso() }),
+    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002', list: 'Milestone 1', kind: 'bug' }),
+    t(5, 'Relay keys', 'waiting', { list: 'Backlog', priority: 'medium', kind: 'chore', owner: { kind: 'person', name: 'Wayne' } }),
+    t(6, 'Compare SQLite and plain files', 'todo', { list: 'Backlog', priority: 'low', threadIds: ['demo_sqlite_vs_files'] }),
+    t(7, 'Ship the release notes', 'done', { list: 'Milestone 1', closedAt: iso() }),
   ];
 }
 function tasksOf(projectId) {
   projectTasks ??= demoTasks();
   return projectTasks.filter((x) => !projectId || x.projectId === projectId);
 }
+// TB_MOCK_TASKS_OFF: the projectTasks experiment off, as a runner with it
+// off answers (no list, and changes refused).
 function taskRequest(method, p) {
   projectTasks ??= demoTasks();
+  if (process.env.TB_MOCK_TASKS_OFF) {
+    if (method === 'tasks.list') return { on: false, tasks: [] };
+    throw rpcError(-32602, 'Project tasks are an experiment that is off here.');
+  }
   if (method === 'tasks.list') return { on: true, tasks: tasksOf(p.projectId) };
   let task;
   if (method === 'tasks.create') {
     needProject(p.projectId);
     const n = Math.max(0, ...tasksOf(p.projectId).map((x) => x.number)) + 1;
     task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
+    for (const key of ['owner', 'parentId', 'details', 'due', 'list', 'priority', 'kind', 'links']) {
+      if (p[key] !== undefined && p[key] !== null) task[key] = p[key];
+    }
     if (!task.title) throw rpcError(-32602, 'A task needs a title.');
     projectTasks.push(task);
   } else {
     task = projectTasks.find((x) => x.id === p.taskId);
     if (!task) throw rpcError(-32602, `No task ${p.taskId}.`);
     if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
-    for (const key of ['title', 'type', 'state', 'details', 'answer']) if (p[key] !== undefined) task[key] = p[key];
+    for (const key of ['title', 'type', 'state', 'owner', 'parentId', 'details', 'answer', 'due', 'list', 'priority', 'kind', 'links']) {
+      if (p[key] === null) delete task[key];
+      else if (p[key] !== undefined) task[key] = p[key];
+    }
+    if (typeof p.addThread === 'string' && p.addThread && !task.threadIds.includes(p.addThread)) {
+      task.threadIds.push(p.addThread);
+    }
     if (p.state) task.closedAt = p.state === 'done' || p.state === 'dropped' ? iso() : undefined;
     task.rev += 1;
     task.updatedAt = iso();
@@ -4239,22 +4619,11 @@ function projectRequest(method, p) {
         if (project[key] !== value) throw rpcError(-32602, 'The project changed while you were editing. Your text has not been saved.');
       }
       for (const key of ['title', 'folders', 'goals', 'notes', 'links']) if (p[key] !== undefined) project[key] = p[key];
-      if (p.notion !== undefined) {
-        project.notion = p.notion || undefined;
-        project.tasks = p.notion ? { url: p.notion, columns: [], items: [], loading: true } : undefined;
-      }
       if (p.state !== undefined) { project.state = p.state; project.stateUpdatedAt = iso(); }
       if (p.archived !== undefined) project.archived = Boolean(p.archived) || undefined;
       project.updatedAt = iso();
       if (p.title !== undefined) for (const s of membersOf(project.id)) { renameIn(s, project); broadcastSummary(s.id); }
       broadcastProjects();
-      return { project: projectView(project) };
-    }
-    // The board is canned (addDemoProjects); a read just moves its time on.
-    case 'projects.refreshTasks': {
-      const project = needProject(p.projectId);
-      if (!project.notion) throw rpcError(-32602, `${project.title} has no Notion page.`);
-      if (project.tasks && !project.tasks.loading) project.tasks.fetchedAt = iso();
       return { project: projectView(project) };
     }
     case 'projects.setIcon': {
@@ -4524,31 +4893,6 @@ function broadcastLibrarian() {
 // transcript's note saying so), and Walkies giving the dark mode thread
 // its Convex panel from another folder. The librarian is part way through
 // a look with three more queued, and has done eight things today.
-function walkiesTasks(fetchedAt) {
-  const card = (n, title, status, who, extra = {}) => ({ id: `t${n}`, title, url: `https://www.notion.so/t${n}`, status, who, ...extra });
-  return {
-    url: 'https://www.notion.so/1a2b3c4d5e6f40718293a4b5c6d7e8f9',
-    fetchedAt,
-    columns: [
-      { name: 'To do', kind: 'todo', color: 'gray' },
-      { name: 'Doing', kind: 'doing', color: 'blue' },
-      { name: 'Waiting', kind: 'doing', color: 'orange' },
-      { name: 'Done', kind: 'done', color: 'green' },
-    ],
-    items: [
-      card(1, 'Share a walk with a friend', 'To do', ['Alex']),
-      card(2, 'Walk replay at the end is too long', 'To do', ['Alex'], { due: '2026-11-07' }),
-      card(3, 'Pick the share button colour', 'Doing', ['Alex'], { thread: 'demo_button_colour' }),
-      card(4, 'Dark mode for the dashboard', 'Waiting', ['Sam'], { thread: 'demo_dark_mode' }),
-      card(5, 'App Store screenshots for 1.1', 'Waiting', ['Sam', 'Alex'], { due: '2026-11-29', dueEnd: '2026-12-04' }),
-      card(6, 'Battery check on the old phone', 'Done', ['Alex']),
-      card(7, 'Car trips stop counting as walks', 'Done', ['Alex']),
-      card(8, 'Fix the 5.1.1 rejection', 'Done', ['Alex']),
-      card(9, 'Sentry on the backend', 'Done', ['Alex']),
-    ],
-  };
-}
-
 function addDemoProjects() {
   const now = Date.now();
   const ago = (minutes) => new Date(now - minutes * 60_000).toISOString();
@@ -4582,9 +4926,6 @@ function addDemoProjects() {
       { title: 'Admin', url: 'https://walkies.example.app/admin' },
       { title: 'App Store', url: 'https://apps.apple.com/app/walkies/id6700000000' },
     ],
-    // A task board from Notion (docs/protocol/projects.md, "Notion task boards").
-    notion: 'https://www.notion.so/Walkies-1a2b3c4d5e6f40718293a4b5c6d7e8f9',
-    tasks: walkiesTasks(ago(2)),
   };
   projects = [tb, photo, walkies];
   // `why` is the librarian's reason, behind the project's ⓘ in Highlights.
@@ -4927,8 +5268,8 @@ The new hero is shorter, and every page now leads with what the app does.
     file('recordings/standup-note.wav', toneWav());
     // And a one-page PDF, for a PDF in the pane.
     file('docs/launch-brief.pdf', onePagePdf('Launch brief: the new hero ships Friday', 'https://example.com/launch-brief'));
-    // A page that draws itself, for a local page in the pane with its
-    // scripts off, then Run them (features/file-previews.feature): its
+    // A page that draws itself, for a local page in the pane whose scripts run
+    // automatically while sealed (features/file-previews.feature): its
     // script says in the title what it could fetch. The logo it names may
     // be read; the picture beside it, which it doesn't name, and the dotfile
     // may not, and nothing goes out.

@@ -9,7 +9,8 @@
 // whose heading it's under, as the Swift row's `heading` does.
 use crate::app::Threadbear;
 use crate::home_page::mode_header;
-use crate::projects::project_icon;
+use crate::project_tasks::list_color;
+use crate::projects::{project_icon, ProjectSubView, ProjectsHomeMode};
 use crate::sidebar::{icon, palette, tipped, Palette, CORNER, LEADING, OUTER_INSET, TRAILING};
 use crate::{icons, now_ms, style};
 // `tipped!` (sidebar.rs) needs TestSupportExt where it's used.
@@ -29,6 +30,19 @@ use threadbear_core::sidebar::RowLook;
 
 /// Archived threads shown at a time.
 const ARCHIVED_STEP: usize = 5;
+
+/// The groups' keys, once any project has a coordinator.
+pub(crate) const COORDINATED: &str = "projects-coordinated";
+pub(crate) const OTHER: &str = "projects-other";
+
+/// A group's heading and symbol, on the sidebar and the Projects page.
+pub(crate) fn group_look(key: &str) -> (&'static str, &'static str) {
+    if key == COORDINATED {
+        ("Coordinated", "scope")
+    } else {
+        ("Other projects", "square.stack.3d.up")
+    }
+}
 
 /// Data for one project row in the sidebar.
 struct HeadingRow {
@@ -66,6 +80,24 @@ enum Item {
     /// Breathing room below an expanded project's threads so every heading
     /// keeps a uniform height for `FarRows`.
     SectionGap(String),
+    /// The Coordinated or Other projects heading, as the inbox's sections
+    /// have theirs, while any project has a coordinator.
+    Group {
+        key: &'static str,
+        count: usize,
+        folded: bool,
+    },
+    /// A Convoy-style sub-navigation item under an expanded project (Threads,
+    /// Pull Requests, Tasks / Lists, Brief).
+    ProjectNav {
+        project_id: String,
+        project_title: String,
+        label: String,
+        icon_name: Option<&'static str>,
+        list_ring: Option<String>,
+        count: Option<usize>,
+        subview: ProjectSubView,
+    },
     Empty,
 }
 
@@ -80,6 +112,10 @@ impl Item {
             Item::ArchivedFold { project, .. } => format!("archived:{project}"),
             Item::ShowMore { project, .. } => format!("more:{project}"),
             Item::SectionGap(project) => format!("gap:{project}"),
+            Item::Group { key, .. } => format!("group:{key}"),
+            Item::ProjectNav {
+                project_id, label, ..
+            } => format!("pnav:{project_id}:{label}"),
             Item::Empty => "empty".into(),
         }
     }
@@ -87,7 +123,7 @@ impl Item {
 
 /// The thread as its row under `heading` shows it: that project left out of
 /// its tile and its place line, as the heading says it already.
-fn under(t: &ThreadSummary, heading: &str) -> ThreadSummary {
+pub(crate) fn under(t: &ThreadSummary, heading: &str) -> ThreadSummary {
     let mut t = t.clone();
     if let Some(projects) = t.projects.as_mut() {
         projects.retain(|m| m.id != heading);
@@ -103,12 +139,26 @@ impl Threadbear {
     fn projects_list_items(
         &self,
         sections: &Sections,
+        coordinated: usize,
         nesting: Option<&Nesting>,
         now: i64,
     ) -> Vec<Item> {
         let mut items = Vec::new();
-        for section in &sections.sections {
-            self.push_project_section(&mut items, section, nesting, now);
+        let total = sections.sections.len();
+        let mut folded = false;
+        for (n, section) in sections.sections.iter().enumerate() {
+            let group = match n {
+                0 if coordinated > 0 => Some((COORDINATED, coordinated)),
+                n if n > 0 && n == coordinated => Some((OTHER, total - coordinated)),
+                _ => None,
+            };
+            if let Some((key, count)) = group {
+                folded = self.projects.folded_groups.contains(key);
+                items.push(Item::Group { key, count, folded });
+            }
+            if !folded {
+                self.push_project_section(&mut items, section, nesting, now);
+            }
         }
         if !sections.unfiled.is_empty() {
             let expanded = self.projects.expanded.contains(UNFILED_ID);
@@ -133,7 +183,7 @@ impl Threadbear {
         items
     }
 
-    /// One project's heading, followed by its threads only while expanded.
+    /// One project's heading, followed by its sub-tree (or threads) while expanded.
     fn push_project_section(
         &self,
         items: &mut Vec<Item>,
@@ -142,16 +192,100 @@ impl Threadbear {
         now: i64,
     ) {
         let has_threads = !section.threads.is_empty() || !section.archived.is_empty();
-        let expanded = has_threads && self.projects.expanded.contains(section.id());
+        let workspace = self.project_tasks_on();
+        let expanded = (workspace || has_threads) && self.projects.expanded.contains(section.id());
         items.push(Item::Heading(HeadingRow {
             project: section.project.clone(),
             count: section.threads.len(),
-            has_threads,
+            has_threads: workspace || has_threads,
             expanded,
         }));
         if expanded {
-            self.push_section_rows(items, section, nesting, now);
+            if workspace {
+                self.push_project_nav_rows(items, section);
+            } else {
+                self.push_section_rows(items, section, nesting, now);
+            }
             items.push(Item::SectionGap(section.id().to_owned()));
+        }
+    }
+
+    /// Convoy-style indented sub-tree under an expanded project: Threads, Pull
+    /// Requests, Tasks / Lists, and Brief (when coordinated).
+    fn push_project_nav_rows(&self, items: &mut Vec<Item>, section: &Section) {
+        let id = section.id().to_owned();
+        let title = section.project.title.clone();
+        let thread_count = section.threads.len();
+        items.push(Item::ProjectNav {
+            project_id: id.clone(),
+            project_title: title.clone(),
+            label: "Threads".to_owned(),
+            icon_name: Some("bubble.left"),
+            list_ring: None,
+            count: (thread_count > 0).then_some(thread_count),
+            subview: ProjectSubView::Threads,
+        });
+        items.push(Item::ProjectNav {
+            project_id: id.clone(),
+            project_title: title.clone(),
+            label: "Pull Requests".to_owned(),
+            icon_name: Some("arrow.triangle.pull"),
+            list_ring: None,
+            count: self.project_open_pr_count(&id).filter(|&n| n > 0),
+            subview: ProjectSubView::PullRequests,
+        });
+
+        let tasks = self.tasks_for(&id);
+        let open_all = tasks.iter().filter(|t| !t.state.closed()).count();
+        let lists = threadbear_core::project_tasks::lists_in(tasks);
+        let has_unlisted = tasks
+            .iter()
+            .any(|t| !t.state.closed() && t.list.as_deref().is_none_or(|l| l.trim().is_empty()));
+        if lists.is_empty() || has_unlisted {
+            items.push(Item::ProjectNav {
+                project_id: id.clone(),
+                project_title: title.clone(),
+                label: if lists.is_empty() {
+                    "Tasks".to_owned()
+                } else {
+                    "All tasks".to_owned()
+                },
+                icon_name: Some("checklist"),
+                list_ring: None,
+                count: (open_all > 0).then_some(open_all),
+                subview: ProjectSubView::Tasks(None),
+            });
+        }
+        for list_name in lists {
+            let open_in = tasks
+                .iter()
+                .filter(|t| {
+                    !t.state.closed()
+                        && t.list
+                            .as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(&list_name))
+                })
+                .count();
+            items.push(Item::ProjectNav {
+                project_id: id.clone(),
+                project_title: title.clone(),
+                label: list_name.clone(),
+                icon_name: None,
+                list_ring: Some(list_name.clone()),
+                count: (open_in > 0).then_some(open_in),
+                subview: ProjectSubView::Tasks(Some(list_name)),
+            });
+        }
+        if self.coordinator_for_project(&id).is_some() {
+            items.push(Item::ProjectNav {
+                project_id: id,
+                project_title: title,
+                label: "Brief".to_owned(),
+                icon_name: Some("doc.text"),
+                list_ring: None,
+                count: None,
+                subview: ProjectSubView::Brief,
+            });
         }
     }
 
@@ -281,11 +415,7 @@ impl Threadbear {
         // Worked out once for the count and the rows: it sorts every
         // project's threads.
         let items = {
-            let sections = Sections::build(
-                &self.projects.list,
-                self.threads.values().map(|t| &**t),
-                now,
-            );
+            let (sections, coordinated) = self.project_sections(now);
             let nesting = self.nested_threads_on().then(|| {
                 Nesting::build(
                     self.threads.values(),
@@ -295,7 +425,7 @@ impl Threadbear {
             });
             (
                 sections.sections.len(),
-                self.projects_list_items(&sections, nesting.as_ref(), now),
+                self.projects_list_items(&sections, coordinated, nesting.as_ref(), now),
             )
         };
         let (top_count, items) = items;
@@ -364,6 +494,45 @@ impl Threadbear {
                         self.render_archived_more(&project, more, &p, cx)
                     }
                     Item::SectionGap(_) => div().h(px(8.)).into_any_element(),
+                    Item::Group { key, count, folded } => {
+                        let (title, symbol) = group_look(key);
+                        self.section_heading(
+                            key,
+                            title,
+                            symbol,
+                            count,
+                            folded,
+                            true,
+                            None,
+                            &p,
+                            move |this, cx| {
+                                if !this.projects.folded_groups.remove(key) {
+                                    this.projects.folded_groups.insert(key);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                    }
+                    Item::ProjectNav {
+                        project_id,
+                        project_title,
+                        label,
+                        icon_name,
+                        list_ring,
+                        count,
+                        subview,
+                    } => self.render_project_nav_row(
+                        &project_id,
+                        &project_title,
+                        &label,
+                        icon_name,
+                        list_ring.as_deref(),
+                        count,
+                        subview,
+                        &p,
+                        cx,
+                    ),
                     Item::Empty => div()
                         .pl(px(LEADING))
                         .pt(px(10.))
@@ -392,6 +561,13 @@ impl Threadbear {
             .size_full()
             .bg(p.side)
             .child(mode_header("Projects", Some(top_count), &p))
+            .when(self.project_tasks_on(), |el| {
+                el.child(
+                    div()
+                        .px(px(OUTER_INSET))
+                        .child(self.render_watch_tower_row(&p, cx)),
+                )
+            })
             .child(
                 div()
                     .px(px(OUTER_INSET))
@@ -423,6 +599,146 @@ impl Threadbear {
                                 linear_color_stop(side.opacity(0.), 0.),
                                 linear_color_stop(side, 0.88),
                             )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_watch_tower_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.open_project().is_none()
+            && self.shows_home
+            && self.projects.home_mode == ProjectsHomeMode::WatchTower;
+        let count = self.watch_tower_active_count();
+        let hover = p.hover;
+        tipped!(
+            h_flex()
+                .gap(px(8.))
+                .pl(px(LEADING - 2.))
+                .pr(px(TRAILING))
+                .py(px(7.))
+                .rounded(px(CORNER))
+                .when(active, |s| s.bg(p.selected))
+                .when(!active, |s| s.hover(move |s| s.bg(hover))),
+            "watch-tower-row",
+            "Open Watch Tower across all projects"
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_watch_tower(cx)))
+        .child(div().w(px(16.)).flex().justify_center().child(icon(
+            "scope",
+            style::size::SIDEBAR_BUTTON,
+            p.secondary,
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::SIDEBAR_BUTTON))
+                .line_height(px(17.))
+                .font_medium()
+                .text_color(p.fg)
+                .child("Watch Tower"),
+        )
+        .when(count > 0, |el| {
+            el.child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(99.))
+                    .bg(style::primary_opacity(cx, 0.08))
+                    .text_size(px(style::size::SIDEBAR_META))
+                    .text_color(style::status_progress(cx))
+                    .child(count.to_string()),
+            )
+        })
+        .into_any_element()
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "Sidebar nav row data fields")]
+    fn render_project_nav_row(
+        &self,
+        project_id: &str,
+        project_title: &str,
+        label: &str,
+        icon_name: Option<&'static str>,
+        list_ring: Option<&str>,
+        count: Option<usize>,
+        subview: ProjectSubView,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active =
+            self.projects.open.as_deref() == Some(project_id) && self.projects.subview == subview;
+        let hover = p.hover;
+        let pid = project_id.to_owned();
+        let target = subview.clone();
+        let tip = match &subview {
+            ProjectSubView::Threads => format!("Open {project_title}'s Threads"),
+            ProjectSubView::PullRequests => format!("Open {project_title}'s Pull Requests"),
+            ProjectSubView::Tasks(Some(list)) => format!("Open {project_title}'s {list} tasks"),
+            ProjectSubView::Tasks(None) => format!("Open {project_title}'s Tasks"),
+            ProjectSubView::Brief => format!("Open {project_title}'s Brief"),
+            ProjectSubView::Home => format!("Open {project_title}"),
+        };
+        let mark: AnyElement = if let Some(ring_name) = list_ring {
+            let color = list_color(ring_name, cx);
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .border(px(1.6))
+                .border_color(color)
+                .into_any_element()
+        } else {
+            icon(icon_name.unwrap_or("circle"), 12., p.secondary).into_any_element()
+        };
+
+        div()
+            .w_full()
+            .pl(px(LEADING + 7.))
+            .child(
+                div()
+                    .w_full()
+                    .pl(px(8.))
+                    .border_l_1()
+                    .border_color(style::hairline(cx))
+                    .child(
+                        tipped!(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(7.))
+                                .pl(px(7.))
+                                .pr(px(TRAILING))
+                                .py(px(4.))
+                                .rounded(px(CORNER))
+                                .when(active, |s| s.bg(p.selected))
+                                .when(!active, |s| s.hover(move |s| s.bg(hover))),
+                            ElementId::Name(format!("pnav-{project_id}-{label}").into()),
+                            tip
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_project_subview(&pid, target.clone(), cx);
+                        }))
+                        .child(div().w(px(14.)).flex().justify_center().child(mark))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(style::size::SIDEBAR_PREVIEW))
+                                .line_height(px(16.))
+                                .text_color(if active { p.fg } else { p.secondary })
+                                .when(active, |s| s.font_medium())
+                                .child(label.to_owned()),
+                        )
+                        .when_some(count, |el, n| {
+                            el.child(
+                                div()
+                                    .text_size(px(style::size::SIDEBAR_META))
+                                    .text_color(p.faint)
+                                    .child(n.to_string()),
+                            )
+                        }),
                     ),
             )
             .into_any_element()
@@ -500,9 +816,13 @@ impl Threadbear {
         let id = project.id.clone();
         let key = format!("heading:{id}");
         let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
-        let open = self.projects.open.as_deref() == Some(id.as_str());
+        let open = self.projects.open.as_deref() == Some(id.as_str())
+            && self.projects.subview == ProjectSubView::Home;
         let title_color = p.fg;
-        let show_toggle = row.count > 0 || row.expanded || (row.has_threads && hovering);
+        let show_toggle = self.project_tasks_on()
+            || row.count > 0
+            || row.expanded
+            || (row.has_threads && hovering);
         let trailing = show_toggle.then(|| {
             let toggle_id = id.clone();
             let expanded = row.expanded;
@@ -584,9 +904,9 @@ impl Threadbear {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(style::size::SIDEBAR_HEADING))
-                .line_height(px(16.))
-                .font_semibold()
+                .text_size(px(style::size::SIDEBAR_TITLE))
+                .line_height(px(17.))
+                .when(open, |s| s.font_medium())
                 .text_color(title_color)
                 .child(project.title.clone()),
         )
@@ -764,11 +1084,7 @@ impl Threadbear {
     /// per project (parts too) in the sidebar's order, then Not in a project.
     #[cfg(feature = "automation")]
     pub(crate) fn projects_sidebar_dump(&self) -> Value {
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
+        let (sections, _) = self.project_sections(now_ms());
         let thread = |t: &ThreadSummary| {
             let look = RowLook::of(t, None);
             json!({

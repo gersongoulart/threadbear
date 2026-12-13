@@ -5,9 +5,13 @@ import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 // What the composer's dump says about the open card and its picks.
-type WithCard = Dump & { decisions?: string[] | null; composer: Dump['composer'] & { card?: string[] | null } };
+type WithCard = Dump & {
+  decisions?: string[] | null;
+  composer: Dump['composer'] & { card?: string[] | null; stickyCard?: string | null };
+};
 
 const cardLines = (d: Dump): string[] => (d as WithCard).composer.card ?? [];
+const stickyCard = (d: Dump): string | null => (d as WithCard).composer.stickyCard ?? null;
 
 function decisions(d: Dump): string[] {
   return (d as WithCard).decisions ?? [];
@@ -116,6 +120,113 @@ When('the agent there finishes a turn another lab reviewed', async function (thi
   };
   await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection?.id, text: 'Fixed the refresh, and left the sign-out one for you.', hz: 60, completed: { needs: 'nothing', review } } });
   await this.until('the reviewed turn finished', (d) => d.selection?.status === 'idle' && d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream'), 20_000);
+});
+
+// A reply tall enough to scroll the open decision card out of the viewport.
+When('the agent there finishes a long reply that asks for a decision', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const paragraphs = Array.from(
+    { length: 28 },
+    (_, i) => `Section ${i + 1}: Here is a detailed comparison of frame ${i * 5} showing how the matte holds up around edges, lighting changes, and motion blur across the desk clip.`,
+  ).join('\n\n');
+  const asks = [
+    {
+      action: 'Ship the depth cutout prototype?',
+      options: ['Ship it', 'Keep testing', 'Leave it here'],
+      optionNotes: [
+        'Use the new depth matte for the next build',
+        'Run one more benchmark clip first',
+        'Keep the existing cutout as is',
+      ],
+      suggested: 0,
+    },
+  ];
+  await this.app.do({
+    cmd: 'mock',
+    method: 'stream',
+    params: {
+      threadId: d.selection?.id,
+      text: paragraphs,
+      hz: 120,
+      completed: { needs: 'you', asks },
+    },
+  });
+  // The new turn's card, not the done card the thread opened with: that one is
+  // on screen and idle before the stream starts (11 Dec, red on Windows).
+  await this.until(
+    'the long decision turn finished',
+    (now) =>
+      now.selection?.status === 'idle' &&
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.turn === 'turn_stream' && r.onScreen && (r.height ?? 0) > 40),
+    20_000,
+  );
+});
+
+Then('the open decision card is on screen with no sticky bar', async function (this: ThreadbearWorld) {
+  await this.until(
+    'the open decision card on screen with no sticky bar',
+    (d) =>
+      d.transcript.rows.some((r) => r.kind === 'asks' && r.onScreen && (r.height ?? 0) > 40) &&
+      stickyCard(d) === null,
+  );
+});
+
+When('I scroll to the top of the transcript', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const first = d.transcript.rows[0]?.id;
+  assert.ok(first, 'no rows in the transcript');
+  await this.app.do({ cmd: 'scroll', row: first, offset: 0 });
+});
+
+Then('the composer shows the sticky decision bar {string}', async function (this: ThreadbearWorld, expected: string) {
+  await this.until(`the sticky decision bar "${expected}"`, (d) => stickyCard(d) === expected);
+});
+
+When('I click the sticky decision bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Jump to decision card', tip: 'Jump to decision card' });
+});
+
+// A reply tall enough to scroll the open Done card with follow-ups out of the viewport.
+When('the agent there finishes a long reply that is done with follow-ups', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const paragraphs = Array.from(
+    { length: 28 },
+    (_, i) => `Update ${i + 1}: Rebuilt the demo APK with the larger Gradle heap and verified that Tiny Island, Weather, Tower, Companion and Tea Flip launch cleanly after clearing the crash guard.`,
+  ).join('\n\n');
+  const next = [
+    'Switch the Weather app from Busselton to San Francisco',
+    'Remove the stuck trivia game building on the home screen',
+    'Stop briefly opened apps getting blocked after screen sleep',
+  ];
+  await this.app.do({
+    cmd: 'mock',
+    method: 'stream',
+    params: {
+      threadId: d.selection?.id,
+      text: paragraphs,
+      hz: 120,
+      completed: { needs: 'nothing', next },
+    },
+  });
+  await this.until(
+    'the long done turn finished',
+    (now) =>
+      now.selection?.status === 'idle' &&
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.turn === 'turn_stream' && r.onScreen && (r.height ?? 0) > 40),
+    20_000,
+  );
+});
+
+When('I click the sticky done bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Jump to done card', tip: 'Jump to done card' });
+});
+
+When('I click Archive on the sticky done bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Archive this thread' });
+});
+
+When('I remove the picked follow-up', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Remove this follow-up', tip: 'Remove this follow-up' });
 });
 
 // Another lab's review is a row of the transcript over the reply, its text

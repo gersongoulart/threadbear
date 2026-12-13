@@ -92,6 +92,7 @@ mod installed;
 mod key_hints;
 mod librarian;
 mod live_pages;
+mod live_pages_list;
 mod mac_switch;
 mod media_view;
 mod memory_vault;
@@ -99,6 +100,7 @@ mod milestones;
 mod move_sheet;
 mod native_text;
 mod new_thread;
+mod new_thread_stats;
 mod notify;
 mod open_anything;
 mod open_gate;
@@ -106,6 +108,7 @@ mod open_motion;
 mod page_data;
 mod pane_cache;
 mod pane_store;
+mod panel_pins;
 mod patch_icons;
 mod patches;
 mod pinned_panels;
@@ -113,6 +116,8 @@ mod popup_host;
 mod pr_view;
 mod prefs;
 mod project_page;
+mod project_prs;
+mod project_task_drawer;
 mod project_tasks;
 mod projects;
 mod projects_list;
@@ -146,9 +151,11 @@ mod shell;
 mod shell_blocks;
 mod side_sections;
 mod sidebar;
+mod sign_in_modal;
 mod slash_palette;
 mod slash_resize;
 mod spinner;
+mod story_chip;
 mod style;
 mod svg_worker;
 mod swift_import;
@@ -168,6 +175,7 @@ mod unsent;
 mod updates_panel;
 mod usage;
 mod viewer;
+mod watch_tower;
 mod web_panels;
 mod web_runtime;
 mod window_menu;
@@ -408,6 +416,11 @@ fn main() {
     let links = deep_links::receive(&application);
     application.run(|cx| {
         gpui_kit::init(cx);
+        // Pictures handed to Chromium and WebKit are made fit within the
+        // books first (fit_picture.rs, Daybreak 236-238), and the janitor
+        // that makes room for them is running.
+        threadbear_web::pictures::set_bounder(fit_picture::browser_bounder);
+        fit_picture::start_janitor(cx);
         // Fonts the app carries (fonts.rs), before anything is measured in one.
         fonts::register(cx);
         // An untouched caret should not redraw the window indefinitely.

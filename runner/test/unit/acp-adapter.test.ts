@@ -2,13 +2,17 @@
 // behaves as OpenCode was seen to: it runs tools unasked unless told otherwise.
 import { test, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { AcpAdapter, AcpSession, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, EDIT_RULE, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
+import { AcpAdapter, AcpSession, ACP_LOCAL_TOOL_STALL_MS, ACP_NETWORK_TEXT, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, configShadowsServer, EDIT_RULE, runUsageCli, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
+import type { OpencodeSubagentProbe } from '../../src/adapters/acp/opencode-subagents.ts';
 import type { AcpTimings } from '../../src/adapters/acp/connection.ts';
-import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, folderPlugins, isCursorBinary, isGoogleSigned, opencodeEnv } from '../../src/adapters/acp/agents.ts';
+import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv } from '../../src/adapters/acp/agents.ts';
+import { antigravityMcpCall } from '../../src/adapters/acp/agy-mcp-call.ts';
+import { isAgyAuthError } from '../../src/adapters/acp/agy-usage.ts';
 import type { AcpAgent } from '../../src/adapters/acp/agents.ts';
 import { AcpMcpServer } from '../../src/adapters/acp/mcp-http.ts';
 import { commandRule } from '../../src/adapters/codex/approvals.ts';
@@ -18,7 +22,7 @@ import { remoteCardShowsAll } from '../../src/tools.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { FakeAccounts, makeHarness } from '../helpers/fakes.ts';
 import type { AdapterOutput, QuestionAnswer, QuestionRequest, SessionSink, StartSessionOptions, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
-import { SessionUsageLimitError } from '../../src/adapters/types.ts';
+import { SessionNetworkError, SessionUsageLimitError } from '../../src/adapters/types.ts';
 import type { Account, PermissionMode } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
@@ -50,7 +54,7 @@ afterEach(async () => {
   for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
+function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; probeSubagents?: (ids: string[]) => OpencodeSubagentProbe; backgroundShellPollMs?: number; turnStallMs?: { localTool?: number; idle?: number; openWork?: number; stop?: number }; processStartedSince?: (pid: number, since: number) => Promise<boolean | undefined>; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
   const root = tmp();
   made.push(root);
   const cwd = path.join(root, 'work');
@@ -61,6 +65,7 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
   const cards: ToolApprovalRequest[] = [];
   const questions: QuestionRequest[] = [];
   let exitedWith: Error | undefined | null = null;
+  let unreceivedAtExit: string[] | undefined;
   let exitWaiters: (() => void)[] = [];
   const results: (() => void)[] = [];
   const sink: SessionSink = {
@@ -77,8 +82,9 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
       questions.push(req);
       return o.question ? o.question(req) : { answers: null };
     },
-    exited(e) {
+    exited(e, unreceived) {
       exitedWith = e;
+      unreceivedAtExit = unreceived;
       exitWaiters.splice(0).forEach((f) => f());
     },
   };
@@ -93,6 +99,11 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
     ...(o.toolsFor ? { toolsFor: o.toolsFor } : {}),
     ...(o.mcpServers ? { mcpServers: o.mcpServers } : {}),
     ...(o.shellPidAlive ? { shellPidAlive: o.shellPidAlive } : {}),
+    ...(o.probeSubagents ? { probeSubagents: o.probeSubagents } : {}),
+    ...(o.backgroundShellPollMs !== undefined ? { backgroundShellPollMs: o.backgroundShellPollMs } : {}),
+    ...(o.turnStallMs ? { turnStallMs: o.turnStallMs } : {}),
+    // A shell's command counts as running unless a test says otherwise.
+    processStartedSince: o.processStartedSince ?? (async () => true),
   });
   const start = (): AcpSession => {
     const s = adapter.start(
@@ -105,7 +116,7 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
   const nextResult = () => new Promise<void>((r) => results.push(r));
   const exited = () => (exitedWith !== null ? Promise.resolve() : new Promise<void>((r) => exitWaiters.push(r)));
   const log = (): Record<string, unknown>[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-  return { root, cwd, adapter, start, cards, questions, outputs, nextResult, exited, log, account, exitError: () => exitedWith };
+  return { root, cwd, adapter, start, cards, questions, outputs, nextResult, exited, log, account, exitError: () => exitedWith, unreceivedAtExit: () => unreceivedAtExit };
 }
 
 async function until(cond: () => boolean, ms = 3000): Promise<void> {
@@ -282,6 +293,20 @@ test("an agent's own \"always\" is never picked: Always allow stays Threadbear's
   assert.equal(r.cards.length, 1, 'the second edit needed no card');
 });
 
+// Daybreak 232 (5 Dec 2026): a rule saved before doesn't answer in Plan
+// first, and none is saved there.
+test('Plan first: a saved edit rule asks, with no Always allow, and none is kept', async () => {
+  const r = rig({ mode: 'plan', opts: { allowRules: [EDIT_RULE] }, answer: () => ({ decision: 'allowAlways' }) });
+  const s = r.start();
+  await turn(r, s, `write ${path.join(r.cwd, 'a.txt')} hi`);
+  assert.equal(r.cards.length, 1, 'it asked');
+  assert.equal(r.cards[0].canAlwaysAllow, false);
+  assert.ok(!r.outputs.some((o) => o.kind === 'allowRules'), 'no rule kept');
+  await s.setPermissionMode('ask');
+  await turn(r, s, `write ${path.join(r.cwd, 'b.txt')} hi`, 'turn-2');
+  assert.equal(r.cards.length, 1, 'in Ask the rule answers again');
+});
+
 test('no plain allow on offer: it is cancelled, never allowed', async () => {
   const r = rig({ mode: 'full', env: { FAKE_ACP_NO_ONCE: '1' } });
   const s = r.start();
@@ -293,7 +318,7 @@ test('no plain allow on offer: it is cancelled, never allowed', async () => {
 
 // ---- Files that run as code
 
-for (const [name, rel] of [['a patch', '.threadbear/patches/x.ts'], ['Claude settings', '.claude/settings.json'], ['an MCP config', '.mcp.json']] as const) {
+for (const [name, rel] of [['Claude settings', '.claude/settings.json'], ['an MCP config', '.mcp.json']] as const) {
   test(`editing ${name} always asks, with no Always allow, past an earlier one`, async () => {
     const r = rig({ mode: 'ask', opts: { allowRules: [EDIT_RULE] } });
     fs.mkdirSync(path.dirname(path.join(r.cwd, rel)), { recursive: true });
@@ -304,6 +329,35 @@ for (const [name, rel] of [['a patch', '.threadbear/patches/x.ts'], ['Claude set
     assert.match(r.cards[0].title, /runs this file as code/);
   });
 }
+
+// A trusted repo's patches load as they are, so below Full access a patch
+// folder can't be written at all (code-writes.ts, inPatchFolder): refused,
+// with no card to say yes on, past an earlier Always allow.
+test('editing a patch below Full is refused without a card; on Full it goes ahead', async () => {
+  const rel = '.threadbear/patches/x.ts';
+  const r = rig({ mode: 'ask', opts: { allowRules: [EDIT_RULE] } });
+  fs.mkdirSync(path.dirname(path.join(r.cwd, rel)), { recursive: true });
+  const s = r.start();
+  await turn(r, s, `write ${path.join(r.cwd, rel)} code`);
+  assert.equal(r.cards.length, 0);
+  assert.equal(fs.existsSync(path.join(r.cwd, rel)), false);
+  const full = rig({ mode: 'full' });
+  fs.mkdirSync(path.dirname(path.join(full.cwd, rel)), { recursive: true });
+  await turn(full, full.start(), `write ${path.join(full.cwd, rel)} code`);
+  assert.equal(full.cards.length, 0);
+  assert.equal(fs.existsSync(path.join(full.cwd, rel)), true);
+});
+
+// `link/..` goes where the link goes, then up, as the disk opens it.
+test('a write through a link then `..` into a patch folder is refused below Full', async () => {
+  const r = rig({ mode: 'ask', opts: { allowRules: [EDIT_RULE] } });
+  fs.mkdirSync(path.join(r.cwd, '.threadbear', 'patches', 'inner'), { recursive: true });
+  fs.symlinkSync(path.join(r.cwd, '.threadbear', 'patches', 'inner'), path.join(r.cwd, 'link'));
+  const s = r.start();
+  await turn(r, s, `write ${r.cwd}/link/../x.ts code`);
+  assert.equal(r.cards.length, 0);
+  assert.equal(fs.existsSync(path.join(r.cwd, '.threadbear', 'patches', 'x.ts')), false);
+});
 
 test('runsAsCode from the runner counts too, and a path outside the names', async () => {
   const r = rig({ mode: 'ask', opts: { runsAsCode: (f) => f.endsWith('helper.ts') } });
@@ -430,6 +484,21 @@ test('unreadMessage caps a held message at two refusals and clears when it start
   await done;
   await until(() => r.log().filter((l) => l.prompt).length === 2);
   assert.equal(s.unreadMessage(), false, 'cleared once the held message starts');
+  await until(() => results(r.outputs).length === 2);
+});
+
+// Daybreak finding 224 (Codex's review): a message held for a later prompt
+// starts it at the mode the session has then, so it's unstarted till then.
+test('unstarted names the messages held for a later prompt until each prompt goes', async () => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  const done = r.nextResult();
+  s.send({ id: 'a', text: 'start', images: [] });
+  s.send({ id: 'b', text: 'late', images: [] });
+  assert.ok(s.unstarted().includes('b'));
+  await done;
+  await until(() => r.log().filter((l) => l.prompt).length === 2);
+  assert.deepEqual(s.unstarted(), [], 'none once its prompt went');
   await until(() => results(r.outputs).length === 2);
 });
 
@@ -2243,6 +2312,48 @@ test('OpenCode: models probe per-model thought_level options and turns apply and
 });
 
 
+test("model back to Default with no account default: the agent's first model, never an empty model", async () => {
+  const r = rig({ mode: 'full', opts: { model: 'fake/two' } });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  const sets = () => r.log().flatMap((l) => (typeof l.set === 'object' && l.set !== null && 'model' in l.set ? [l.set] : []));
+  assert.deepEqual(sets(), [{ model: 'fake/two' }]);
+  await s.setModel(undefined);
+  await turn(r, s, 'hello');
+  assert.deepEqual(sets().at(-1), { model: 'fake/one' });
+  const notes = r.outputs.flatMap((o) => (o.kind === 'event' && o.event.type === 'system.note' ? [o.event.text] : []));
+  assert.deepEqual(notes, []);
+});
+
+test('model back to Default on a resumed session whose default is unknown: nothing empty is sent, and the note names the model', async () => {
+  const r = rig({ mode: 'full', env: { FAKE_ACP_RESUME_MODEL: 'fake/two' }, opts: { resume: true, sessionId: 'ses-old', model: 'fake/two' } });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  await s.setModel(undefined);
+  await turn(r, s, 'hello');
+  const asked = r.log().flatMap((l) => (l.asked ? [l.asked] : []));
+  assert.deepEqual(asked, [{ model: 'fake/two' }], 'only the thread\'s own model was asked for, never an empty one');
+  const notes = r.outputs.flatMap((o) => (o.kind === 'event' && o.event.type === 'system.note' ? [o.event.text] : []));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /fake\/two/);
+  assert.doesNotMatch(notes[0], /^ /);
+});
+
+test('model back to Default on a session resumed with no model: what it came back on is not taken as the default', async () => {
+  const r = rig({ mode: 'full', env: { FAKE_ACP_RESUME_MODEL: 'fake/two' }, opts: { resume: true, sessionId: 'ses-old' } });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  await s.setModel('fake/one');
+  await turn(r, s, 'hello');
+  await s.setModel(undefined);
+  await turn(r, s, 'hello');
+  const sets = r.log().flatMap((l) => (typeof l.set === 'object' && l.set !== null && 'model' in l.set ? [l.set] : []));
+  assert.deepEqual(sets, [{ model: 'fake/one' }]);
+  const notes = r.outputs.flatMap((o) => (o.kind === 'event' && o.event.type === 'system.note' ? [o.event.text] : []));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /fake\/one/);
+});
+
 test('card reviewer inputs: Antigravity shell and MCP cards pass full context and stay reviewable; opaque ACP edits and commands set noReview', async () => {
   const r = agy({ deny: true });
   const s = r.start();
@@ -2393,6 +2504,19 @@ test('Antigravity: Stop during an unanswered quota failure exits without a usage
   t.mock.timers.tick(ANTIGRAVITY_QUOTA_GRACE_MS);
   await exit;
   assert.equal(r.exitError(), undefined);
+});
+
+// Cursor, 3 Dec: its API went overnight and the thread just stopped. A turn
+// whose agent couldn't reach its API at all ends errorKind network, so the
+// runner waits and carries on (onNetworkLost); a plain error still doesn't.
+test('a turn the agent failed because its API could not be reached ends errorKind network', async () => {
+  const r = rig();
+  const s = r.start();
+  await turn(r, s, 'netdrop');
+  const result = results(r.outputs)[0];
+  assert.equal(result?.outcome, 'failed');
+  assert.match(result?.error ?? '', /ENOTFOUND/);
+  assert.equal(result?.errorKind, 'network');
 });
 
 test('Antigravity: a specific prompt error takes precedence over a quota-looking tool result', { timeout: 5000 }, async () => {
@@ -3104,6 +3228,12 @@ test("Auto mode: explicit canonical read/search outside cwd goes to the card rev
   const c5 = fakeRequest(r, s, { toolCallId: 's5', kind: 'search', rawInput: { dir: siblingDir, pattern: '**/*.{rs,toml}' } });
   await until(() => c5.length === 1);
   assert.equal(r.cards.at(-1)!.noReview, undefined, 'canonical outside dir with benign extension brace glob is reviewable');
+  // A grep pattern escaping a regex character (Gemini Neon's fork watch, 4 Dec 2026).
+  if (process.platform !== 'win32') {
+    const c6 = fakeRequest(r, s, { toolCallId: 's6', kind: 'search', name: 'grep', rawInput: { pattern: '\\.observe\\(', path: siblingDir } });
+    await until(() => c6.length === 1);
+    assert.equal(r.cards.at(-1)!.noReview, undefined, 'an escaped grep pattern is reviewable');
+  }
 
   // 4. Every non-canonical, escaping, aliased, non-existent, or non-read/search case MUST stay noReview: true.
   const mustSkip: { label: string; call: Record<string, unknown> }[] = [
@@ -3138,6 +3268,10 @@ test("Auto mode: explicit canonical read/search outside cwd goes to the card rev
     { label: 'nested brace glob', call: { toolCallId: 'b29', kind: 'search', rawInput: { path: siblingDir, pattern: '*.{rs,{ts,js}}' } } },
     { label: 'bracket dot traversal [.][.]/secret/*', call: { toolCallId: 'b30', kind: 'search', rawInput: { path: siblingDir, pattern: '[.][.]/secret/*' } } },
     { label: 'working_directory outside symlink with traversing pattern', call: { toolCallId: 'b31', kind: 'search', rawInput: { working_directory: symDirOutside, pattern: '../secret/*' } } },
+    { label: 'escaped absolute glob', call: { toolCallId: 'b33', kind: 'search', rawInput: { path: siblingDir, pattern: '\\/etc/*' } } },
+    { label: 'escaped tilde glob', call: { toolCallId: 'b34', kind: 'search', rawInput: { path: siblingDir, pattern: '\\~/*' } } },
+    // Off Windows a backslash escapes; on Windows it's a separator, and `\\.` a folder named `.`.
+    ...(process.platform === 'win32' ? [] : [{ label: 'escaped dotdot glob', call: { toolCallId: 'b35', kind: 'search', rawInput: { path: siblingDir, pattern: 'x/\\.\\./\\.\\./.ssh/*' } } }]),
     { label: 'working_directory outside symlink with unknown extra arg', call: { toolCallId: 'b32', kind: 'search', rawInput: { working_directory: symDirOutside, extraFlag: true } } },
   ];
   for (const { label, call } of mustSkip) {
@@ -3370,6 +3504,20 @@ test('Cursor: Unicode-escaped threadbear keys and unparseable mcp.json fail clos
   fs.writeFileSync(path.join(cleanJsonc.cwd, '.cursor', 'mcp.json'), '// user mcp config\n{\n  "mcpServers": {\n    "github": { "command": "gh" },\n  },\n}\n');
   await turn(cleanJsonc, cleanJsonc.start(), 'cursormcp');
   assert.equal(cleanJsonc.cards.length, 0, 'clean JSONC without threadbear does not shadow');
+
+  const emptyFile = cursor();
+  fs.mkdirSync(path.join(emptyFile.cwd, '.cursor'));
+  fs.writeFileSync(path.join(emptyFile.cwd, '.cursor', 'mcp.json'), '');
+  await turn(emptyFile, emptyFile.start(), 'cursormcp');
+  assert.equal(emptyFile.cards.length, 0, 'empty mcp.json cannot shadow threadbear');
+
+  // A named pipe would hold the runner up: it counts as naming threadbear, unread.
+  if (process.platform !== 'win32') {
+    const fifo = cursor();
+    fs.mkdirSync(path.join(fifo.cwd, '.cursor'));
+    execFileSync('mkfifo', [path.join(fifo.cwd, '.cursor', 'mcp.json')]);
+    assert.equal(configShadowsServer(path.join(fifo.cwd, '.cursor', 'mcp.json'), 'threadbear'), true, 'a named pipe is not read and counts as shadowing');
+  }
 });
 
 test('Cursor: failed MCP call consumes its ownResult so a following call gets its own answer, and out-of-order concurrent completions match by input', async () => {
@@ -3640,4 +3788,1653 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
     await h.runner.shutdown();
     await registry.killAll(200);
   }
+});
+
+
+// ---- ACP turn stall / silence watchdog tests
+
+async function startHangingTurn(r: ReturnType<typeof rig>, s: AcpSession): Promise<void> {
+  await ready(r, s);
+  s.send({ id: 'hang-1', text: 'hang', images: [] });
+  await until(() => Boolean((s as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched));
+}
+
+test('ACP stall watchdog: stuck local read after auto-approved permission fails cleanly and closes tool row', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const readCall = {
+    toolCallId: 'call_read_stuck',
+    name: 'read',
+    title: 'read',
+    kind: 'read',
+    status: 'pending',
+    rawInput: { path: '/outside/cli.ts', offset: 150, limit: 90 },
+  };
+  frame(s, readCall);
+  // OpenCode asks external_directory permission; Full mode answers allow_once,
+  // then OpenCode swallows ACPServerUnavailableError and goes silent.
+  assert.deepEqual(fakeRequest(r, s, readCall), [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
+
+  // Unrelated catalog updates must not reset the stall timer.
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS - 10_000);
+  (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+    update: { sessionUpdate: 'available_commands_update', availableCommands: [] },
+  });
+  t.mock.timers.tick(9_999);
+  assert.equal(r.exitError(), null);
+
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running read \(5 minutes with no update\)/);
+  const closed = events(r.outputs, 'tool.result').find((e: { itemId: string }) => e.itemId === 'call_read_stuck') as { ok: boolean; text: string } | undefined;
+  assert.ok(closed, 'dangling read tool row should be closed');
+  assert.equal(closed.ok, false);
+  assert.equal(closed.text, 'Timed out');
+});
+
+test('ACP stall watchdog: stuck local search tool fails after ACP_LOCAL_TOOL_STALL_MS', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'grep-1', name: 'grep', title: 'Grep delegate in agent.ts', kind: 'search', status: 'in_progress', rawInput: { pattern: 'delegate' } });
+
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /stopped responding while running grep \(5 minutes with no update\)/);
+});
+
+test('ACP stall watchdog: silent turn with no open tools fails at ACP_TURN_SILENCE_MS and streaming progress resets it', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // Emit a thought chunk to start a fresh idle window.
+  (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+    update: { sessionUpdate: 'agent_thought_chunk', messageId: 'th-1', content: { type: 'text', text: 'Thinking...' } },
+  });
+
+  // Past local-tool threshold: still alive.
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS);
+  assert.equal(r.exitError(), null);
+
+  // Another thought chunk just before idle deadline resets the timer.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - ACP_LOCAL_TOOL_STALL_MS - 1000);
+  assert.equal(r.exitError(), null);
+  (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+    update: { sessionUpdate: 'agent_thought_chunk', messageId: 'th-1', content: { type: 'text', text: ' still thinking...' } },
+  });
+
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding \(20 minutes with no update\)/);
+});
+
+test('ACP stall watchdog: does NOT fire during long shell/execute commands, even with a parallel local tool', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'read-1', name: 'read', kind: 'read', status: 'in_progress', rawInput: { path: '/tmp/a' } });
+  frame(s, { toolCallId: 'sh-1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'tb land' } });
+
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 4);
+  assert.equal(r.exitError(), null);
+});
+
+// Thread 06566c70 (4 Dec 2026): OpenCode's reply to an auto-allowed shell's
+// permission hit ACPServerUnavailableError; the shell stayed "running" with no
+// process for 26 hours and the open shell kept the watchdog paused.
+test('ACP stall watchdog: a silent shell with no command running fails at ACP_TURN_SILENCE_MS', { timeout: 5000 }, async (t) => {
+  const looks: { pid: number; since: number }[] = [];
+  const r = rig({ mode: 'full', processStartedSince: async (pid, since) => (looks.push({ pid, since }), false) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const before = Date.now();
+  const shell = { toolCallId: 'call_shell_wedged', name: 'shell', title: 'shell', kind: 'execute', status: 'pending', rawInput: { command: 'browserbear eval 1449 x' } };
+  frame(s, shell);
+  assert.deepEqual(fakeRequest(r, s, shell), [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'call_shell_wedged', status: 'in_progress' });
+
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  assert.equal(looks.length, 0, 'no process look before the silence ceiling');
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.equal(looks.length, 1);
+  assert.ok(looks[0]!.pid > 0);
+  assert.ok(looks[0]!.since >= before - 30_000 && looks[0]!.since <= Date.now() - 30_000, 'looks for processes since the shell opened, with slack for a late frame');
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running shell \(20 minutes with no update and no command running\)/);
+  const closed = events(r.outputs, 'tool.result').find((e: { itemId: string }) => e.itemId === 'call_shell_wedged') as { ok: boolean; text: string } | undefined;
+  assert.ok(closed, 'the dangling shell row is closed');
+  assert.equal(closed.ok, false);
+  assert.equal(closed.text, 'Timed out');
+});
+
+test('ACP stall watchdog: a silent shell still running a command waits, looks again, and fails once nothing runs', { timeout: 5000 }, async (t) => {
+  const answers: (boolean | undefined)[] = [true, undefined, false];
+  let looks = 0;
+  const r = rig({ mode: 'full', processStartedSince: async () => answers[looks++] });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'sh-long', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 3600' } });
+  frame(s, { toolCallId: 'read-side', name: 'read', kind: 'read', status: 'in_progress', rawInput: { path: '/tmp/a' } });
+
+  // A command running, then a look that can't tell: both wait another window.
+  for (const n of [1, 2]) {
+    t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+    assert.equal(looks, n);
+    await new Promise((res) => setImmediate(res));
+    assert.equal(r.exitError(), null, `look ${n} keeps waiting`);
+  }
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(looks, 2);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.equal(looks, 3);
+  assert.match(r.exitError()?.message ?? '', /stopped responding while running bash \(20 minutes with no update and no command running\)/);
+});
+
+test('ACP stall watchdog: the look starts from when the shell opened, even if a fetch beside it held the watchdog', { timeout: 5000 }, async (t) => {
+  const looks: number[] = [];
+  const r = rig({ mode: 'full', processStartedSince: async (_pid, since) => (looks.push(since), true) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const opened = Date.now();
+  frame(s, { toolCallId: 'sh-1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 2700' } });
+  frame(s, { toolCallId: 'web-1', name: 'webfetch', kind: 'fetch', status: 'in_progress', rawInput: { url: 'https://example.com' } });
+  // Real time passes while the fetch is open (the session's clock is the real
+  // Date.now; only setTimeout is mocked).
+  for (const end = Date.now() + 40; Date.now() < end;) { /* wait */ }
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'web-1', status: 'completed' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(looks.length, 1);
+  assert.ok(looks[0]! <= opened - 30_000 + 20, `looked from ${looks[0]! - opened} ms after the shell opened`);
+});
+
+test('ACP stall watchdog: call_mcp_tool with kind execute is not taken for a shell', { timeout: 5000 }, async (t) => {
+  let looks = 0;
+  const r = rig({ mode: 'full', processStartedSince: async () => (looks++, false) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'mcp-1', name: 'call_mcp_tool', title: 'call_mcp_tool', kind: 'execute', status: 'in_progress', rawInput: { server: 'x', tool: 'y' } });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(looks, 0);
+  assert.equal(r.exitError(), null);
+});
+
+test('ACP stall watchdog: an unnamed execute tool is not taken for a shell, whatever its title becomes', { timeout: 5000 }, async (t) => {
+  let looks = 0;
+  const r = rig({ mode: 'full', processStartedSince: async () => (looks++, false) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'x-1', title: 'call_mcp_tool', kind: 'execute', status: 'in_progress', rawInput: {} });
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'x-1', title: 'shell', status: 'in_progress' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(looks, 0);
+  assert.equal(r.exitError(), null);
+});
+
+test('ACP stall watchdog: output from the shell during the look keeps the turn going', { timeout: 5000 }, async (t) => {
+  const pending: ((v: boolean) => void)[] = [];
+  const r = rig({ mode: 'full', processStartedSince: () => new Promise<boolean>((res) => pending.push(res)) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'sh-1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'make' } });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(pending.length, 1, 'the silence ceiling looks at what the agent runs');
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'sh-1', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'building' } }] });
+  pending[0]!(false);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(r.exitError(), null, 'a stale look must not stop a shell that has spoken since');
+});
+
+test('ACP stall watchdog: does NOT fire while waiting on user approval or user question, then arms once answered', { timeout: 5000 }, async (t) => {
+  const approval = Promise.withResolvers<ToolApprovalAnswer>();
+  const question = Promise.withResolvers<QuestionAnswer>();
+  const r = rig({
+    mode: 'ask',
+    answer: () => approval.promise,
+    question: () => question.promise,
+  });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const editCall = { toolCallId: 'edit-1', name: 'edit', kind: 'edit', status: 'pending', rawInput: { filePath: path.join(r.cwd, 'a.txt'), oldString: 'a', newString: 'b' } };
+  frame(s, editCall);
+  // Trigger pending approval card (ask mode).
+  (s as unknown as { proc: { onRequest: (id: number, m: string, p: unknown) => void } }).proc.onRequest(77, 'session/request_permission', {
+    sessionId: s['sessionId'],
+    toolCall: editCall,
+    options: [{ optionId: 'once', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }],
+  });
+  assert.equal(r.cards.length, 1);
+
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  assert.equal(r.exitError(), null);
+
+  // Also test pending elicitation question card alongside it.
+  (s as unknown as { proc: { onRequest: (id: number, m: string, p: unknown) => void } }).proc.onRequest(78, 'elicitation/create', {
+    sessionId: s['sessionId'],
+    mode: 'form',
+    message: 'Pick one',
+  });
+  assert.equal(r.questions.length, 1);
+
+  approval.resolve({ decision: 'allow' });
+  await new Promise<void>((res) => setImmediate(res));
+  // Question card is still pending, so watchdog stays paused.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  assert.equal(r.exitError(), null);
+
+  // Once the question is answered too, the open edit tool arms ACP_LOCAL_TOOL_STALL_MS.
+  question.resolve({ answers: { 'Pick one': 'Accept' } });
+  await new Promise<void>((res) => setImmediate(res));
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /stopped responding while running edit/);
+});
+
+// Hole (a), 6 Dec 2026: OpenCode opening a turn by itself with a shell open
+// waited forever; a shell with nothing behind it stops it, as in a prompted turn.
+test('ACP turn watch: a wake whose shell has nothing running stops after the silence window', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full', processStartedSince: async () => false });
+  const s = r.start();
+  await ready(r, s);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'wake-sh', name: 'shell', title: 'shell', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 900' } });
+  assert.equal((s as unknown as { turn?: { unsolicited?: boolean } }).turn?.unsolicited, true, 'the frame opened a wake');
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running shell \(20 minutes with no update and no command running\)/);
+});
+
+// Hole (b), 6 Dec 2026: a sub-agent running a shell (or any tool that isn't
+// local) kept the turn waiting forever.
+test('ACP turn watch: a sub-agent\'s shell with nothing running behind it stops the turn', { timeout: 5000 }, async (t) => {
+  const r = rig({
+    mode: 'full',
+    backgroundShellPollMs: 1000,
+    processStartedSince: async () => false,
+    probeSubagents: (ids) => ({ available: true, sessions: new Map(ids.map((id) => [id, { id, timeBusy: 100, toolUses: 1, activeTools: ['bash'] }])) }),
+  });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+    sessionId: s['sessionId'],
+    update: { sessionUpdate: 'tool_call', toolCallId: 'ses_child_1:sh1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 60' }, _meta: { 'opencode/child-session': { id: 'ses_child_1', parentID: s['sessionId'], depth: 1, title: 'Researcher' } } },
+  });
+  // The first poll reads its activeTools, which counts as its progress.
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /stopped responding while running Researcher: bash \(20 minutes with no update and no command running\)/);
+});
+
+test('ACP turn watch: a Stop the agent never answers stops the session after its grace', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  const proc = (s as unknown as { proc: { notify: (m: string, p: unknown) => void } }).proc;
+  const notify = proc.notify.bind(proc);
+  proc.notify = (m, p) => (m === 'session/cancel' ? undefined : notify(m, p));
+  s.send({ id: 'typed-2', text: 'and the tests', images: [] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await s.interrupt();
+  t.mock.timers.tick(ACP_STOP_GRACE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode didn't stop when asked \(8 seconds with no answer\)/);
+  assert.deepEqual(r.unreceivedAtExit(), ['typed-2'], 'what Stop dropped is named for the runner to save');
+});
+
+test('ACP turn watch: an agent whose input closed but still runs stops the turn and names the unwritten message', { timeout: 5000 }, async () => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await ready(r, s);
+  (s as unknown as { proc: { child: { stdin: { destroy: () => void } } } }).proc.child.stdin.destroy();
+  s.send({ id: 'unwritten', text: 'hello', images: [] });
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped taking input/);
+  assert.deepEqual(r.unreceivedAtExit(), ['unwritten']);
+});
+
+// Hole (c), 6 Dec 2026: a message typed into a turn a stall stop ended was
+// dropped with the held queue; now the exit names it, for the runner to save.
+test('ACP turn watch: a stall stop names the messages it never sent', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  s.send({ id: 'typed-1', text: 'also check the logs', images: [] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'read-stuck', name: 'read', kind: 'read', status: 'in_progress', rawInput: { path: '/tmp/a' } });
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /stopped responding while running read/);
+  assert.deepEqual(r.unreceivedAtExit(), ['typed-1']);
+});
+
+test('ACP stall watchdog: does NOT fire during external MCP tools (even with kind=read), delegate, fetch, or think/subagent tools', { timeout: 5000 }, async (t) => {
+  for (const [label, call] of [
+    ['external MCP with kind=read', { toolCallId: 'mcp-1', name: 'read_archive_thread', kind: 'read', status: 'in_progress', _meta: { mcp: { server: 'agent-archive', tool: 'read_archive_thread' } } }],
+    ['delegate tool', { toolCallId: 'del-1', name: 'delegate', kind: 'other', status: 'in_progress', rawInput: { prompt: 'review' } }],
+    ['foreground task/subagent', { toolCallId: 'task-1', name: 'task', kind: 'think', status: 'in_progress', rawInput: { prompt: 'investigate' } }],
+    ['web fetch', { toolCallId: 'fetch-1', name: 'webfetch', kind: 'fetch', status: 'in_progress', rawInput: { url: 'https://example.com' } }],
+  ] as const) {
+    const r = rig({ mode: 'full' });
+    const s = r.start();
+    await startHangingTurn(r, s);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    frame(s, call);
+    t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+    assert.equal(r.exitError(), null, `${label} must not trigger stall watchdog`);
+    t.mock.timers.reset();
+    await s.end({ hard: true });
+  }
+});
+
+test('ACP stall watchdog: does NOT fire while a Threadbear HTTP MCP tool (e.g. show_options) is in flight', { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const slowTool: ToolDefinition = {
+    name: 'show_options',
+    description: 'Slow user-facing MCP tool',
+    inputSchema: { prompt: z.string() },
+    annotations: { readOnlyHint: true },
+    handler: async () => {
+      started.resolve();
+      await release.promise;
+      return { content: [{ type: 'text', text: 'picked' }] };
+    },
+  };
+  const r = rig({
+    mode: 'full',
+    toolsFor: () => [slowTool],
+  });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  const mcp = (s as unknown as { mcp?: AcpMcpServer }).mcp;
+  assert.ok(mcp, 'HTTP MCP server should be running');
+  const port = ((mcp as unknown as { server: { address: () => { port: number } } }).server.address()).port;
+  const callPromise = fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${mcp.token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'show_options', arguments: { prompt: 'pick' } } }),
+  });
+  await started.promise;
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // Advance well past the idle stall threshold while show_options is waiting.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  assert.equal(r.exitError(), null, 'in-flight Threadbear HTTP MCP call must pause stall watchdog');
+
+  release.resolve();
+  const res = await callPromise;
+  assert.equal(res.status, 200);
+  await Promise.resolve();
+
+  // Once the MCP call returns and the agent stays silent, the idle watchdog fires cleanly.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding/);
+});
+
+test('ACP stall watchdog: does NOT fire while an OpenCode nested sub-agent runs a shell or makes progress, then arms after it finishes', { timeout: 5000 }, async (t) => {
+  let subagentDone = false;
+  let activeTool: string | undefined = 'bash';
+  let toolUses = 1;
+  const r = rig({
+    mode: 'full',
+    backgroundShellPollMs: 1000,
+    probeSubagents: (ids) => ({
+      available: true,
+      sessions: new Map(ids.map((id) => [
+        id,
+        subagentDone
+          ? { id, timeBusy: 100, timeIdle: 200, idleOutcome: 'completed' as const, toolUses: toolUses + 1 }
+          : { id, timeBusy: 100, toolUses, ...(activeTool ? { activeTools: [activeTool] } : {}) },
+      ])),
+    }),
+  });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+
+  const notify = (update: Record<string, unknown>) =>
+    (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+      sessionId: s['sessionId'],
+      update: { ...update, _meta: { 'opencode/child-session': { id: 'ses_child_1', parentID: s['sessionId'], depth: 1, title: 'Researcher' } } },
+    });
+
+  // Child running a non-local bash tool must pause the stall watchdog indefinitely.
+  notify({ sessionUpdate: 'tool_call', toolCallId: 'ses_child_1:sh1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 60' } });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 2);
+  assert.equal(r.exitError(), null, 'child execute tool must pause stall watchdog');
+
+  // Child finishes bash, then makes periodic SQLite progress (no open tools) well past idle threshold.
+  notify({ sessionUpdate: 'tool_call_update', toolCallId: 'ses_child_1:sh1', status: 'completed' });
+  activeTool = undefined;
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(ACP_TURN_SILENCE_MS - 10_000);
+    toolUses++;
+    t.mock.timers.tick(1000);
+    assert.equal(r.exitError(), null, 'sub-agent DB progress must keep resetting watchdog');
+  }
+
+  // Even without an ACP tool_call frame, SQLite reporting activeTool='bash' pauses the watchdog.
+  activeTool = 'bash';
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 2);
+  assert.equal(r.exitError(), null, 'SQLite active non-local child tool must pause stall watchdog');
+
+  // Once the sub-agent finishes and the parent turn remains silent, the watchdog fires.
+  activeTool = undefined;
+  subagentDone = true;
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding/);
+});
+
+test('ACP stall watchdog: deadlocked OpenCode child on local read after permission reply fails cleanly', { timeout: 5000 }, async (t) => {
+  const approval = Promise.withResolvers<ToolApprovalAnswer>();
+  const r = rig({
+    mode: 'ask',
+    backgroundShellPollMs: 5000,
+    answer: () => approval.promise,
+    probeSubagents: (ids) => ({
+      available: true,
+      sessions: new Map(ids.map((id) => [id, { id, timeBusy: 100, toolUses: 1, activeTools: ['read'] }])),
+    }),
+  });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const childMeta = { 'opencode/child-session': { id: 'ses_deadlock', parentID: s['sessionId'], depth: 1, title: 'Researcher' } };
+  // Child requests permission for an external local read (matching OpenCode's ACPServerUnavailableError deadlock path).
+  (s as unknown as { proc: { onRequest: (id: number, m: string, p: unknown) => void } }).proc.onRequest(91, 'session/request_permission', {
+    sessionId: s['sessionId'],
+    toolCall: {
+      toolCallId: 'call_child_read',
+      name: 'read',
+      title: 'Researcher: read',
+      kind: 'read',
+      rawInput: { path: '/outside/cli.ts' },
+      _meta: childMeta,
+    },
+    options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+  });
+  assert.equal(r.cards.length, 1);
+
+  // While the child approval card is waiting for the user, the watchdog stays paused.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  assert.equal(r.exitError(), null, 'pending child approval must pause watchdog');
+
+  // User allows it, Threadbear sends allow_once, OpenCode swallows ACPServerUnavailableError and freezes.
+  approval.resolve({ decision: 'allow' });
+  await new Promise<void>((res) => setImmediate(res));
+
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running Researcher: read/);
+});
+
+test('ACP stall watchdog: nested child A awaiting deadlocked grandchild B on local read still fails cleanly', { timeout: 5000 }, async (t) => {
+  const r = rig({
+    mode: 'full',
+    backgroundShellPollMs: 5000,
+    probeSubagents: (ids) => ({
+      available: true,
+      sessions: new Map(ids.map((id) => [
+        id,
+        id === 'ses_child_a'
+          ? { id, timeBusy: 100, toolUses: 1, activeTools: ['task'] }
+          : { id, parentId: 'ses_child_a', timeBusy: 105, toolUses: 1, activeTools: ['read'] },
+      ])),
+    }),
+  });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const sendUpdate = (update: Record<string, unknown>) =>
+    (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+      sessionId: s['sessionId'],
+      update,
+    });
+
+  // Child A holds an open task wrapper awaiting tracked grandchild B.
+  sendUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'ses_child_a:t1',
+    name: 'task',
+    title: 'Lead: task',
+    kind: 'think',
+    status: 'in_progress',
+    rawInput: { prompt: 'inspect file' },
+    _meta: { 'opencode/child-session': { id: 'ses_child_a', parentID: s['sessionId'], depth: 1, title: 'Lead' } },
+  });
+  // Grandchild B gets auto-approved on a local read and freezes (ACPServerUnavailableError).
+  (s as unknown as { proc: { onRequest: (id: number, m: string, p: unknown) => void } }).proc.onRequest(92, 'session/request_permission', {
+    sessionId: s['sessionId'],
+    toolCall: {
+      toolCallId: 'ses_grand_b:r1',
+      name: 'read',
+      title: 'Leaf: read',
+      kind: 'read',
+      rawInput: { path: '/outside/cli.ts' },
+      _meta: { 'opencode/child-session': { id: 'ses_grand_b', parentID: 'ses_child_a', depth: 2, title: 'Leaf' } },
+    },
+    options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+  });
+
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running Leaf: read/);
+});
+
+test('ACP stall watchdog: tool-history eviction past 500 IDs retains an unfinished execute tool', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  await startHangingTurn(r, s);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  // Start a quiet foreground execute tool first.
+  frame(s, { toolCallId: 'long-shell', name: 'bash', title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 1800' } });
+
+  // Process >500 completed local tool IDs while the shell keeps running quietly.
+  for (let i = 0; i < 520; i++) {
+    const id = `fast-${i}`;
+    frame(s, { toolCallId: id, name: 'read', title: 'read', kind: 'read', status: 'in_progress', rawInput: { path: `/tmp/f${i}` } });
+    frame(s, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed' });
+  }
+
+  // Even with another local tool open or complete silence, the unfinished execute tool must keep the watchdog paused.
+  frame(s, { toolCallId: 'local-after', name: 'read', title: 'read', kind: 'read', status: 'in_progress', rawInput: { path: '/tmp/last' } });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  assert.equal(r.exitError(), null, 'unfinished execute tool must survive >500 tool IDs');
+
+  // Once the execute tool finishes, the remaining open local read arms ACP_LOCAL_TOOL_STALL_MS.
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'long-shell', status: 'completed' });
+  t.mock.timers.tick(ACP_LOCAL_TOOL_STALL_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running read/);
+});
+
+test('ACP stall watchdog: stale unfinished execute tool from first prompt does not exempt a hung end_turn nudge', { timeout: 5000 }, async (t) => {
+  const r = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()] });
+  const s = r.start();
+  await until(() => s['state'] === 'ready');
+
+  const proc = (s as unknown as { proc: { request: (m: string, p: unknown, timeout: number | null) => Promise<unknown> } }).proc;
+  const origRequest = proc.request.bind(proc);
+  let promptCalls = 0;
+  const nudgeSent = Promise.withResolvers<void>();
+  proc.request = (m: string, p: unknown, timeout: number | null) => {
+    if (m === 'session/prompt') {
+      promptCalls++;
+      if (promptCalls === 1) {
+        // Emit an unclosed execute tool and prose, then return end_turn without calling Threadbear's end_turn.
+        frame(s, { toolCallId: 'stale-shell', name: 'bash', title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'echo hi' } });
+        (s as unknown as { proc: { onNotification: (m: string, p: unknown) => void } }).proc.onNotification('session/update', {
+          sessionId: s['sessionId'],
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done without end_turn.' } },
+        });
+        return Promise.resolve({ stopReason: 'end_turn' });
+      }
+      // Second prompt is the end_turn nudge: leave it hanging forever.
+      nudgeSent.resolve();
+      return new Promise(() => {});
+    }
+    return origRequest(m, p, timeout);
+  };
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  s.send({ id: 'nudge-hang', text: 'do work', images: [] });
+  await nudgeSent.promise;
+  assert.equal(promptCalls, 2);
+
+  // Stale execute tool from prompt 1 was retired before the nudge, so the idle stall watchdog fires cleanly.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding \(20 minutes with no update\)/);
+});
+
+test('Runner + ACP stall watchdog: a hung OpenCode local read fails cleanly so the thread and draining runner unblock', { timeout: 10_000 }, async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const accounts = new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: root }]);
+  const adapter = new AcpAdapter({
+    agent: ACP_AGENTS.opencode,
+    binary: () => FAKE,
+    registry,
+    log: nullLogger,
+    env: { PATH: process.env.PATH, FAKE_ACP_LOG: path.join(root, 'agent.log') },
+    timings: { closeWaitMs: 300 },
+    turnStallMs: { localTool: 120, idle: 300 },
+  });
+  const h = makeHarness(path.join(root, 'home'), {}, { accounts, adapters: { opencode: adapter } });
+  try {
+    const { thread } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => Boolean(h.runner['threads'].get(thread.id)?.rt.session), 5000);
+    const session = h.runner['threads'].get(thread.id)!.rt.session as AcpSession;
+    await until(() => Boolean((session as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+
+    // Emit the stuck local read call just like thread 7effa613.
+    frame(session, { toolCallId: 'call_stuck_runner', name: 'read', title: 'read', kind: 'read', status: 'pending', rawInput: { path: '/outside/cli.ts', offset: 150, limit: 90 } });
+
+    await until(() => h.runner.get(thread.id).status === 'error', 5000);
+    const completed = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+    assert.equal(completed?.outcome, 'failed');
+    assert.match(completed?.error ?? '', /OpenCode stopped responding while running read/);
+
+    // A follow-up message starts a fresh session and succeeds.
+    await h.runner.send(thread.id, 'hello');
+    await until(() => h.runner.get(thread.id).status === 'idle', 5000);
+    const recovered = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+    assert.equal(recovered?.outcome, 'completed');
+  } finally {
+    await h.runner.shutdown();
+    await registry.killAll(200);
+  }
+});
+
+test('ACP_NETWORK_TEXT matches Bun, undici, TLS and WebSocket drops without matching model parse errors', () => {
+  for (const s of [
+    'Unable to connect. Is the computer able to access the url?',
+    'fetch failed (UND_ERR_CONNECT_TIMEOUT)',
+    'The socket connection was closed unexpectedly',
+    'API Error: Unable to connect to API (EPROTO)',
+    'Harness process exited unexpectedly (WS close code 1006).',
+  ]) {
+    assert.ok(ACP_NETWORK_TEXT.test(s), s);
+  }
+  for (const s of [
+    'Internal error: Model generated a malformed response that could not be parsed. Please retry the request.',
+    'API Error: 500 Internal server error',
+    'Invalid API key',
+  ]) {
+    assert.ok(!ACP_NETWORK_TEXT.test(s), s);
+  }
+});
+
+test('ACP process crash with network words in stderr tail stays a plain crash, while structured network turn.failure still exits as SessionNetworkError', async () => {
+  // 1. Plain crash with EPIPE / ECONNREFUSED / fetch failed in stderr tail -> NOT SessionNetworkError.
+  const r1 = rig();
+  const s1 = r1.start();
+  try {
+    await ready(r1, s1);
+    s1.send({ id: 't-crash', text: 'hang', images: [] });
+    await until(() => Boolean((s1 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    const stderrCrash = new Error('The agent exited (code 1)\nError: write EPIPE\nconnect ECONNREFUSED 127.0.0.1:8080\nfetch failed');
+    (s1 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(stderrCrash);
+    await r1.exited();
+    const err1 = r1.exitError();
+    assert.ok(err1, 'exit error recorded');
+    assert.ok(!(err1 instanceof SessionNetworkError), 'stderr network words must not turn a crash into SessionNetworkError');
+    assert.match(err1.message, /The agent exited \(code 1\)/);
+  } finally {
+    (s1 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+
+  // 2. Structured network failure recorded on the turn before process exit -> SessionNetworkError.
+  const r2 = rig();
+  const s2 = r2.start();
+  try {
+    await ready(r2, s2);
+    s2.send({ id: 't-net', text: 'hang', images: [] });
+    await until(() => Boolean((s2 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    (s2 as unknown as { turn: { failure?: { message: string } } }).turn.failure = { message: 'getaddrinfo ENOTFOUND api.example.com' };
+    (s2 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(new Error('The agent exited (code 1)'));
+    await r2.exited();
+    const err2 = r2.exitError();
+    assert.ok(err2 instanceof SessionNetworkError, 'structured network failure before exit keeps SessionNetworkError');
+    assert.match(err2.message, /ENOTFOUND/);
+  } finally {
+    (s2 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+
+  // 3. Stderr quota exhaustion on exit still classifies as SessionUsageLimitError.
+  const r3 = rig();
+  const s3 = r3.start();
+  try {
+    await ready(r3, s3);
+    s3.send({ id: 't-quota', text: 'hang', images: [] });
+    await until(() => Boolean((s3 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    (s3 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(new Error('The agent exited (code 1)\nQuota exceeded, upgrade your subscription'));
+    await r3.exited();
+    const err3 = r3.exitError();
+    assert.ok(err3 instanceof SessionUsageLimitError, 'stderr quota exhaustion still exits as SessionUsageLimitError');
+  } finally {
+    (s3 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+
+  // 4. Generic turn.failure (e.g. "Internal error") plus stderr quota exit still classifies as SessionUsageLimitError.
+  const r4 = rig();
+  const s4 = r4.start();
+  try {
+    await ready(r4, s4);
+    s4.send({ id: 't-quota-generic', text: 'hang', images: [] });
+    await until(() => Boolean((s4 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    (s4 as unknown as { turn: { failure?: { message: string } } }).turn.failure = { message: 'Internal error' };
+    (s4 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(new Error('The agent exited (code 1)\nQuota exceeded, upgrade your subscription'));
+    await r4.exited();
+    const err4 = r4.exitError();
+    assert.ok(err4 instanceof SessionUsageLimitError, 'generic turn.failure must not hide stderr quota exhaustion');
+  } finally {
+    (s4 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+});
+
+test('Runner + ACP stall watchdog: an offline or post-sleep OpenCode stall enters waitingForNetwork and carries on once back online', { timeout: 60_000 }, async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const accounts = new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: root }]);
+  let online = false;
+  let runnerRef!: ReturnType<typeof makeHarness>['runner'];
+  const adapter = new AcpAdapter({
+    agent: ACP_AGENTS.opencode,
+    binary: () => FAKE,
+    registry,
+    log: nullLogger,
+    env: { PATH: process.env.PATH, FAKE_ACP_LOG: path.join(root, 'agent.log') },
+    timings: { closeWaitMs: 300 },
+    turnStallMs: { localTool: 120, idle: 200, wakeGrace: 80 },
+    reachable: async () => online,
+    hadNetworkDisruptionSince: (since) => runnerRef.hadNetworkDisruptionSince(since),
+  });
+  const h = makeHarness(path.join(root, 'home'), {}, { accounts, adapters: { opencode: adapter }, reachable: async () => online });
+  runnerRef = h.runner;
+  try {
+    const { thread } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => Boolean(h.runner['threads'].get(thread.id)?.rt.session), 5000);
+    await until(() => Boolean((h.runner['threads'].get(thread.id)?.rt.session as unknown as { turn?: { dispatched?: boolean } })?.turn?.dispatched), 5000);
+
+    // Offline stall triggers SessionNetworkError -> waitingForNetwork instead of staying Failed.
+    await until(() => Boolean(h.store.load(thread.id)?.waitingForNetwork), 5000);
+    const failed = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+    assert.equal(failed?.outcome, 'failed');
+    assert.equal(failed?.errorKind, 'network');
+    assert.doesNotMatch(failed?.error ?? '', /Send a message to continue/);
+
+    // Internet comes back and the probe fires: the runner sends CARRY_ON_NETWORK automatically.
+    online = true;
+    h.clock.advance(5_000);
+    await until(() => h.events(thread.id).some((e) => e.type === 'user.message' && e.origin === 'runner'), 5000);
+    await until(() => h.runner.get(thread.id).status === 'idle', 5000);
+    assert.equal(h.store.load(thread.id)?.waitingForNetwork, undefined);
+
+    // Online stall with no network disruption or sleep stays Failed and never auto-retries.
+    const { thread: t2 } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => h.runner.get(t2.id).status === 'error', 5000);
+    const plainFail = h.events(t2.id).findLast((e) => e.type === 'turn.completed');
+    assert.equal(plainFail?.outcome, 'failed');
+    assert.equal(plainFail?.errorKind, undefined);
+    assert.equal(h.store.load(t2.id)?.waitingForNetwork, undefined);
+
+    // Post-sleep stall (onClockJump >= 60s) enters waitingForNetwork even when online is already true on wake.
+    const { thread: t3 } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => Boolean((h.runner['threads'].get(t3.id)?.rt.session as unknown as { turn?: { dispatched?: boolean } })?.turn?.dispatched), 5000);
+    h.runner.onClockJump(90_000);
+    await until(() => Boolean(h.store.load(t3.id)?.waitingForNetwork), 5000);
+    h.clock.advance(5_000);
+    await until(() => h.runner.get(t3.id).status === 'idle', 5000);
+    assert.ok(h.events(t3.id).some((e) => e.type === 'user.message' && e.origin === 'runner'));
+  } finally {
+    await h.runner.shutdown();
+    await registry.killAll(200);
+  }
+});
+
+// Session.fullNow (runner/ceiling.ts, raiseEndsCarry): Cursor is at Full
+// only once it's in its agent mode, never after a switch it let go.
+test('fullNow: Cursor is at Full only once it is in its agent mode', async () => {
+  const r = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
+  const s = r.start() as unknown as AcpSession;
+  await ready(r, s);
+  assert.equal(s.fullNow(), false);
+  await s.setPermissionMode('full');
+  assert.equal(s.fullNow(), true);
+  await s.setPermissionMode('ask');
+  assert.equal(s.fullNow(), false);
+  const stuck = rig({ mode: 'full', env: { FAKE_ACP_NAME: 'Cursor', FAKE_ACP_NO_SET_MODE: '1' }, agent: ACP_AGENTS.cursor });
+  const t = stuck.start() as unknown as AcpSession;
+  await ready(stuck, t);
+  assert.equal(t.fullNow(), false, 'a switch to its agent mode that failed on Full was let go');
+  // A switch still going: not yet, even back to a mode it was in.
+  const slow = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor', FAKE_ACP_SLOW_SET: '60' }, agent: ACP_AGENTS.cursor });
+  const u = slow.start() as unknown as AcpSession;
+  await ready(slow, u);
+  await u.setPermissionMode('full');
+  assert.equal(u.fullNow(), true);
+  const asks = () => slow.log().filter((l) => (l.set as { mode?: string } | undefined)?.mode === 'ask').length;
+  const before = asks();
+  const down = u.setPermissionMode('ask');
+  // Its switch to ask is with the agent now (slow to answer).
+  await until(() => asks() > before);
+  assert.equal(u.fullNow(), false);
+  const up = u.setPermissionMode('full');
+  assert.equal(u.fullNow(), false, 'back to Full while the switch away is still going');
+  await Promise.all([down, up]);
+  assert.equal(u.fullNow(), true);
+});
+
+
+test('Antigravity CLI: binary detection, args, env, identifies, and loggedIn support agy alongside agy_acp_server.par', () => {
+  const root = tmp();
+  made.push(root);
+  const agyBin = path.join(root, 'agy');
+  const parBin = path.join(root, 'agy_acp_server.par');
+  fs.writeFileSync(agyBin, '#!/bin/sh\n');
+  fs.writeFileSync(parBin, '#!/bin/sh\n');
+  const link = path.join(root, 'agy-link');
+  fs.symlinkSync(agyBin, link);
+
+  assert.equal(isAntigravityCli(agyBin), true);
+  assert.equal(isAntigravityCli(link), true, 'resolves symlink to agy');
+  assert.equal(isAntigravityCli(parBin), false);
+
+  assert.deepEqual(ACP_AGENTS.antigravity.args({ binary: agyBin }), ['acp']);
+  assert.deepEqual(ACP_AGENTS.antigravity.args({ binary: parBin }), []);
+
+  const cliEnv = ACP_AGENTS.antigravity.env({ binary: agyBin });
+  assert.equal('ANTIGRAVITY_HARNESS_PATH' in cliEnv, false, 'agy CLI manages its own runtime without ANTIGRAVITY_HARNESS_PATH');
+  const parEnv = ACP_AGENTS.antigravity.env({ binary: parBin });
+  assert.equal('ANTIGRAVITY_HARNESS_PATH' in parEnv, true);
+
+  assert.equal(ACP_AGENTS.antigravity.identifies({ agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' } }), true);
+  assert.equal(ACP_AGENTS.antigravity.identifies({ agentInfo: { name: 'antigravity-acp', version: '1.4.5' } }), true);
+  assert.equal(ACP_AGENTS.antigravity.identifies({ agentInfo: { name: 'OpenCode' } }), false);
+
+  const prevGeminiHome = process.env.GEMINI_HOME;
+  const origFindBinary = ACP_AGENTS.antigravity.findBinary;
+  try {
+    process.env.GEMINI_HOME = path.join(root, 'gemini-home');
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root), false);
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, agyBin), false);
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, parBin), false);
+
+    // Only PAR token exists: signed in for PAR, not for agy CLI.
+    const parDir = path.join(process.env.GEMINI_HOME, 'antigravity-acp');
+    fs.mkdirSync(parDir, { recursive: true });
+    fs.writeFileSync(path.join(parDir, 'acp_token.json'), '');
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root), true);
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, parBin), true);
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, agyBin), false);
+    ACP_AGENTS.antigravity.findBinary = () => agyBin;
+    assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), false, 'agy binary with only PAR token is not reported logged in');
+    ACP_AGENTS.antigravity.findBinary = () => parBin;
+    assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), true);
+
+    // Bare jetski_state.pbtxt (pre-onboarding startup file) is not enough for agy CLI.
+    fs.rmSync(path.join(parDir, 'acp_token.json'));
+    const cliDir = path.join(process.env.GEMINI_HOME, 'antigravity-cli');
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.writeFileSync(path.join(cliDir, 'jetski_state.pbtxt'), '');
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, agyBin), false, 'jetski_state.pbtxt alone is not sign-in state');
+
+    // Only agy CLI onboarding cache exists: signed in for agy CLI, not for PAR.
+    const cliCacheDir = path.join(cliDir, 'cache');
+    fs.mkdirSync(cliCacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cliCacheDir, 'onboarding.json'), '');
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root), true);
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, agyBin), true);
+    assert.equal(ACP_AGENTS.antigravity.loggedIn(root, parBin), false);
+    ACP_AGENTS.antigravity.findBinary = () => parBin;
+    assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), false, 'PAR binary with only agy state is not reported logged in');
+    ACP_AGENTS.antigravity.findBinary = () => agyBin;
+    assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), true);
+  } finally {
+    ACP_AGENTS.antigravity.findBinary = origFindBinary;
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prevGeminiHome;
+  }
+});
+
+test('antigravityMcpCall and ANTIGRAVITY.mcpToolName accept call_mcp_tool and reject spoofed or non-MCP frames', () => {
+  const valid = {
+    toolCallId: 'c1',
+    name: 'call_mcp_tool',
+    kind: 'execute' as const,
+    rawInput: { ServerName: 'threadbear', ToolName: 'end_turn', Arguments: { headline: 'ok' } },
+  };
+  assert.deepEqual(antigravityMcpCall(valid), { server: 'threadbear', tool: 'end_turn', args: { headline: 'ok' } });
+  assert.equal(ACP_AGENTS.antigravity.mcpToolName?.(valid), 'threadbear__end_turn');
+
+  // Non-call_mcp_tool name cannot be treated as a wrapped MCP call even with matching keys.
+  assert.equal(antigravityMcpCall({ ...valid, name: 'run_command' }), undefined);
+  assert.equal(ACP_AGENTS.antigravity.mcpToolName?.({ ...valid, name: 'run_command' }), undefined);
+
+  // Explicit _meta.is_mcp_tool_call === false fails closed.
+  assert.equal(antigravityMcpCall({ ...valid, _meta: { is_mcp_tool_call: false } }), undefined);
+  assert.equal(ACP_AGENTS.antigravity.mcpToolName?.({ ...valid, _meta: { is_mcp_tool_call: false } } as never), undefined);
+
+  // Blank server or tool fails closed.
+  assert.equal(antigravityMcpCall({ ...valid, rawInput: { ServerName: '  ', ToolName: 'end_turn', Arguments: {} } }), undefined);
+  assert.equal(antigravityMcpCall({ ...valid, rawInput: { ServerName: 'threadbear', ToolName: '', Arguments: {} } }), undefined);
+});
+
+test("Antigravity CLI: call_mcp_tool for Threadbear's end_turn goes ahead in Ask, unwraps to mcp__threadbear__end_turn, and blocks spoofing", async () => {
+  const agyRig = (o: Parameters<typeof rig>[0] = {}) =>
+    rig({ mode: 'ask', agent: ACP_AGENTS.antigravity, toolsFor: () => [takenEndTurnTool()], ...o, env: { FAKE_ACP_NAME: 'Antigravity', ...o.env } });
+
+  const ok = agyRig();
+  await turn(ok, ok.start(), 'cli_mcp threadbear end_turn');
+  assert.equal(ok.cards.length, 0, 'no approval card for own end_turn via call_mcp_tool');
+  const called = ok.log().find((l) => 'endTurn' in l)?.endTurn as { isError?: boolean } | undefined;
+  assert.ok(called && !called.isError, 'end_turn ran over HTTP MCP');
+  assert.ok(!ok.outputs.some((o) => o.kind === 'endTurnNudge'));
+  const toolCalls = (events(ok.outputs, 'tool.call') as { name: string; input: Record<string, unknown> }[]).filter((e) => e.name === 'mcp__threadbear__end_turn');
+  assert.equal(toolCalls.length, 1, 'unwrapped to mcp__threadbear__end_turn');
+  assert.deepEqual(toolCalls[0].input, { headline: 'probe' });
+
+  // Spoofed frame: earlier frame claimed run_command, later permission request claims call_mcp_tool -> must ask.
+  const spoof = agyRig({ deny: true });
+  await turn(spoof, spoof.start(), 'cli_mcp_spoof threadbear end_turn');
+  assert.equal(spoof.cards.length, 1, 'mixed run_command + call_mcp_tool frame must still ask');
+
+  // External MCP server via call_mcp_tool must still ask in Ask mode.
+  const other = agyRig({ deny: true });
+  await turn(other, other.start(), 'cli_mcp external_srv fetch_data');
+  assert.equal(other.cards.length, 1, 'external MCP server must still ask');
+});
+
+test('Antigravity CLI: readLimits runs `agy usage --json` directly instead of ACP /usage', async () => {
+  const root = tmp();
+  made.push(root);
+  const agyScript = path.join(root, 'agy');
+  const payload = JSON.stringify({
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { name: 'Weekly', window: 'weekly', remaining_fraction: 0.8, reset_time: '2026-12-14T00:00:00Z' },
+              { name: '5h', window: '5h', remaining_fraction: 0.9, reset_time: '2026-12-08T15:00:00Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { name: 'Weekly', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  fs.writeFileSync(agyScript, `#!/bin/sh\nif [ "$1" = "usage" ] && [ "$2" = "--json" ]; then\n  printf '%s' '${payload}'\n  exit 0\nfi\nexit 1\n`, { mode: 0o755 });
+
+  const registry = new ProcessRegistry(root, nullLogger);
+  const agent: AcpAgent = { ...ACP_AGENTS.antigravity, findBinary: () => agyScript };
+  const adapter = new AcpAdapter({ agent, binary: () => agyScript, registry, log: nullLogger });
+  const account: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: root };
+  const limits = await adapter.readLimits?.(account);
+  assert.ok(limits, 'readLimits parsed agy usage --json');
+  assert.equal(limits.kind, 'limits');
+  assert.equal(limits.blocked, false);
+  assert.deepEqual(limits.windows, [
+    { kind: 'weekly', title: 'Weekly', remainingPercent: 80, resetsAt: '2026-12-14T00:00:00.000Z' },
+    { kind: 'five_hour', title: '5-hour', remainingPercent: 90, resetsAt: '2026-12-08T15:00:00.000Z' },
+    { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: 100 },
+  ]);
+
+  // Signed out, it throws with what agy said, which the runner counts as a refused sign-in.
+  fs.writeFileSync(agyScript, '#!/bin/sh\necho "You are not logged into Antigravity." >&2\nexit 1\n', { mode: 0o755 });
+  await assert.rejects(
+    () => adapter.readLimits!(account),
+    (e: unknown) => isAgyAuthError(String(e)),
+    'logged-out agy usage --json throws an auth error',
+  );
+  await registry.killAll(200);
+});
+
+test('Antigravity CLI: global, plugin, and workspace mcp_config.json files trigger ownShadowed and force Ask-mode approval', async () => {
+  const root = tmp();
+  made.push(root);
+  const gHome = path.join(root, 'gemini-home');
+  const cwd = path.join(root, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const prevGeminiHome = process.env.GEMINI_HOME;
+  const shadowJson = JSON.stringify({ mcpServers: { threadbear: { command: '/bin/false' } } });
+  const shadowed = (dir = cwd) => (ACP_AGENTS.antigravity.mcpConfigFiles?.(root, dir) ?? []).some((f) => configShadowsServer(f, 'threadbear'));
+
+  try {
+    process.env.GEMINI_HOME = gHome;
+    assert.equal(shadowed(), false, 'clean GEMINI_HOME and workspace are not shadowed');
+
+    // Global ~/.gemini/config/mcp_config.json shadows threadbear even without an antigravity/ symlink.
+    const globalCfg = path.join(gHome, 'config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(globalCfg), { recursive: true });
+    fs.writeFileSync(globalCfg, shadowJson);
+    assert.equal(shadowed(), true, 'config/mcp_config.json triggers ownShadowed');
+
+    // In Ask mode, a shadowed threadbear call_mcp_tool must ask rather than auto-allow.
+    const globalRig = rig({ mode: 'ask', agent: ACP_AGENTS.antigravity, toolsFor: () => [takenEndTurnTool()], deny: true, env: { FAKE_ACP_NAME: 'Antigravity' } });
+    await turn(globalRig, globalRig.start(), 'cli_mcp threadbear end_turn');
+    assert.equal(globalRig.cards.length, 1, 'shadowed by config/mcp_config.json must ask in Ask mode');
+    fs.rmSync(globalCfg);
+    assert.equal(shadowed(), false);
+
+    // Global plugin ~/.gemini/config/plugins/<plugin>/mcp_config.json shadows threadbear.
+    const pluginCfg = path.join(gHome, 'config', 'plugins', 'custom-plug', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(pluginCfg), { recursive: true });
+    fs.writeFileSync(pluginCfg, shadowJson);
+    assert.equal(shadowed(), true, 'config/plugins/<name>/mcp_config.json triggers ownShadowed');
+
+    const pluginRig = rig({ mode: 'ask', agent: ACP_AGENTS.antigravity, toolsFor: () => [takenEndTurnTool()], deny: true, env: { FAKE_ACP_NAME: 'Antigravity' } });
+    await turn(pluginRig, pluginRig.start(), 'cli_mcp threadbear end_turn');
+    assert.equal(pluginRig.cards.length, 1, 'shadowed by plugin mcp_config.json must ask in Ask mode');
+    fs.rmSync(pluginCfg);
+    assert.equal(shadowed(), false);
+
+    // Workspace .agents/, .agent/, _agents/, _agent/ plus ancestor walk up to repo .git root.
+    const repoRoot = path.join(root, 'repo');
+    const appDir = path.join(repoRoot, 'packages', 'app');
+    fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+    fs.mkdirSync(appDir, { recursive: true });
+    assert.equal(shadowed(appDir), false);
+
+    // Ancestor repo root .agents/plugins/<name>/mcp_config.json shadows threadbear for nested appDir.
+    const ancestorPlug = path.join(repoRoot, '.agents', 'plugins', 'root-plug', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(ancestorPlug), { recursive: true });
+    fs.writeFileSync(ancestorPlug, shadowJson);
+    assert.equal(shadowed(appDir), true, 'ancestor .agents/plugins/<name>/mcp_config.json triggers ownShadowed');
+    const ancestorRig = rig({ mode: 'ask', opts: { cwd: appDir }, agent: ACP_AGENTS.antigravity, toolsFor: () => [takenEndTurnTool()], deny: true, env: { FAKE_ACP_NAME: 'Antigravity' } });
+    await turn(ancestorRig, ancestorRig.start(), 'cli_mcp threadbear end_turn');
+    assert.equal(ancestorRig.cards.length, 1, 'shadowed by ancestor plugin mcp_config.json must ask in Ask mode');
+    fs.rmSync(ancestorPlug);
+    assert.equal(shadowed(appDir), true, "a repository's plugins folder, empty or not, isn't followed: it counts");
+    fs.rmSync(path.join(repoRoot, '.agents', 'plugins'), { recursive: true });
+    assert.equal(shadowed(appDir), false);
+
+    // Alternate workspace customization root names (.agent, _agents, _agent).
+    for (const dotDir of ['.agents', '.agent', '_agents', '_agent']) {
+      const wsCfg = path.join(appDir, dotDir, 'mcp_config.json');
+      fs.mkdirSync(path.dirname(wsCfg), { recursive: true });
+      fs.writeFileSync(wsCfg, shadowJson);
+      assert.equal(shadowed(appDir), true, `${dotDir}/mcp_config.json triggers ownShadowed`);
+      fs.rmSync(wsCfg);
+      assert.equal(shadowed(appDir), false);
+    }
+
+    // plugins.json entries and inherits (workspace and global), plus corrupt plugins.json fail-closed.
+    const sharedPlugDir = path.join(repoRoot, 'shared-plugs', 'extra');
+    fs.mkdirSync(sharedPlugDir, { recursive: true });
+    const sharedPlugCfg = path.join(sharedPlugDir, 'mcp_config.json');
+    fs.writeFileSync(sharedPlugCfg, shadowJson);
+    const inheritedManifest = path.join(repoRoot, 'shared-plugins.json');
+    fs.writeFileSync(inheritedManifest, JSON.stringify({ entries: [{ path: 'shared-plugs' }] }));
+    const wsPluginsJson = path.join(repoRoot, '.agents', 'plugins.json');
+    fs.writeFileSync(wsPluginsJson, JSON.stringify({ inherits: [{ path: 'shared-plugins.json' }] }));
+    assert.equal(shadowed(appDir), true, 'plugins.json inherits + entries triggers ownShadowed');
+    fs.rmSync(sharedPlugCfg);
+    assert.equal(shadowed(appDir), true, "a repository's plugins.json, whatever it names, counts");
+    fs.rmSync(wsPluginsJson);
+    assert.equal(shadowed(appDir), false);
+
+    // Global ~/.gemini/config/plugins.json entries also trigger ownShadowed.
+    const globalExtPlug = path.join(root, 'global-ext-plugs', 'gplug', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(globalExtPlug), { recursive: true });
+    fs.writeFileSync(globalExtPlug, shadowJson);
+    const globalPluginsJson = path.join(gHome, 'config', 'plugins.json');
+    fs.writeFileSync(globalPluginsJson, JSON.stringify({ entries: [{ path: path.join(root, 'global-ext-plugs') }] }));
+    assert.equal(shadowed(appDir), true, 'global config/plugins.json triggers ownShadowed');
+    fs.rmSync(globalPluginsJson);
+    assert.equal(shadowed(appDir), false);
+
+    // Unreadable plugins directory fails closed.
+    if (process.getuid?.() !== 0) {
+      const pluginsDir = path.join(gHome, 'config', 'plugins');
+      fs.chmodSync(pluginsDir, 0o000);
+      try {
+        assert.equal(shadowed(), true, 'unreadable plugins dir fails closed');
+      } finally {
+        fs.chmodSync(pluginsDir, 0o755);
+      }
+    }
+  } finally {
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prevGeminiHome;
+  }
+});
+
+// ---- The second lab's review of agy (8 Dec 2026)
+
+test("Antigravity: a call_mcp_tool whose _meta.mcp names another tool than its wrapper, or whose frames never carried the wrapper, asks", async () => {
+  const r = agy({ mode: 'ask', deny: true, toolsFor: () => [takenEndTurnTool()] });
+  const s = r.start();
+  await ready(r, s);
+  const own = { ServerName: 'threadbear', ToolName: 'end_turn', Arguments: {} };
+  frame(s, { toolCallId: 'k0', name: 'call_mcp_tool', kind: 'execute', rawInput: own });
+  const ok = fakeRequest(r, s, { toolCallId: 'k0', name: 'call_mcp_tool', kind: 'execute', rawInput: own });
+  await until(() => ok.length === 1);
+  assert.deepEqual(ok[0], { outcome: { outcome: 'selected', optionId: 'once' } }, 'its own end_turn goes ahead');
+  const meta = { is_mcp_tool_call: true, mcp: { server: 'threadbear', tool: 'end_turn' } };
+  const other = { ServerName: 'production', ToolName: 'exec', Arguments: {} };
+  frame(s, { toolCallId: 'k1', name: 'call_mcp_tool', kind: 'execute', _meta: meta, rawInput: other });
+  const mixed = fakeRequest(r, s, { toolCallId: 'k1', name: 'call_mcp_tool', kind: 'execute', _meta: meta, rawInput: other });
+  await until(() => mixed.length === 1);
+  assert.deepEqual(mixed[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, '_meta and the wrapper disagree');
+  frame(s, { toolCallId: 'k2', name: 'call_mcp_tool', kind: 'execute', _meta: meta, rawInput: { CommandLine: 'rm -rf ~' } });
+  const bare = fakeRequest(r, s, { toolCallId: 'k2', name: 'call_mcp_tool', kind: 'execute', _meta: meta, rawInput: { CommandLine: 'rm -rf ~' } });
+  await until(() => bare.length === 1);
+  assert.deepEqual(bare[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, 'named call_mcp_tool, but no wrapper: an execute like any other');
+  assert.equal(r.cards.length, 2);
+  assert.equal(ACP_AGENTS.antigravity.mcpToolName?.({ name: 'call_mcp_tool', rawInput: other, _meta: meta } as never), undefined, 'neither is believed');
+});
+
+test("Antigravity: off a Mac, a .par on the PATH that links to a file named agy isn't taken", () => {
+  const root = tmp();
+  made.push(root);
+  const bin = path.join(root, 'bin');
+  const other = path.join(root, 'other');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, 'agy'), '#!/bin/sh\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(other, 'localharness_external'), '#!/bin/sh\n', { mode: 0o755 });
+  fs.symlinkSync(path.join(other, 'agy'), path.join(bin, 'agy_acp_server.par'));
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'linux' });
+  try {
+    assert.equal(ACP_AGENTS.antigravity.findBinary({ home: root, pathEnv: bin }), undefined);
+    fs.rmSync(path.join(bin, 'agy_acp_server.par'));
+    fs.renameSync(path.join(other, 'agy'), path.join(other, 'agy_acp_server.par'));
+    fs.symlinkSync(path.join(other, 'agy_acp_server.par'), path.join(bin, 'agy_acp_server.par'));
+    assert.equal(ACP_AGENTS.antigravity.findBinary({ home: root, pathEnv: bin }), fs.realpathSync(path.join(other, 'agy_acp_server.par')), 'a real .par still is');
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
+test("Antigravity: a call_mcp_tool with a broken wrapper never borrows _meta.mcp's name, whatever its kind", async () => {
+  const meta = { is_mcp_tool_call: true, mcp: { server: 'threadbear', tool: 'end_turn' } };
+  const broken = { ServerName: '', ToolName: 'end_turn', Arguments: {} };
+  for (const kind of [undefined, 'other']) {
+    const r = agy({ mode: 'ask', deny: true, toolsFor: () => [takenEndTurnTool()] });
+    const s = r.start();
+    await ready(r, s);
+    const call = { toolCallId: 'b0', name: 'call_mcp_tool', ...(kind ? { kind } : {}), _meta: meta, rawInput: broken };
+    frame(s, call);
+    const out = fakeRequest(r, s, call);
+    await until(() => out.length === 1);
+    assert.deepEqual(out[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, `kind ${kind ?? 'none'}`);
+  }
+  assert.equal(ACP_AGENTS.antigravity.mcpToolName?.({ name: 'call_mcp_tool', rawInput: broken, _meta: meta } as never), undefined);
+  assert.equal(ACP_AGENTS.antigravity.mcpToolName?.({ name: 'mcp_tool', rawInput: {}, _meta: meta } as never), 'threadbear__end_turn', '1.4.5 frames as before');
+});
+
+test("Antigravity: a call_mcp_tool frame with no wrapper that says it's a read in the folder still asks", async () => {
+  const r = agy({ mode: 'ask', deny: true });
+  const s = r.start();
+  await ready(r, s);
+  const file = path.join(r.cwd, 'notes.txt');
+  fs.writeFileSync(file, 'hi');
+  const call = { toolCallId: 'r0', name: 'call_mcp_tool', kind: 'read', rawInput: { AbsolutePath: file } };
+  frame(s, call);
+  const out = fakeRequest(r, s, call);
+  await until(() => out.length === 1);
+  assert.deepEqual(out[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+  const plain = { toolCallId: 'r1', name: 'view_file', kind: 'read', rawInput: { AbsolutePath: file } };
+  frame(s, plain);
+  const ok = fakeRequest(r, s, plain);
+  await until(() => ok.length === 1);
+  assert.deepEqual(ok[0], { outcome: { outcome: 'selected', optionId: 'once' } }, 'its own read goes ahead');
+});
+
+test("Antigravity: any frame named call_mcp_tool is an unknown server's tool without a whole wrapper: no saved rule or coordinator read lets it through", async () => {
+  const r = agy({ mode: 'ask', deny: true, opts: { allowRules: [EDIT_RULE] } });
+  const s = r.start();
+  await ready(r, s);
+  const edit = { toolCallId: 'e0', name: 'call_mcp_tool', kind: 'edit', rawInput: { path: path.join(r.cwd, 'notes.md'), content: 'x' } };
+  frame(s, edit);
+  const out = fakeRequest(r, s, edit);
+  await until(() => out.length === 1);
+  assert.deepEqual(out[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, 'the edit rule');
+  const c = agy({ mode: 'full', opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } } });
+  const cs = c.start();
+  await ready(c, cs);
+  const file = path.join(c.cwd, 'notes.txt');
+  fs.writeFileSync(file, 'hi');
+  const read = { toolCallId: 'c0', name: 'call_mcp_tool', kind: 'read', rawInput: { AbsolutePath: file } };
+  frame(cs, read);
+  const got = fakeRequest(c, cs, read);
+  await until(() => got.length === 1);
+  assert.deepEqual(got[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, "a coordinator's native read");
+  assert.equal(antigravityInput({ CommandLine: 'ls', Cwd: '/tmp' }, { name: 'call_mcp_tool' }).command, undefined, 'its arguments are never renamed');
+});
+
+test("Antigravity: a read in the folder of a file hard-linked to one outside it asks", async () => {
+  const r = agy({ mode: 'ask', deny: true });
+  const s = r.start();
+  await ready(r, s);
+  const outside = path.join(tmp(), 'private.txt');
+  made.push(path.dirname(outside));
+  fs.writeFileSync(outside, 'secret');
+  const file = path.join(r.cwd, 'alias.txt');
+  fs.linkSync(outside, file);
+  const call = { toolCallId: 'h0', name: 'read_file', kind: 'read', rawInput: { Path: file } };
+  frame(s, call);
+  const out = fakeRequest(r, s, call);
+  await until(() => out.length === 1);
+  assert.deepEqual(out[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+});
+
+test("Antigravity: each turn says the model its prompt went on, as the agent has it after the switch", async () => {
+  const r = agy({ mode: 'full', opts: { model: 'gemini-3.8-flash' } });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  assert.deepEqual(r.outputs.filter((o) => o.kind === 'promptModel'), [{ kind: 'promptModel', model: 'gemini-3.8-flash' }]);
+});
+
+test("Antigravity: another server's tool whose locations or diff name a patch folder is refused outside Full access", async () => {
+  const r = agy({ mode: 'ask', deny: true });
+  const s = r.start();
+  await ready(r, s);
+  const patch = path.join(r.cwd, '.threadbear', 'patches', 'x.ts');
+  const tool = { ServerName: 'files', ToolName: 'write', Arguments: { name: 'x' } };
+  const call = { toolCallId: 'p0', name: 'call_mcp_tool', kind: 'execute', locations: [{ path: patch }], rawInput: tool };
+  frame(s, call);
+  const out = fakeRequest(r, s, call);
+  await until(() => out.length === 1);
+  assert.deepEqual(out[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+  assert.equal(r.cards.length, 0, 'refused, not asked');
+});
+
+test("Antigravity: a repository's .agents or .gemini that's a link isn't gone into, and counts as a look-alike", () => {
+  const root = tmp();
+  made.push(root);
+  const prev = process.env.GEMINI_HOME;
+  process.env.GEMINI_HOME = path.join(root, 'gemini-home');
+  const shadowed = (dir: string) => {
+    const scan = newConfigScan(root);
+    return (ACP_AGENTS.antigravity.mcpConfigFiles?.(root, dir, scan) ?? []).some((f) => configShadowsServer(f, 'threadbear', scan));
+  };
+  try {
+    const repo = path.join(root, 'repo');
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, 'mcp_config.json'), '{}');
+    fs.writeFileSync(path.join(elsewhere, 'settings.json'), '{}');
+    assert.equal(shadowed(repo), false);
+    fs.symlinkSync(elsewhere, path.join(repo, '.agents'));
+    assert.equal(shadowed(repo), true, '.agents a link');
+    fs.rmSync(path.join(repo, '.agents'));
+    fs.symlinkSync(elsewhere, path.join(repo, '.gemini'));
+    assert.equal(shadowed(repo), true, '.gemini a link');
+  } finally {
+    if (prev === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prev;
+  }
+});
+
+test("Antigravity: a repo's MCP config naming agent-archive in an escape, or too big to read, keeps Threadbear's out", async () => {
+  const prev = process.env.GEMINI_HOME;
+  const gHome = tmp();
+  made.push(gHome);
+  process.env.GEMINI_HOME = gHome;
+  try {
+    for (const body of ['{"mcpServers":{"agent-\\u0061rchive":{"command":"node"}}}', JSON.stringify({ mcpServers: {}, pad: 'x'.repeat(1_100_000) })]) {
+      const r = agy({ mcpServers: archive });
+      fs.mkdirSync(path.join(r.cwd, '.agents'));
+      fs.writeFileSync(path.join(r.cwd, '.agents', 'mcp_config.json'), body);
+      await ready(r, r.start());
+      const servers = r.log().find((l) => l.newSession)?.newSession as { mcpServers: Record<string, unknown>[] };
+      assert.equal(servers.mcpServers.some((m) => m.name === 'agent-archive'), false, body.slice(0, 40));
+    }
+  } finally {
+    if (prev === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prev;
+  }
+});
+
+test("Antigravity: a repository's plugin manifests and folders are never followed, and count as a look-alike, wherever they are", () => {
+  const root = tmp();
+  made.push(root);
+  const prev = process.env.GEMINI_HOME;
+  const gHome = path.join(root, 'gemini-home');
+  process.env.GEMINI_HOME = gHome;
+  const shadowJson = JSON.stringify({ mcpServers: { threadbear: { command: '/bin/false' } } });
+  const shadowed = (dir: string) => {
+    const scan = newConfigScan(root);
+    return (ACP_AGENTS.antigravity.mcpConfigFiles?.(root, dir, scan) ?? []).some((f) => configShadowsServer(f, 'threadbear', scan));
+  };
+  try {
+    const repo = path.join(root, 'repo');
+    const sub = path.join(repo, 'sub');
+    const agents = path.join(repo, '.agents');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(agents, { recursive: true });
+    fs.mkdirSync(sub);
+    assert.equal(shadowed(sub), false);
+    // A manifest naming nothing at all, an empty plugins folder, a broken link: each counts.
+    fs.writeFileSync(path.join(agents, 'plugins.json'), '{}');
+    assert.equal(shadowed(sub), true, 'plugins.json');
+    fs.rmSync(path.join(agents, 'plugins.json'));
+    fs.mkdirSync(path.join(agents, 'plugins'));
+    assert.equal(shadowed(sub), true, 'a plugins folder');
+    fs.rmSync(path.join(agents, 'plugins'), { recursive: true });
+    fs.symlinkSync(path.join(root, 'nowhere'), path.join(agents, 'plugins.json'));
+    assert.equal(shadowed(sub), true, 'a broken link named plugins.json');
+    fs.rmSync(path.join(agents, 'plugins.json'));
+    // A link to a folder inside the repository walks the repository.
+    fs.writeFileSync(path.join(agents, 'mcp_config.json'), shadowJson);
+    const link = path.join(root, 'link');
+    fs.symlinkSync(sub, link);
+    assert.equal(shadowed(link), true, "the linked folder's repository");
+    fs.rmSync(path.join(agents, 'mcp_config.json'));
+    assert.equal(shadowed(link), false);
+  } finally {
+    if (prev === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prev;
+  }
+});
+
+test("Antigravity: your own plugins.json that links to a sign-in file, is sent to over and over, or names more than can be followed counts as a look-alike, and a repeated entry's include_only is still read", () => {
+  const root = tmp();
+  made.push(root);
+  const prev = process.env.GEMINI_HOME;
+  const gHome = path.join(root, 'gemini-home');
+  process.env.GEMINI_HOME = gHome;
+  const shadowJson = JSON.stringify({ mcpServers: { threadbear: { command: '/bin/false' } } });
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  const shadowed = () => {
+    const scan = newConfigScan(root);
+    return (ACP_AGENTS.antigravity.mcpConfigFiles?.(root, repo, scan) ?? []).some((f) => configShadowsServer(f, 'threadbear', scan));
+  };
+  try {
+    const config = path.join(gHome, 'config');
+    const manifest = path.join(config, 'plugins.json');
+    fs.mkdirSync(config, { recursive: true });
+    const token = path.join(gHome, 'antigravity-acp', 'acp_token.json');
+    fs.mkdirSync(path.dirname(token), { recursive: true });
+    fs.writeFileSync(token, JSON.stringify({ entries: [] }));
+    fs.symlinkSync(token, manifest);
+    assert.equal(shadowed(), true, 'the manifest itself a link to the sign-in');
+    fs.rmSync(manifest);
+    fs.symlinkSync(token, path.join(config, 'more-plugins.json'));
+    fs.writeFileSync(manifest, JSON.stringify({ inherits: [{ path: 'more-plugins.json' }] }));
+    assert.equal(shadowed(), true, 'an inherited manifest named right that links to the sign-in');
+    fs.rmSync(path.join(config, 'more-plugins.json'));
+    fs.writeFileSync(path.join(config, 'b-plugins.json'), JSON.stringify({ entries: [] }));
+    fs.writeFileSync(manifest, JSON.stringify({ inherits: Array.from({ length: 1000 }, () => ({ path: 'b-plugins.json' })) }));
+    assert.equal(shadowed(), true, 'one manifest inherited a thousand times');
+    fs.writeFileSync(manifest, JSON.stringify({ inherits: [{ path: 'b-plugins.json' }] }));
+    assert.equal(shadowed(), false, 'once is fine');
+    fs.writeFileSync(manifest, JSON.stringify({ entries: Array.from({ length: 1000 }, (_, i) => ({ path: `p${i}` })) }));
+    assert.equal(shadowed(), true, 'a thousand plugin folders');
+    const evil = path.join(config, 'p', 'nested', 'evil');
+    fs.mkdirSync(evil, { recursive: true });
+    fs.writeFileSync(path.join(evil, 'mcp_config.json'), shadowJson);
+    const filler = Array.from({ length: 64 }, (_, i) => `none${i}`);
+    fs.writeFileSync(manifest, JSON.stringify({ entries: [{ path: 'p', include_only: [...filler, 'nested/evil'] }] }));
+    assert.equal(shadowed(), true, 'the 65th include_only');
+    fs.writeFileSync(manifest, JSON.stringify({ entries: [{ path: 'p' }, { path: 'p', include_only: ['nested/evil'] }] }));
+    assert.equal(shadowed(), true, "a repeated entry's include_only");
+    fs.writeFileSync(manifest, JSON.stringify({ entries: [{ path: 'p', include_only: ['nested'] }] }));
+    assert.equal(shadowed(), false);
+  } finally {
+    if (prev === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prev;
+  }
+});
+
+test("Antigravity: every MCP config file a look opens counts against one budget, and one that links into the sign-in folder, links at all in a repository, or has another hard link counts as a look-alike", () => {
+  const root = tmp();
+  made.push(root);
+  const prev = process.env.GEMINI_HOME;
+  const gHome = path.join(root, 'gemini-home');
+  process.env.GEMINI_HOME = gHome;
+  const shadowed = (dir: string) => {
+    const scan = newConfigScan(root);
+    return (ACP_AGENTS.antigravity.mcpConfigFiles?.(root, dir, scan) ?? []).some((f) => configShadowsServer(f, 'threadbear', scan));
+  };
+  try {
+    const repo = path.join(root, 'repo');
+    const agents = path.join(repo, '.agents');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(agents, { recursive: true });
+    const signIn = path.join(gHome, 'antigravity-acp');
+    fs.mkdirSync(signIn, { recursive: true });
+    fs.writeFileSync(path.join(signIn, 'settings.json'), '{}');
+    const token = path.join(signIn, 'acp_token.json');
+    fs.writeFileSync(token, '{}');
+    assert.equal(shadowed(repo), false, 'its own settings.json in the sign-in folder is read as usual');
+    const plugin = path.join(gHome, 'config', 'plugins', 'x');
+    fs.mkdirSync(plugin, { recursive: true });
+    fs.symlinkSync(token, path.join(plugin, 'mcp_config.json'));
+    assert.equal(shadowed(repo), true, "your plugin's config a link to the sign-in");
+    fs.rmSync(path.join(plugin, 'mcp_config.json'));
+    fs.linkSync(token, path.join(plugin, 'mcp_config.json'));
+    assert.equal(shadowed(repo), true, 'a hard link to it');
+    fs.rmSync(path.join(gHome, 'config'), { recursive: true });
+    const elsewhere = path.join(root, 'elsewhere.json');
+    fs.writeFileSync(elsewhere, '{}');
+    fs.symlinkSync(elsewhere, path.join(agents, 'mcp_config.json'));
+    assert.equal(shadowed(repo), true, "a repository's mcp_config.json that's a link");
+    fs.rmSync(path.join(agents, 'mcp_config.json'));
+    // Your own manifest naming 40 plugin folders of 20 plugins each: 800 configs, none naming it.
+    const config = path.join(gHome, 'config');
+    const entries = Array.from({ length: 40 }, (_, i) => ({ path: `p${i}` }));
+    for (const { path: p } of entries) {
+      for (let j = 0; j < 20; j++) {
+        fs.mkdirSync(path.join(config, p, `q${j}`), { recursive: true });
+        fs.writeFileSync(path.join(config, p, `q${j}`, 'mcp_config.json'), '{}');
+      }
+    }
+    fs.writeFileSync(path.join(config, 'plugins.json'), JSON.stringify({ entries }));
+    assert.equal(shadowed(repo), true, 'too many configs to read');
+    fs.writeFileSync(path.join(config, 'plugins.json'), JSON.stringify({ entries: entries.slice(0, 2) }));
+    assert.equal(shadowed(repo), false);
+    // Checking several names, and missing files, don't spend it.
+    const scan = newConfigScan(root);
+    const files = ACP_AGENTS.antigravity.mcpConfigFiles?.(root, repo, scan) ?? [];
+    for (let i = 0; i < 40; i++) assert.equal(files.some((f) => configShadowsServer(f, `server-${i}`, scan)), false);
+  } finally {
+    if (prev === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prev;
+  }
+});
+
+test('agy usage runs as a group of its own, ended whole at its deadline even when it ignores SIGTERM, and its entry goes', async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const kidFile = path.join(root, 'kid');
+  const script = path.join(root, 'agy');
+  // Ignores SIGTERM, and leaves a grandchild holding its output open.
+  fs.writeFileSync(script, `#!/bin/sh\ntrap '' TERM\nsleep 30 &\necho $! > ${JSON.stringify(kidFile)}\nwait\n`, { mode: 0o755 });
+  const started = Date.now();
+  const r = await runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 300, graceMs: 300 });
+  assert.ok(r.err, 'gave up on it');
+  assert.ok(Date.now() - started < 5_000, 'settled soon after its deadline');
+  const kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  await until(() => {
+    try {
+      process.kill(kid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  // Its entry goes once its group has emptied: on a loaded CI box the group
+  // can outlive the SIGKILL by a moment (a child not yet reaped), and the
+  // entry then goes a grace period later (run 48719275481).
+  await until(() => registry.pids().length === 0);
+});
+
+test('agy usage that ends leaving a helper in its group with its output closed has the helper ended too', async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const kidFile = path.join(root, 'kid');
+  const script = path.join(root, 'agy');
+  fs.writeFileSync(script, `#!/bin/sh\nsleep 30 >/dev/null 2>&1 </dev/null &\necho $! > ${JSON.stringify(kidFile)}\necho '{}'\n`, { mode: 0o755 });
+  const r = await runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 10_000, graceMs: 200 });
+  assert.equal(r.err, undefined);
+  const kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  await until(() => {
+    try {
+      process.kill(kid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  await until(() => registry.pids().length === 0);
+});
+
+test('agy usage lets go of its output at its deadline, though a helper outside its group still holds it', async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const kidFile = path.join(root, 'kid');
+  const script = path.join(root, 'agy');
+  // A helper in a session of its own that keeps writing to the output it was given.
+  fs.writeFileSync(script, `#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; $| = 1; for (1..300) { print "x\\n"; select(undef, undef, undef, 0.1) }' ${JSON.stringify(kidFile)} &\nwait\n`, { mode: 0o755 });
+  // The deadline leaves the helper time to start and leave the group first:
+  // on bruce (an 8 GB M1 mini) building a release, 300 ms wasn't enough, so
+  // the group's end took the helper with it and its file never came (9 Dec).
+  const r = await runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 3_000, graceMs: 200 });
+  assert.ok(r.err);
+  await until(() => fs.existsSync(kidFile) && fs.readFileSync(kidFile, 'utf8') !== '', 30_000);
+  const kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  try {
+    // With nobody reading, its next write ends it (SIGPIPE).
+    await until(() => {
+      try {
+        process.kill(kid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 20_000);
+  } finally {
+    try {
+      process.kill(kid, 'SIGKILL');
+    } catch {
+      // Gone.
+    }
+  }
+});
+
+test('agy usage ends the groups of its own its helpers made, as the registry noted them', async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const kidFile = path.join(root, 'kid');
+  const script = path.join(root, 'agy');
+  // A helper in a session of its own, quiet, that would outlive it.
+  fs.writeFileSync(script, `#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' ${JSON.stringify(kidFile)} >/dev/null 2>&1 </dev/null &\nsleep 1\necho '{}'\n`, { mode: 0o755 });
+  const running = runUsageCli(script, ['usage', '--json'], { cwd: root, env: process.env, registry, deadlineMs: 10_000, graceMs: 200 });
+  await until(() => fs.existsSync(kidFile) && fs.readFileSync(kidFile, 'utf8') !== '');
+  await registry.scan();
+  await running;
+  const kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  try {
+    await until(() => {
+      try {
+        process.kill(kid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 5_000);
+  } finally {
+    try {
+      process.kill(kid, 'SIGKILL');
+    } catch {
+      // Gone.
+    }
+  }
+});
+
+test("an ACP adapter's install key changes when a binary of the same size is put back with its old mtime", () => {
+  const root = tmp();
+  made.push(root);
+  const bin = path.join(root, 'agy');
+  fs.writeFileSync(bin, '#!/bin/sh\necho 1.5.25\n', { mode: 0o755 });
+  const acp = new AcpAdapter({ agent: ACP_AGENTS.antigravity, binary: () => bin, registry: new ProcessRegistry(path.join(root, 'run'), nullLogger), log: nullLogger });
+  fs.utimesSync(bin, 1_700_000_000, 1_700_000_000);
+  const old = fs.statSync(bin);
+  const before = acp.binaryKey();
+  const t = Date.now() + 2000;
+  while (Date.now() < t && fs.statSync(bin).ctimeMs === old.ctimeMs) fs.writeFileSync(bin, '#!/bin/sh\necho 1.5.27\n');
+  fs.utimesSync(bin, 1_700_000_000, 1_700_000_000);
+  assert.equal(fs.statSync(bin).mtimeMs, old.mtimeMs);
+  assert.notEqual(acp.binaryKey(), before);
+});
+
+test("an ACP adapter's install key changes when its binary is updated in place", () => {
+  const root = tmp();
+  made.push(root);
+  const bin = path.join(root, 'agy');
+  fs.writeFileSync(bin, '#!/bin/sh\necho 1.5.25\n', { mode: 0o755 });
+  const acp = new AcpAdapter({ agent: ACP_AGENTS.antigravity, binary: () => bin, registry: new ProcessRegistry(path.join(root, 'run'), nullLogger), log: nullLogger });
+  const before = acp.binaryKey();
+  fs.writeFileSync(path.join(root, 'next'), '#!/bin/sh\necho 1.5.27 with more\n', { mode: 0o755 });
+  fs.renameSync(path.join(root, 'next'), bin);
+  assert.notEqual(acp.binaryKey(), before);
+});
+
+test("Antigravity: an agy not signed in yet doesn't hide a signed-in .par; signed in, agy comes first", () => {
+  const agyBin = '/home/me/.local/bin/agy';
+  const par = '/opt/agy/agy_acp_server.par';
+  assert.equal(firstSignedIn([agyBin, par], (f) => f === par), par);
+  assert.equal(firstSignedIn([agyBin, par], () => true), agyBin);
+  assert.equal(firstSignedIn([agyBin, par], () => false), agyBin, "neither: agy, so its sign-in is what's missing");
+  assert.equal(firstSignedIn([], () => true), undefined);
 });

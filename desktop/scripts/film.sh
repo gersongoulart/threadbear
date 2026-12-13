@@ -8,8 +8,11 @@
 #                                 [--appearance dark|light] [--no-build]
 #   desktop/scripts/film.sh do '<json>'...        (dev-app.sh's commands)
 #   desktop/scripts/film.sh dump | shot <file.png> | log [--mock]
-#   desktop/scripts/film.sh record <out.mov> [--seconds N]
+#   desktop/scripts/film.sh record <out.mov> [--seconds N] [--window ID]
 #   desktop/scripts/film.sh cut                   (ends a recording)
+#   desktop/scripts/film.sh relaunch              (the app quits and starts again on the same mock)
+#   desktop/scripts/film.sh relaunch --arm        (then quit it yourself, ⌘W or ⌘Q, in a take)
+#   desktop/scripts/film.sh relaunch --caught     (after that quit: the stage takes the new window)
 #   desktop/scripts/film.sh stop
 #
 # start   builds the app with the scripted control on the host (remote.sh),
@@ -208,32 +211,91 @@ case "$cmd" in
     [ -z "$live_page" ] || rsync -c -e "${SSH[*]}" "$live_page" "$host:$base/live-page.html"
     for f in "${fix_src[@]+"${fix_src[@]}"}"; do rsync -rlpc --delete -e "${SSH[*]}" "${f%/}/" "$host:$base/fixtures/$(basename "$f")/"; done
     if [ -n "$turns" ]; then scp -q "$turns" "$host:$base/turns.json"; else "${SSH[@]}" "$host" "rm -f $base/turns.json"; fi
+    # The pictures a turns file's threads name (a review's options, paths
+    # relative to the file), from a mockups folder beside it.
+    if [ -n "$turns" ] && [ -d "$(dirname "$turns")/mockups" ]; then
+      rsync -rlpc --delete -e "${SSH[*]}" "$(dirname "$turns")/mockups/" "$host:$base/mockups/"
+    fi
     there "[ -d mock-runner/node_modules ] || (. runner/scripts/find-node.sh && n=\"\$(threadbear_find_node)\" && PATH=\"\${n%/*}:\$PATH\" npm ci --silent --prefix mock-runner)
       clang -fobjc-arc -O -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework IOKit desktop/scripts/film/stage.m -o $base/stage"
     # The host's build-and-measurement lock first (film/hold.pl), so the app's
     # window and the stage never land in another thread's --desk run.
     desk "(perl desktop/scripts/film/hold.pl $base $base/stage $stage_size >$base/stage.log 2>&1 </dev/null &)"
-    # Only the perl itself: the shell Desk Runner started it from has
-    # "hold.pl <base>" in its command line too, and stays if perl never runs.
-    holding="pgrep -f '^perl desktop/scripts/film/hold.pl $base ' >/dev/null"
-    # Whether anyone holds the lock right now (a moment's try for it, let go
-    # at once): if nobody does, hold.pl should have had it already.
-    lock_free="perl -MFcntl=:flock -e 'open(my \$l, q(>>), \"\$ENV{HOME}/.cache/threadbear-perf.lock\") or exit 1; exit(flock(\$l, LOCK_EX|LOCK_NB) ? 0 : 1)'"
-    said="" free=0
-    until there "[ -f $base/locked ]"; do
-      there "$holding" || { there "cat $base/stage.log" >&2; die "the lock holder stopped (above says why)"; }
-      # Free for 30 seconds while hold.pl hasn't said it has it: it's stuck
-      # on something else (opening $base, say), not waiting its turn.
-      if there "$lock_free"; then free=$((free + 1)); else free=0; fi
-      if [ "$free" -ge 6 ]; then
-        there "pkill -f '^perl desktop/scripts/film/hold.pl $base ' || true; cat $base/stage.log 2>/dev/null || true" >&2
-        die "hold.pl on $host hasn't taken the build-and-measurement lock in 30 seconds though nobody holds it, so it's stuck, not waiting (stopped it). Check Desk Runner can open $base: desk \"ls $base\" there should answer at once"
-      fi
-      # No holder file when nobody holds the lock: sed's failure would end
-      # the script silently under set -e.
-      note="$("${SSH[@]}" "$host" "sed -n 3p ~/.cache/threadbear-perf.lock.holder 2>/dev/null || true")"
-      [ "$note" = "$said" ] || { echo "Waiting for $host's build-and-measurement lock, held by: ${note:-someone}" >&2; said="$note"; }
-      sleep 5
+    # Wait for hold.pl in one SSH session instead of polling over fresh
+    # connections (4 per 5s tripped macOS sshd's connection limit, exit 255,
+    # and falsely reported that hold.pl had stopped). Retry transient SSH
+    # drops instead of abandoning hold.pl on the host.
+    wait_tries=0
+    while :; do
+      rc=0
+      "${SSH[@]}" "$host" "sh -s -- $(q "$base" "$host")" <<'EOF' || rc=$?
+set -eu
+base="$1"
+host="$2"
+# Only the perl itself: the shell Desk Runner started it from has
+# "hold.pl <base>" in its command line too, and stays if perl never runs.
+pat="^perl desktop/scripts/film/hold.pl $base "
+said=""
+announced=0
+free=0
+until [ -f "$base/locked" ]; do
+  if ! pgrep -f "$pat" >/dev/null; then
+    # Brief grace in case the backgrounded subshell is still exec'ing perl,
+    # or hold.pl wrote locked right as we checked.
+    sleep 1
+    [ -f "$base/locked" ] && exit 0
+    if ! pgrep -f "$pat" >/dev/null; then
+      [ ! -f "$base/stage.log" ] || cat "$base/stage.log" >&2 || true
+      exit 10
+    fi
+  fi
+  # Whether anyone holds the lock right now (a moment's try for it, let go
+  # at once): if nobody does, hold.pl should have had it already.
+  # Free for 30 seconds while hold.pl hasn't said it has it: it's stuck
+  # on something else (opening $base, say), not waiting its turn.
+  if perl -MFcntl=:flock -e 'open(my $l, q(>>), "$ENV{HOME}/.cache/threadbear-perf.lock") or exit 1; exit(flock($l, LOCK_EX|LOCK_NB) ? 0 : 1)'; then
+    free=$((free + 1))
+  else
+    free=0
+  fi
+  [ -f "$base/locked" ] && exit 0
+  if [ "$free" -ge 6 ]; then
+    pkill -f "$pat" || true
+    [ ! -f "$base/stage.log" ] || cat "$base/stage.log" >&2 || true
+    exit 11
+  fi
+  if [ "$free" -eq 0 ]; then
+    # No holder file when nobody holds the lock (or during a shared build,
+    # whose note lives in .holder.build-*): sed's failure would end the
+    # script silently under set -e.
+    note=""
+    for f in "$HOME/.cache/threadbear-perf.lock.holder" "$HOME"/.cache/threadbear-perf.lock.holder.build-*; do
+      [ -f "$f" ] || continue
+      line="$(sed -n 3p "$f" 2>/dev/null || true)"
+      [ -n "$line" ] || continue
+      note="${note:+$note; }$line"
+    done
+    if [ "$announced" -eq 0 ] || [ "$note" != "$said" ]; then
+      printf "Waiting for %s's build-and-measurement lock, held by: %s\n" "$host" "${note:-someone}" >&2
+      said="$note"
+      announced=1
+    fi
+  fi
+  sleep 5
+done
+EOF
+      case "$rc" in
+        0) break ;;
+        10) die "the lock holder stopped (above says why)" ;;
+        11) die "hold.pl on $host hasn't taken the build-and-measurement lock in 30 seconds though nobody holds it, so it's stuck, not waiting (stopped it). Check Desk Runner can open $base: desk \"ls $base\" there should answer at once" ;;
+        255)
+          wait_tries=$((wait_tries + 1))
+          [ "$wait_tries" -le 3 ] || die "lost ssh to $host while waiting for its build-and-measurement lock (hold.pl may still be running there; run film.sh stop to clean it up)"
+          echo "film: ssh to $host dropped while waiting for the lock; reconnecting ($wait_tries/3)..." >&2
+          sleep 5
+          ;;
+        *) die "waiting for $host's build-and-measurement lock failed (exit $rc)" ;;
+      esac
     done
     if ! desk "desktop/scripts/dev-app.sh start --film --mock --id film --no-build --appearance $(q "$appearance") --size $(q "$size") ${fixtures[*]+${fixtures[*]}}"; then
       there "touch $base/stage.stop"
@@ -256,6 +318,11 @@ $why.}
 The whole log: $host:$base/stage.log"
     fi
     devapp do '{"cmd":"focus"}' >/dev/null
+    # The real pointer to the stage's bottom right corner, off the window: left
+    # where it was, it hovered a thread's row in every take (2 Dec). Scripted
+    # clicks don't move it.
+    there "printf 'import CoreGraphics\nCGWarpMouseCursorPosition(CGPoint(x: %s, y: %s))\n' $(( ${stage_size%x*} - 4 )) $(( ${stage_size#*x} - 4 )) > $base/park.swift"
+    desk "swift $base/park.swift" || echo "film: couldn't move the pointer off the window; a row under it shows as hovered" >&2
     echo "Filming on $host: the app's up at $size $appearance on a 2x stage. Drive it with film.sh do, record with film.sh record."
     ;;
   do) devapp do "$@" ;;
@@ -269,19 +336,72 @@ The whole log: $host:$base/stage.log"
     ;;
   record)
     out="${1:?record needs a file, like take1.mov}"; shift
-    seconds=120
-    [ "${1:-}" != --seconds ] || seconds="$2"
-    win="$(there "cat $base/stage.json" | sed -E 's/.*"window":([0-9]+).*/\1/')"
+    seconds=120 win="" only=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --seconds) seconds="$2"; shift 2 ;;
+        # Another of the app's windows (a review's: its number from
+        # `do '{"cmd":"window","review":"<id>"}'`), alone, so the main
+        # window doesn't cover it.
+        --window) win="$2"; only=(--window-only); shift 2 ;;
+        *) die "unknown record option $1" ;;
+      esac
+    done
+    [ -n "$win" ] || win="$(there "cat $base/stage.json" | sed -E 's/.*"window":([0-9]+).*/\1/')"
     [[ "$win" =~ ^[0-9]+$ ]] || die "nothing to record: film.sh start first"
     there "rm -f $base/rec/take.mov $base/rec/take.mov.stop"
-    desk "swift site/scripts/record-window.swift $win $base/rec/take.mov $(q "$seconds")"
+    desk "swift site/scripts/record-window.swift $win $base/rec/take.mov $(q "$seconds") ${only[*]+${only[*]}}"
     scp -q "$host:$base/rec/take.mov" "$out"
     echo "$out"
     ;;
   cut) there "touch $base/rec/take.mov.stop" ;;
+  relaunch)
+    # The app quits and starts again on the same mock (dev-app.sh rebuild
+    # --no-build), its threads carrying on meanwhile, for a clip of a thread
+    # picking up after a quit. The stage keeps its display for the new app
+    # (relaunch.pid) and puts its window where the old one was; record again
+    # afterwards, as a recording follows one window.
+    # --arm is for a quit the take does itself (⌘W closing the window quits
+    # the app, window_menu.rs): the supervisor starts it again instead of
+    # ending the mock with it, and --caught then hands the new window to the
+    # stage. Unarmed, a quit takes the mock and the stage down with the app.
+    app_json="\$(find \"\$TMPDIR\" -path '*/film/app.json' 2>/dev/null | head -1)"
+    mode="${1:-}"
+    if [ "$mode" = "--caught" ]; then
+      old="$(there "cat $base/relaunch.old 2>/dev/null")"
+      [ -n "$old" ] || die "relaunch --arm first"
+      there "for i in \$(seq 1 150); do p=\$(sed -E 's/.*\"app\":([0-9]+).*/\\1/' \"$app_json\"); [ \"\$p\" != $old ] && [ -f \"\$(dirname \"$app_json\")/automation.json\" ] && break; sleep 0.2; done"
+      # The supervisor's relaunch skips what dev-app.sh's start and rebuild
+      # do once it's up (ready()): the look and the window size it was given.
+      inst="$(there "cat \"\$(dirname \"$app_json\")/instance.json\"")"
+      look="$(sed -nE 's/.*"appearance": *"([a-z]+)".*/\1/p' <<<"$inst")"
+      size="$(sed -nE 's/.*"size": *"([0-9]+)x([0-9]+)".*/\1 \2/p' <<<"$inst")"
+      devapp do '{"cmd":"waitFor","ready":true,"timeout":30}' >/dev/null
+      [ -z "$look" ] || devapp do "{\"cmd\":\"appearance\",\"mode\":\"$look\"}" >/dev/null
+      [ -z "$size" ] || devapp do "{\"cmd\":\"resize\",\"w\":${size% *},\"h\":${size#* }}" >/dev/null
+      there "rm -f $base/stage.json"
+    else
+      old="$(there "cat \"$app_json\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
+      if [ "$mode" != "--arm" ]; then there "rm -f $base/stage.json"; fi
+      there "echo 0 > $base/relaunch.pid"
+      if [ "$mode" = "--arm" ]; then
+        there "echo $old > $base/relaunch.old; touch \"\$(dirname \"$app_json\")/relaunch\""
+        exit 0
+      fi
+      there "desktop/scripts/dev-app.sh rebuild --no-build --id film" || { there "rm -f $base/relaunch.pid"; die "the app didn't start again"; }
+    fi
+    there "rm -f $base/relaunch.old"
+    pid="$(there "cat \"$app_json\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
+    [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$old" ] || die "couldn't find the new app's pid"
+    there "echo $pid > $base/relaunch.pid; for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; tail -2 $base/stage.log"
+    there "[ -f $base/stage.json ]" || die "the stage didn't take the new window (film.sh stop, then start again)"
+    devapp do '{"cmd":"focus"}' >/dev/null
+    ;;
   stop)
-    # The stage goes when the app does, and the lock with it.
-    there "desktop/scripts/dev-app.sh stop --id film; touch $base/stage.stop; rm -rf $base/rec/*" || true
+    # The stage goes when the app does, and the lock with it. Also clean up
+    # an orphaned hold.pl still waiting on the lock (which never sees
+    # stage.stop while blocked in flock).
+    there "desktop/scripts/dev-app.sh stop --id film; [ ! -d $base ] || touch $base/stage.stop; for i in \$(seq 1 20); do pgrep -f '[t]hreadbear-film/$key/stage ' >/dev/null || break; sleep 0.5; done; if [ -f $base/locked ]; then for i in \$(seq 1 10); do pgrep -f '^perl desktop/scripts/film/hold.pl $base ' >/dev/null || break; sleep 0.2; done; fi; pkill -f '^perl desktop/scripts/film/hold.pl $base ' || true; rm -f $base/stage.stop $base/stage.json $base/locked $base/go; rm -rf $base/rec/*" || true
     ;;
   help|--help|-h) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed -E 's/^# ?//' ;;
   *) die "unknown command $cmd (--help lists them)" ;;

@@ -295,7 +295,7 @@ release waits for the next green commit's.
 ### Your changes to the old app
 
 Someone's fork may have changed the Swift Mac app (`app/`, `dock/`) before
-it froze. The GPUI app is different code, so those changes can only be
+it was deleted on 2 Dec 2026. The GPUI app is different code, so those changes can only be
 rebuilt in `desktop/`, not copied (`runner/src/swift-changes.ts`).
 
 Theirs means a commit on the checkout's `main` that touches `app/` or
@@ -440,12 +440,11 @@ An agent that changed the Mac app lands it; the app restarts onto the new
 build by itself once Mike leaves it idle, or sooner if he picks Restart to
 Update. The agent wants to know when it has, to check the change in the
 running app. The app's `hello` carries its `build` (`commit`, `short`, and
-`tree`: the Swift app's app/ and dock/ trees as `BuildInfo.appTree`, the
-GPUI app's desktop/ tree from its bundle's build.json; a dev build sends
-none). Only `client: "threadbear-mac"` and `"threadbear-desktop"` count,
-each followed on its own, so one reconnecting on the build it had isn't the
-other restarting. The runner keeps the last build it saw of each and the
-threads waiting, in `app-restart.json` in the data dir, so both outlast its
+`tree`: the GPUI app's desktop/ tree from its bundle's build.json; a dev
+build sends none). Only `client: "threadbear-desktop"` and an old Swift
+app's `"threadbear-mac"` count, each followed on its own, so one
+reconnecting on the build it had isn't the other restarting. The runner
+keeps the last build it saw of each and the threads waiting, in `app-restart.json` in the data dir, so both outlast its
 own restarts.
 
 - While a thread is on the list (and asked under a day ago), its summary
@@ -477,8 +476,8 @@ own restarts.
   and the asks ended up in the reply's text.
 - When an app says `hello` with a `tree` other than the one a thread
   remembered for that app, that thread gets a `system.note` "Threadbear app
-  restarted: <old short> to <new short>" ("Threadbear GPUI app" for the
-  GPUI app's) and a message with `origin: "runner"`: "The
+  restarted: <old short> to <new short>" (the desktop app's said
+  "Threadbear GPUI app" until 11 Dec 2026) and a message with `origin: "runner"`: "The
   Threadbear app has restarted onto <short> (<commit>), as you asked to
   hear." and its `text`, or "Check your change in the running app.". Then
   it's off the list. The same build again (the app reconnecting to a
@@ -621,6 +620,17 @@ restart wait for busy threads. It hands over instead:
   project, and moves across with the thread. Until the draining runner
   knows the primary's port, a change is refused with a "try again in a
   few seconds" error.
+- Project tasks belong to the primary too (it follows Convex and owns
+  `tasks.json`). A kept thread's `list_tasks`, `update_tasks` and
+  `read_project` go there with `drain.tasks { op, args }`: `op` is
+  `list`, `find`, `create` or `update`, with the arguments the tool built,
+  the agent as the maker, and the answer is `{ result }` (`null` for no
+  such task); the primary reads each argument as the tools would and
+  records the agent as the maker. The draining runner's own copy refuses
+  changes. Until the draining runner knows the primary's port, or when the
+  primary is starting or older (`-32601`), reads use the draining runner's
+  last copy; a change says to try again in a few seconds, or to make it
+  next turn. Threads can't call `drain.*` methods, Full access or not.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
   from then. One that moves across while the primary is still starting
@@ -661,7 +671,10 @@ restart wait for busy threads. It hands over instead:
   removing its drain file, sweeping `run/children-<pid>.json`, and taking its
   threads as after a crash (a turn in flight ends as `stopped`). If the process
   still hasn't exited after the `SIGKILL` wait, the primary keeps its drain file
-  untouched and retries until it exits before adopting its threads. On its own
+  untouched and retries until it exits before adopting its threads. A runner
+  that finished removes its own drain file, so when the file is already gone
+  the threads are taken in the same way but nothing is reported as a crash:
+  it handed them over and only the `drain.handedOver` was lost. On its own
   side, a draining runner stops primary-only background timers (PR watches, CI
   timers, snooze timer, recipes, clock-jump watch), keeps live patch polling
   updating summaries only (never `thread.json`) for threads it still owns, and
@@ -685,7 +698,7 @@ restart wait for busy threads. It hands over instead:
 
 The methods between runners (`drain.hello`, `drain.openCards`,
 `drain.stop`) and
-`drain.handedOver`, `drain.usage` and `drain.projects` are for runners only.
+`drain.handedOver`, `drain.usage`, `drain.projects` and `drain.tasks` are for runners only.
 
 ### Stopped background work
 

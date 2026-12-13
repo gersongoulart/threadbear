@@ -92,6 +92,10 @@ pub(crate) struct Books {
     cleared: u64,
     /// Which clear-out `stuck` comes from.
     stuck_from: u64,
+    /// What's held for pictures a browser has (`Held`), of `used`: like
+    /// what's kept, not given back by any decode finishing, but never
+    /// dropped to make room.
+    held_bytes: u64,
 }
 
 struct Kept {
@@ -123,6 +127,7 @@ impl Books {
             waiting: [0; 3],
             cleared: 0,
             stuck_from: 0,
+            held_bytes: 0,
         }
     }
 
@@ -250,7 +255,8 @@ impl Books {
             gone.extend(self.forget(&key));
         }
         // Still no room, and no decode under way to give any back.
-        self.stuck = self.used.saturating_add(wanted) > self.limit && self.used <= self.kept_bytes;
+        self.stuck = self.used.saturating_add(wanted) > self.limit
+            && self.used <= self.kept_bytes.saturating_add(self.held_bytes);
         self.stuck_from = self.cleared;
         ClearOut::Gone(gone)
     }
@@ -271,18 +277,37 @@ impl Books {
     }
 }
 
+/// The app's books.
+pub(crate) type Ledger = &'static Mutex<Books>;
+static BOOKS: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(BUDGET_BYTES)));
+
 fn books() -> std::sync::MutexGuard<'static, Books> {
-    static BOOKS: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(BUDGET_BYTES)));
-    BOOKS.lock().unwrap_or_else(|e| e.into_inner())
+    open(&BOOKS)
+}
+
+fn open(ledger: Ledger) -> std::sync::MutexGuard<'static, Books> {
+    ledger.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Bytes taken in the books, given back when dropped (a decode refused,
 /// or its task gone).
-struct Lease(u64);
+struct Lease {
+    bytes: u64,
+    ledger: Ledger,
+}
+
+impl Lease {
+    fn new(bytes: u64) -> Lease {
+        Lease {
+            bytes,
+            ledger: &BOOKS,
+        }
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        books().release(self.0);
+        open(self.ledger).release(self.bytes);
     }
 }
 
@@ -370,7 +395,7 @@ async fn reserve(bytes: u64, cx: &mut AsyncApp) -> Result<Lease, Refused> {
         {
             let mut books = books();
             if books.try_reserve(bytes)? {
-                return Ok(Lease(bytes));
+                return Ok(Lease::new(bytes));
             }
             if books.stuck(since) {
                 return Err(Refused::Busy);
@@ -457,8 +482,11 @@ fn peak(bytes: &[u8]) -> u64 {
 }
 
 /// A raster picture decoded within `image_budget`'s limits, or an SVG
-/// drawn within them.
-fn decode(bytes: &[u8], renderer: &SvgRenderer) -> Result<Ready, Refused> {
+/// drawn within them. With `fit`, a raster one is shrunk to at most that
+/// many pixels a side by averaging, as a small icon is drawn: the GPU
+/// samples a picture without mipmaps, so a 256 px icon drawn at 44 px
+/// skipped most of its pixels and came out jagged.
+fn decode(bytes: &[u8], renderer: &SvgRenderer, fit: Option<u32>) -> Result<Ready, Refused> {
     if image_budget::is_svg(bytes) {
         let (image, cost) = image_budget::render_svg(bytes, renderer)?;
         let size = image.size(0);
@@ -469,7 +497,7 @@ fn decode(bytes: &[u8], renderer: &SvgRenderer) -> Result<Ready, Refused> {
             cost,
         });
     }
-    let decoded = image_budget::decode(bytes, &LIMITS)?;
+    let decoded = image_budget::decode(bytes, &fit_limits(fit))?;
     let cost = decoded.cost();
     Ok(Ready {
         source: decoded.source,
@@ -478,13 +506,29 @@ fn decode(bytes: &[u8], renderer: &SvgRenderer) -> Result<Ready, Refused> {
     })
 }
 
+/// `LIMITS`, kept to `fit` pixels a side when there is one.
+fn fit_limits(fit: Option<u32>) -> DecodeLimits {
+    match fit {
+        Some(side) => {
+            let side = side.clamp(1, LIMITS.max_side);
+            DecodeLimits {
+                max_side: side,
+                shown_pixels: u64::from(side) * u64::from(side),
+                ..LIMITS
+            }
+        }
+        None => LIMITS,
+    }
+}
+
 /// Decodes `bytes` off the main thread within the budget and keeps it
-/// under `key`. `reader` is the room the bytes were read into, given back
+/// under `key`, a raster one shrunk to `fit` pixels a side when given. `reader` is the room the bytes were read into, given back
 /// once they're reserved for.
 pub(crate) async fn decode_kept(
     key: String,
     bytes: Bytes,
     svg: bool,
+    fit: Option<u32>,
     reader: Reader,
     cx: &mut AsyncApp,
 ) -> Result<(), Refused> {
@@ -514,10 +558,10 @@ pub(crate) async fn decode_kept(
     let renderer = cx.update(|cx| cx.svg_renderer());
     let ready = cx
         .background_executor()
-        .spawn(async move { decode((*bytes).as_ref(), &renderer) })
+        .spawn(async move { decode((*bytes).as_ref(), &renderer, fit) })
         .await?;
     cx.update(|cx| {
-        let reserved = std::mem::take(&mut lease.0);
+        let reserved = std::mem::take(&mut lease.bytes);
         let old = books().keep(key, ready, reserved, Instant::now());
         if let Some(old) = old {
             cx.drop_image(old, None);
@@ -530,8 +574,13 @@ pub(crate) async fn decode_kept(
 #[derive(Clone)]
 enum Origin {
     /// A file on this Mac, read under the path guard; an SVG drawn only
-    /// when `svg` (a project's icon, not a transcript's picture).
-    File { path: PathBuf, svg: bool },
+    /// when `svg` (a project's icon, not a transcript's picture); a raster
+    /// one shrunk to `fit` pixels a side when given (an icon's drawn size).
+    File {
+        path: PathBuf,
+        svg: bool,
+        fit: Option<u32>,
+    },
     /// Bytes in hand (the viewer's, the pane's, a patch's); an SVG drawn
     /// only when `svg` (a file the viewer or the pane opened), so a panel
     /// or a thumbnail that changes every few seconds can't keep starting
@@ -559,7 +608,11 @@ enum Load {
 /// cheap to read), so a file written again is read again.
 pub(crate) fn file_source(path: PathBuf, stamp: String) -> ImageSource {
     let key = format!("file\n{}\n{stamp}", path.to_string_lossy());
-    let origin = Origin::File { path, svg: false };
+    let origin = Origin::File {
+        path,
+        svg: false,
+        fit: None,
+    };
     ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
 }
 
@@ -595,12 +648,31 @@ pub(crate) fn draw_bytes(
 
 /// A project's icon or a recipe's header, a picture file a repo or an
 /// agent can name, a raster one or an SVG: through the books, read under
-/// the path guard, as a thread's pictures are.
-pub(crate) fn icon_source(path: &str) -> ImageSource {
+/// the path guard, as a thread's pictures are. `side` is the size it's
+/// drawn at, in points, when it's known: a raster one is then shrunk to
+/// that many of the window's pixels before the GPU gets it (`decode`).
+pub(crate) fn icon_source(path: &str, side: Option<f32>) -> ImageSource {
     let path = PathBuf::from(path);
-    let key = format!("icon\n{}\n{}", path.to_string_lossy(), stamp_of(&path));
-    let origin = Origin::File { path, svg: true };
-    ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
+    // The size ahead of the stamp: a key ending in a newline has none.
+    let rest = format!("{}\n{}", path.to_string_lossy(), stamp_of(&path));
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        let fit = side.map(|side| icon_pixels(side, window.scale_factor()));
+        let key = match fit {
+            Some(fit) => format!("icon {fit}\n{rest}"),
+            None => format!("icon\n{rest}"),
+        };
+        let origin = Origin::File {
+            path: path.clone(),
+            svg: true,
+            fit,
+        };
+        budgeted(&key, &origin, cx)
+    }))
+}
+
+/// The pixels an icon `side` points across takes at `scale`.
+pub(crate) fn icon_pixels(side: f32, scale: f32) -> u32 {
+    (side * scale).ceil().clamp(1., LIMITS.max_side as f32) as u32
 }
 
 /// A file's size and time, for its key, looked at most every few seconds
@@ -703,7 +775,7 @@ fn budgeted(
     );
     cx.spawn(async move |cx| {
         let done = match origin {
-            Origin::File { path, .. } => {
+            Origin::File { path, fit, .. } => {
                 // Its size first, then room for it, and only then is it
                 // opened: one held open while it waited its turn was a
                 // descriptor, and hundreds waiting ran the app out of them
@@ -727,7 +799,7 @@ fn budgeted(
                                 // Down to what was read, if it's shrunk since.
                                 let mut room = room;
                                 room.read(bytes.len() as u64);
-                                decode_kept(key.clone(), Arc::new(bytes), svg, room, cx).await
+                                decode_kept(key.clone(), Arc::new(bytes), svg, fit, room, cx).await
                             }
                             Err(refused) => Err(refused),
                         }
@@ -744,7 +816,8 @@ fn budgeted(
                 let room = reader(Reads::Here, len, cx).await;
                 match weak.upgrade() {
                     Some(image) => {
-                        decode_kept(key.clone(), Arc::new(Encoded(image)), svg, room, cx).await
+                        decode_kept(key.clone(), Arc::new(Encoded(image)), svg, None, room, cx)
+                            .await
                     }
                     None => Err(Refused::Unreadable("Gone.".into())),
                 }
@@ -860,25 +933,19 @@ pub(crate) fn decode_now<T>(
     plan: impl FnOnce((u32, u32)) -> Plan,
     then: impl FnOnce(image::RgbaImage) -> Option<T>,
 ) -> Result<T, Missed> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = read().ok_or(Missed::Failed)?;
-    let size = image_budget::size_of(&bytes).ok_or(Missed::Failed)?;
-    let plan = plan(size);
-    let limits = DecodeLimits {
-        shown_pixels: plan.shown_pixels.clamp(1, LIMITS.shown_pixels),
-        frames: 1,
-        ..LIMITS
-    };
-    let need = image_budget::peak_bytes(bytes.len() as u64, Some(size), false, &limits)
-        .saturating_add(plan.made_bytes);
+    decode_now_within(&BOOKS, read, plan, LIMITS.max_side, |_| 0, then).map(|(made, _)| made)
+}
+
+/// `bytes` reserved in the books there and then, waiting a while for room
+/// (the janitor making some) before giving up as Busy. Blocks its thread.
+fn reserve_now(ledger: Ledger, bytes: u64) -> Result<Lease, Missed> {
     let mut tries = 0;
-    let since = books().cleared();
-    let _lease = loop {
+    let since = open(ledger).cleared();
+    loop {
         {
-            let mut books = books();
-            if books.try_reserve(need).map_err(|_| Missed::Failed)? {
-                break Lease(need);
+            let mut books = open(ledger);
+            if books.try_reserve(bytes).map_err(|_| Missed::Failed)? {
+                return Ok(Lease { bytes, ledger });
             }
             // Nothing out of sight to drop: no use holding the turn.
             if books.stuck(since) {
@@ -890,7 +957,36 @@ pub(crate) fn decode_now<T>(
             return Err(Missed::Busy);
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// `decode_now` against `ledger`, kept to `max_side`, with `keep` bytes more
+/// reserved in the same turn and the same reservation (so pictures waiting
+/// their turn hold nothing: Codex, Daybreak 236 review) and handed back,
+/// still reserved, with what `then` made.
+fn decode_now_within<T>(
+    ledger: Ledger,
+    read: impl FnOnce() -> Option<Vec<u8>>,
+    plan: impl FnOnce((u32, u32)) -> Plan,
+    max_side: u32,
+    keep: impl FnOnce((u32, u32)) -> u64,
+    then: impl FnOnce(image::RgbaImage) -> Option<T>,
+) -> Result<(T, Lease), Missed> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = read().ok_or(Missed::Failed)?;
+    let size = image_budget::size_of(&bytes).ok_or(Missed::Failed)?;
+    let plan = plan(size);
+    let limits = DecodeLimits {
+        shown_pixels: plan.shown_pixels.clamp(1, LIMITS.shown_pixels),
+        max_side: max_side.clamp(1, LIMITS.max_side),
+        frames: 1,
+        ..LIMITS
     };
+    let need = image_budget::peak_bytes(bytes.len() as u64, Some(size), false, &limits)
+        .saturating_add(plan.made_bytes);
+    let keep = keep(size);
+    let mut lease = reserve_now(ledger, need.saturating_add(keep))?;
     let decoded = image_budget::decode(&bytes, &limits).map_err(|refused| match refused {
         Refused::Busy => Missed::Busy,
         _ => Missed::Failed,
@@ -901,7 +997,165 @@ pub(crate) fn decode_now<T>(
     for pixel in buffer.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    then(buffer).ok_or(Missed::Failed)
+    let made = then(buffer).ok_or(Missed::Failed)?;
+    // The decode's part given back; what's kept stays.
+    let done = lease.bytes.saturating_sub(keep);
+    open(ledger).release(done);
+    lease.bytes -= done;
+    Ok((made, lease))
+}
+
+// What a browser is handed (Daybreak 236, 237, 238). WebKit's review canvas
+// and Chromium's sealed and local pages decode what they're given in their
+// own processes, outside the books: a review's still, a picture written into
+// an agent's html, or a repo page's asset, each a few KB that could declare a
+// billion pixels. So none is handed over as it came: each is decoded here,
+// within `image_budget`'s limits and the books, first frame only, shrunk to
+// at most BROWSER_PIXELS and BROWSER_SIDE, and handed over as a PNG made
+// here; and what the browser will hold of it, decoded, stays reserved in the
+// books (`Held`) for as long as the page that showed it is open.
+
+/// The most pixels a browser is handed of one picture, as the web app's
+/// `IMAGE_BUDGET.pixels` (runner/src/image-budget.ts): past a 4K screen.
+pub(crate) const BROWSER_PIXELS: u64 = 16 * 1024 * 1024;
+/// The longest side a browser is handed, as the web app's.
+pub(crate) const BROWSER_SIDE: u32 = 8192;
+
+/// Room in the books for a picture a browser holds, given back when dropped
+/// (its page closed).
+pub(crate) struct Held(Lease);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut books = open(self.0.ledger);
+        books.held_bytes = books.held_bytes.saturating_sub(self.0.bytes);
+    }
+}
+
+impl Held {
+    fn new(lease: Lease) -> Held {
+        let mut books = open(lease.ledger);
+        books.held_bytes = books.held_bytes.saturating_add(lease.bytes);
+        drop(books);
+        Held(lease)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+
+    /// Down to `bytes`, the rest given back.
+    fn shrink_to(&mut self, bytes: u64) {
+        let less = self.0.bytes.saturating_sub(bytes);
+        let mut books = open(self.0.ledger);
+        books.release(less);
+        books.held_bytes = books.held_bytes.saturating_sub(less);
+        self.0.bytes -= less;
+    }
+}
+
+/// A picture made fit for a browser: a PNG of at most BROWSER_PIXELS, its
+/// size, and its room in the books.
+pub(crate) struct ForBrowser {
+    pub png: Vec<u8>,
+    pub size: (u32, u32),
+    pub held: Held,
+}
+
+impl std::fmt::Debug for ForBrowser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForBrowser")
+            .field("png", &self.png.len())
+            .field("size", &self.size)
+            .field("held", &self.held.bytes())
+            .finish()
+    }
+}
+
+/// What a browser holds of a `width` by `height` picture it's handed as a
+/// PNG of `png` bytes: its pixels decoded, and the PNG.
+pub(crate) fn browser_cost((width, height): (u32, u32), png: u64) -> u64 {
+    u64::from(width) * u64::from(height) * 4 + png
+}
+
+/// The only way a picture reaches a browser: decoded within the books (only
+/// the kinds `image_budget` reads, by their bytes; never an SVG), as
+/// `decode_now`, and made a PNG of at most BROWSER_PIXELS, with what the
+/// browser will hold of it kept in the books until `held` is dropped. Busy
+/// when the books have no room for it now. Blocks its thread: run it off the
+/// main one.
+pub(crate) fn for_browser(read: impl FnOnce() -> Option<Vec<u8>>) -> Result<ForBrowser, Missed> {
+    for_browser_in(&BOOKS, read)
+}
+
+/// `for_browser` against `ledger`'s books (the app's, or a test's).
+pub(crate) fn for_browser_in(
+    ledger: Ledger,
+    read: impl FnOnce() -> Option<Vec<u8>>,
+) -> Result<ForBrowser, Missed> {
+    let bytes = read().ok_or(Missed::Failed)?;
+    if image_budget::readable(&bytes).is_none() {
+        return Err(Missed::Failed);
+    }
+    let size = image_budget::size_of(&bytes).ok_or(Missed::Failed)?;
+    if u64::from(size.0) * u64::from(size.1) > LIMITS.source_pixels {
+        return Err(Missed::Failed);
+    }
+    let fitted = image_budget::fitted(
+        size,
+        &DecodeLimits {
+            shown_pixels: BROWSER_PIXELS,
+            max_side: BROWSER_SIDE,
+            ..LIMITS
+        },
+    );
+    // Room for what the browser will hold, taken in the decode's own turn
+    // and reservation: a PNG is at most a little over its pixels.
+    let area = u64::from(fitted.0) * u64::from(fitted.1);
+    let (png, lease) = decode_now_within(
+        ledger,
+        move || Some(bytes),
+        |_| Plan {
+            shown_pixels: BROWSER_PIXELS,
+            // The PNG being made.
+            made_bytes: area * 4 + (1 << 20),
+        },
+        BROWSER_SIDE,
+        |_| browser_cost(fitted, area * 4 + (1 << 20)),
+        |picture| {
+            let size = picture.dimensions();
+            let mut png = Vec::new();
+            image::ImageEncoder::write_image(
+                image::codecs::png::PngEncoder::new_with_quality(
+                    &mut png,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Adaptive,
+                ),
+                picture.as_raw(),
+                size.0,
+                size.1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+            Some((png, size))
+        },
+    )?;
+    let mut held = Held::new(lease);
+    let (png, size) = png;
+    held.shrink_to(browser_cost(size, png.len() as u64));
+    Ok(ForBrowser { png, size, held })
+}
+
+/// `for_browser` as Chromium's pages ask for it (threadbear_web::pictures).
+pub(crate) fn browser_bounder(
+    bytes: Vec<u8>,
+) -> Result<threadbear_web::pictures::Bounded, threadbear_web::pictures::Refused> {
+    use threadbear_web::pictures::{Bounded, Refused as Why};
+    match for_browser(move || Some(bytes)) {
+        Ok(made) => Ok(Bounded::new(made.png, made.size, made.held)),
+        Err(Missed::Busy) => Err(Why::Busy),
+        Err(Missed::Failed) => Err(Why::Failed),
+    }
 }
 
 /// After a Busy, how long before a picture made by `decode_now` is tried

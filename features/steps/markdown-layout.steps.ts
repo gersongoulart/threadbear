@@ -89,3 +89,52 @@ Then('the wide table keeps its headers on one line and overflows sideways instea
   assert.ok(coordinators.h <= 28, `Coordinators header should stay on one line, got h=${coordinators.h}`);
   assert.ok(!drawn.some(l => l.text.trim() === 'Offline'), `trailing column should sit outside the narrow scroll viewport instead of crushing the table`);
 });
+let tableSwipeReply = '';
+let surfaceXBeforeSwipe: number;
+When('I swipe sideways over the wide table to reveal its trailing columns', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  const cell = drawn.find(l => l.text.trim() === 'Instructions');
+  const surface = drawn.find(l => l.text.trim() === 'Surface');
+  assert.ok(cell, `expected Instructions header to aim swipe at in ${JSON.stringify(drawn)}`);
+  assert.ok(surface, `expected the first column before swiping in ${JSON.stringify(drawn)}`);
+  surfaceXBeforeSwipe = surface.x;
+  const x = Math.round(cell.x + cell.w / 2);
+  const y = Math.round(cell.y + cell.h / 2);
+  tableSwipeReply = okValue(await this.app.do({cmd: 'page-swipe', dx: -600, dy: 0, steps: 12, x, y}));
+});
+Then('the wide table scrolls sideways to show its trailing column without starting a page swipe', async function (this: ThreadbearWorld) {
+  assert.ok(tableSwipeReply.includes('no swipe'), `swiping an overflowing table should not start a page swipe, got: ${tableSwipeReply}`);
+  const drawn = await lines(this);
+  const offline = drawn.find(l => l.text.trim() === 'Offline');
+  assert.ok(offline && offline.w >= 30, `expected trailing Offline column fully in view after horizontal swipe in ${JSON.stringify(drawn)}`);
+  const surfaceAfter = drawn.find(l => l.text.trim() === 'Surface');
+  if (surfaceAfter) {
+    assert.ok(surfaceAfter.x < surfaceXBeforeSwipe - 50, `expected table to scroll left (Surface ${surfaceXBeforeSwipe} -> ${surfaceAfter.x})`);
+  }
+});
+function hasWideTableReturnedToStart(drawn: Line[]): boolean {
+  const surface = drawn.find(l => l.text.trim() === 'Surface');
+  return surface !== undefined && Math.abs(surface.x - surfaceXBeforeSwipe) <= 1;
+}
+When('I hold the middle mouse button over the wide table and drag right', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  const cell = drawn.find(l => l.text.trim() === 'Offline');
+  const prose = drawn.find(l => l.text.startsWith('Prose stays in the reading column'));
+  assert.ok(cell, `expected the Offline header in view to find the header row in ${JSON.stringify(drawn)}`);
+  assert.ok(prose, `expected the paragraph above the table in ${JSON.stringify(drawn)}`);
+  // The wide table spans at least the reading column. Its headers move and
+  // text-lines can report a header whose bounds are almost entirely clipped.
+  // Use the paragraph's fixed horizontal bounds and the table header's y.
+  const x = prose.x + prose.w * 0.1;
+  const toX = prose.x + prose.w * 0.9;
+  const y = Math.round(cell.y + cell.h / 2);
+  // One drag may not reach the start.
+  for (let i = 0; i < 4; i++) {
+    okValue(await this.app.do({cmd: 'point', button: 'middle', x, y, toX, toY: y}));
+    if (hasWideTableReturnedToStart(await lines(this))) break;
+  }
+});
+Then('the wide table scrolls back to show its first column', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  assert.ok(hasWideTableReturnedToStart(drawn), `expected the Surface column back at x=${surfaceXBeforeSwipe} after a middle drag in ${JSON.stringify(drawn)}`);
+});

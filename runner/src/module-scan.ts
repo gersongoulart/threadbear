@@ -7,7 +7,7 @@ import fs from './trusted-fs.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSync } from 'oxc-parser';
-import { Reads, type FollowOptions } from './script-trust.ts';
+import { programMemo, Reads, type FollowOptions } from './script-trust.ts';
 import { realPath } from './platform.ts';
 
 // scanModule for a script a patch's command runs: its problem as words.
@@ -59,8 +59,9 @@ export const SCANNED = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.tsx', '.
 // anything by design, and the scripts they name are hashed (namedPaths).
 // `strings`: every plain string in it, which a script's checks read for
 // paths of files it may run (script-trust.ts).
-// `packages`: the bare specifiers it imports (`zod`, `node:fs`), which are
-// hashed only when the repo commits them (tracked-packages.ts).
+// `packages`: the bare specifiers it imports (`zod`, `node:fs`). A patch
+// may import only builtins (patchHash); a script's are followed only when
+// the repo commits them (tracked-packages.ts).
 //
 // `data` and `worktree`: strings found only as fields of the default export
 // that aren't commands (patchRoles), or only as its `worktree` setup and check
@@ -462,14 +463,14 @@ const LAUNCHER_PACKAGES = new Set([
 // Whether a bare module specifier names a direct process-launcher package or
 // builtin (Daybreak 205). Strips `node:` and any query/hash before matching
 // the package root (`@scope/pkg` or `pkg`).
-export function isLauncherSpecifier(specifier: string): boolean {
+function isLauncherSpecifier(specifier: string): boolean {
   const bare = specifier.replace(/^node:/, '').replace(/[?#].*$/, '');
   const root = bare.split('/').slice(0, bare.startsWith('@') ? 2 : 1).join('/');
   return LAUNCHER_PACKAGES.has(root);
 }
 
 // Whether a bare module specifier names a dynamic code-loader builtin.
-export function isLoaderSpecifier(specifier: string): boolean {
+function isLoaderSpecifier(specifier: string): boolean {
   const clean = specifier.replace(/[?#].*$/, '');
   return LOADER_MODULES.includes(clean) || LOADER_MODULES.includes(clean.replace(/^node:/, ''));
 }
@@ -584,7 +585,7 @@ export function namedPaths(src: string): string[] {
 // (FollowOptions.launches): a schedule's check run by its digest, or a hook.
 export function followOptions(folder: string, reads?: Reads): FollowOptions {
   const real = realpath(folder);
-  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, launches: true, ...(reads ? { reads } : {}) };
+  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, launches: true, programs: programMemo(), ...(reads ? { reads } : {}) };
 }
 
 // The top of the git checkout (or worktree) `dir` is in, else `dir`.

@@ -8,6 +8,7 @@ import { ACP_WAKE_GRACE_MS, AcpAdapter, AcpSession } from '../../src/adapters/ac
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
 import {
   OpencodeSubagentTranscripts,
+  opencodeSessionBusy,
   probeOpencodeSubagents,
   readOpencodeSubagentTranscript,
   type OpencodeSubagentProbe,
@@ -178,6 +179,37 @@ function makeRig(o: {
     },
   };
 }
+
+test('opening an OpenCode DB loads node:sqlite lazily and suppresses only its ExperimentalWarning', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { pathToFileURL } = await import('node:url');
+  const subagents = pathToFileURL(path.join(import.meta.dirname, '..', '..', 'src', 'adapters', 'acp', 'opencode-subagents.ts')).href;
+  const tally = pathToFileURL(path.join(import.meta.dirname, '..', '..', 'src', 'token-tally.ts')).href;
+  const helper = pathToFileURL(path.join(import.meta.dirname, '..', '..', 'src', 'sqlite.ts')).href;
+  // 1. Importing opencode-subagents and token-tally does not load node:sqlite.
+  const eagerCheck = `
+    await import(${JSON.stringify(subagents)});
+    await import(${JSON.stringify(tally)});
+    if (process.moduleLoadList.some((m) => m.toLowerCase().includes("sqlite"))) process.exit(9);
+  `;
+  const r0 = spawnSync(process.execPath, ['--input-type=module', '-e', eagerCheck], { env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8' });
+  assert.equal(r0.status, 0, r0.stderr);
+  assert.doesNotMatch(r0.stderr, /SQLite/);
+
+  // 2. openSqlite loads node:sqlite on demand, suppresses only SQLite's ExperimentalWarning, and preserves other warnings.
+  const openCheck = `
+    const { openSqlite } = await import(${JSON.stringify(helper)});
+    const db = openSqlite(":memory:");
+    db.prepare("SELECT 1").get();
+    db.close();
+    if (!process.moduleLoadList.some((m) => m.toLowerCase().includes("sqlite"))) process.exit(10);
+    process.emitWarning("other SQLite notice", "ExperimentalWarning");
+  `;
+  const r1 = spawnSync(process.execPath, ['--input-type=module', '-e', openCheck], { env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8' });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.doesNotMatch(r1.stderr, /SQLite is an experimental feature/);
+  assert.match(r1.stderr, /ExperimentalWarning: other SQLite notice/);
+});
 
 test('OpenCode sub-agent keeps thread in Running, populates Highlights subagents, survives idleMs, and transitions cleanly on wake', async () => {
   const clock = new FakeClock();
@@ -562,6 +594,28 @@ test('fast OpenCode sub-agent already idle when tool_call_update arrives still r
   }
 });
 
+test('opencodeSessionBusy reads only the session row: busy after a wake starts, idle once its loop ends (21cbe433)', () => {
+  const root = tmp();
+  made.push(root);
+  const dbPath = path.join(root, 'opencode.db');
+  const db = makeOpencodeDb(dbPath);
+  try {
+    const row = db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    row.run('ses_waking', null, 'Main', 'build', null, 1000, 3000, 2000, 'succeeded');
+    row.run('ses_done', null, 'Main', 'build', null, 1000, 3000, 4000, 'succeeded');
+    row.run('ses_new', null, 'Main', 'build', null, 1000, 3000, null, null);
+    row.run('ses_never', null, 'Main', 'build', null, 1000, null, null, null);
+    assert.equal(opencodeSessionBusy('ses_waking', dbPath), true);
+    assert.equal(opencodeSessionBusy('ses_done', dbPath), false);
+    assert.equal(opencodeSessionBusy('ses_new', dbPath), true);
+    assert.equal(opencodeSessionBusy('ses_never', dbPath), undefined);
+    assert.equal(opencodeSessionBusy('ses_missing', dbPath), undefined);
+    assert.equal(opencodeSessionBusy('ses_waking', path.join(root, 'absent.db')), undefined);
+  } finally {
+    db.close();
+  }
+});
+
 test('real SQLite opencode.db probe and threads.subagent transcript reading (with ownership isolation)', async () => {
   const root = tmp();
   made.push(root);
@@ -617,6 +671,7 @@ test('real SQLite opencode.db probe and threads.subagent transcript reading (wit
   assert.equal(childSnap?.effort, 'medium');
   assert.equal(childSnap?.toolUses, 1);
   assert.equal(childSnap?.activity, 'read hello.txt');
+  assert.equal(childSnap?.activeTools, undefined);
   assert.equal(childSnap?.summary, 'Found hello world');
   assert.equal(childSnap?.timeIdle, 1500);
   const grandSnap = probe.sessions.get('ses_grandchild');
@@ -698,6 +753,23 @@ test('real SQLite opencode.db probe and threads.subagent transcript reading (wit
   } finally {
     await rig.close();
   }
+
+  // Running tool parts populate activeTools even when a newer local tool completes in parallel.
+  const dbRun = new DatabaseSync(dbPath);
+  try {
+    dbRun.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm2', 'ses_child', 98, 'tool', 'call_bash_run', 1180, 1185,
+      JSON.stringify({ type: 'tool', id: 'call_bash_run', name: 'bash', state: { status: 'running', input: { command: 'sleep 60' } } }),
+    );
+    dbRun.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm2', 'ses_child', 99, 'tool', 'call_newer_read', 1190, 1195,
+      JSON.stringify({ type: 'tool', id: 'call_newer_read', name: 'read', state: { status: 'completed', input: { path: path.join(root, 'hello.txt') } } }),
+    );
+  } finally {
+    dbRun.close();
+  }
+  const runProbe = probeOpencodeSubagents(['ses_child'], dbPath);
+  assert.deepEqual(runProbe.sessions.get('ses_child')?.activeTools, ['bash']);
 });
 
 test('unavailable opencode.db at spawn still keeps Running/Highlights and recovers when DB returns, and missing row clears after grace', async () => {

@@ -2,13 +2,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git, gitResult, refuseSubstitutes, isolatedGit, verifyRepositoryObjects } from '../runner/scripts/deploy-git.mjs';
+import { git, gitResult, refuseSubstitutes, refuseOnMain, isolatedGit, verifyRepositoryObjects } from '../runner/scripts/deploy-git.mjs';
 
 function apply(dir, msg) {
   const read = (f) => fs.readFileSync(path.join(dir, f), 'utf8').trim();
   const base = read('base'), commit = read('commit');
   if (![base, commit].every((s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s))) throw new Error('base or commit is not a commit id: run the preview again.');
   const top = git(process.cwd(), ['rev-parse', '--show-toplevel']);
+  refuseOnMain(top);
   refuseSubstitutes(top);
   verifyRepositoryObjects(top, [base, commit], true);
   if (git(top, ['status', '--porcelain', '--untracked-files=no'])) throw new Error('The worktree has uncommitted changes: commit or drop them first.');
@@ -77,7 +78,8 @@ function apply(dir, msg) {
       if (!mode) throw new Error(`Settle ${f} by hand; prepared merge does not settle symlink or submodule conflicts.`);
       const file = walkPrepared(f, 'file');
       if (!file) {
-        b(['--literal-pathspecs', 'update-index', '--force-remove', '--', f]);
+        // Mode 0 removes the entry without needing a work tree (unlike --force-remove).
+        b(['update-index', '-z', '--index-info'], Buffer.from(`0 ${'0'.repeat(base.length)}\t${f}\0`));
         continue;
       }
       const data = fs.readFileSync(file);

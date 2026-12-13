@@ -14,9 +14,11 @@ import { atomicWriteFileSync } from './fsutil.ts';
 // its build when it comes back, and each thread waiting for that gets a
 // note and a message, so it can check its change in the running app.
 //
-// Two apps say so: the Swift Mac app (`mac`, its tree app/'s and dock/'s) and
-// the GPUI app (`desktop`, desktop/'s), each followed on its own, so one of
-// them reconnecting on the build it had doesn't count as the other restarting.
+// Two apps say so: the Swift Mac app (`mac`) and the GPUI app (`desktop`,
+// its tree desktop/'s), each followed on its own, so one of them
+// reconnecting on the build it had doesn't count as the other restarting.
+// The Swift app's folders were deleted on 2 Dec 2026, so a commit has no
+// tree of its; an old build still saying hello is matched by commit alone.
 
 export type AppBuild = { commit: string; short: string; tree: string };
 export type AppKind = 'mac' | 'desktop';
@@ -71,16 +73,16 @@ export function asksForAppRestart(asks: { action?: unknown; why?: unknown; where
 // wakes the thread: an unconfirmed build is the false news this is here to
 // stop (Codex's and Gemini's review, 19 Nov). The watch still ends after a
 // day at most, like any other. `tree` gives
-// the trees of `dirs` at `commit`, joined with + as the apps' builds do
-// (app/build-app.sh, desktop/scripts/make-bundle.sh).
+// the trees of `dirs` at `commit`, joined with + (desktop/scripts/make-bundle.sh
+// has one; the Swift app's build joined two).
 export type RestartGit = {
   resolve(repo: string, rev: string): string | undefined;
   contains(repo: string, ancestor: string, commit: string): boolean | 'busy' | undefined;
   tree?(repo: string, commit: string, dirs: string[]): string | undefined;
 };
 
-// The folders each app's `tree` is made from.
-const APP_DIRS: Record<AppKind, string[]> = { mac: ['app', 'dock'], desktop: ['desktop'] };
+// The folders each app's `tree` is made from: only the GPUI app's now.
+const APP_DIRS: Partial<Record<AppKind, string[]>> = { desktop: ['desktop'] };
 
 export const realGit: RestartGit = {
   // Through safe-git.ts: the checkout's own .git runs nothing (Gemini's
@@ -97,7 +99,7 @@ export const realGit: RestartGit = {
     return r.code === -1 ? 'busy' : undefined;
   },
   tree(repo, commit, dirs) {
-    // Not --verify: it takes one revision, and the Swift app's is two.
+    // Not --verify: it takes one revision, and a tree may join several.
     const r = untrustedGitRunSync(repo, ['rev-parse', ...dirs.map((d) => `${commit}:${d}`)], { timeoutMs: 5000 });
     if (!r.ok) return undefined;
     const lines = r.stdout.split('\n').filter(Boolean);
@@ -111,9 +113,19 @@ export const realGit: RestartGit = {
 // asking from another folder (~/dev/me/misc) named a Threadbear commit
 // its own folder doesn't have, and the wait fell back to any new build,
 // telling it the app had restarted onto one without it (42071b05, 19 Nov).
-type Deps = { runner: Pick<Runner, 'get' | 'note' | 'send' | 'has'>; home: string; clock: Clock; log: Logger; away?: (threadId: string) => boolean; git?: RestartGit; appRepo?: string };
+type Deps = {
+  runner: Pick<Runner, 'get' | 'note' | 'send' | 'has'> & Partial<Pick<Runner, 'isHibernatingForOtherThanApp'>>;
+  home: string;
+  clock: Clock;
+  log: Logger;
+  away?: (threadId: string) => boolean;
+  git?: RestartGit;
+  appRepo?: string;
+};
 
-const appName = (app: AppKind) => (app === 'desktop' ? 'Threadbear GPUI app' : 'Threadbear app');
+// One name for both: the desktop app was "Threadbear GPUI" until 11 Dec 2026,
+// when it took the old Swift app's plain one.
+const APP_NAME = 'Threadbear app';
 
 export class AppRestarts {
   private deps: Deps;
@@ -150,7 +162,7 @@ export class AppRestarts {
     });
     this.write(state);
     const build = state.desktopBuild ?? state.build;
-    const running = [state.desktopBuild && `the GPUI app on ${state.desktopBuild.short}`, state.build && `the Swift app on ${state.build.short}`].filter(Boolean).join(', ');
+    const running = [state.desktopBuild && `the desktop app on ${state.desktopBuild.short}`, state.build && `the Swift app on ${state.build.short}`].filter(Boolean).join(', ');
     return { ...(build ? { build } : {}), ...(running ? { running } : {}), ...(want ? { waitingFor: want.short } : {}) };
   }
 
@@ -183,8 +195,8 @@ export class AppRestarts {
       return undefined;
     }
     const trees: Partial<Record<AppKind, string>> = {};
-    for (const app of ['mac', 'desktop'] as const) {
-      const t = git.tree?.(repo, full, APP_DIRS[app]);
+    for (const [app, dirs] of Object.entries(APP_DIRS) as [AppKind, string[]][]) {
+      const t = git.tree?.(repo, full, dirs);
       if (t) trees[app] = t;
     }
     return { commit: full, short: full.slice(0, 9), repo, ...(Object.keys(trees).length ? { trees } : {}) };
@@ -292,7 +304,7 @@ export class AppRestarts {
     for (const w of older) {
       try {
         const why = has(w.want!) === false ? `which doesn't have ${w.want!.short} yet` : `and git can't tell whether that has ${w.want!.short}`;
-        runner.note(w.threadId, `${appName(app)} restarted onto ${build.short}, ${why}. Still waiting.`);
+        runner.note(w.threadId, `${APP_NAME} restarted onto ${build.short}, ${why}. Still waiting.`);
       } catch (e) {
         log.warn('could not note an older app build', { threadId: w.threadId, error: String(e) });
       }
@@ -318,16 +330,18 @@ export class AppRestarts {
       const age = clock.now() - Date.parse(w.requestedAt);
       const why = thread.archivedAt
         ? 'this thread is archived'
-        : !(age < MAX_AGE_MS)
-          ? 'the request is more than a day old'
-          : undefined;
+        : runner.isHibernatingForOtherThanApp?.(w.threadId)
+          ? 'this thread is hibernating'
+          : !(age < MAX_AGE_MS)
+            ? 'the request is more than a day old'
+            : undefined;
       const fromShort = app === 'desktop' ? w.fromDesktopShort : w.fromShort;
-      let note = `${appName(app)} restarted: ${fromShort ?? 'an earlier build'} to ${build.short}`;
+      let note = `${APP_NAME} restarted: ${fromShort ?? 'an earlier build'} to ${build.short}`;
       if (why) note += `\n\nNot carrying on by itself: ${why}.`;
       runner.note(w.threadId, note);
       if (why) return;
-      const head = `The ${appName(app)} has restarted onto ${build.short} (${build.commit}), as you asked to hear.`;
-      runner.send(w.threadId, w.text ? `${head}\n\n${w.text}` : `${head} Check your change in the running app.`, [], { origin: 'runner', wakeReason: `The ${appName(app)} restarted onto ${build.short}`, ...(w.text ? { ceiling: ceilingMode(w.ceiling ?? 'ask') } : {}) });
+      const head = `The ${APP_NAME} has restarted onto ${build.short} (${build.commit}), as you asked to hear.`;
+      runner.send(w.threadId, w.text ? `${head}\n\n${w.text}` : `${head} Check your change in the running app.`, [], { origin: 'runner', wakeReason: `The ${APP_NAME} restarted onto ${build.short}`, ...(w.text ? { ceiling: ceilingMode(w.ceiling ?? 'ask') } : {}) });
       log.info('told a thread the app restarted', { threadId: w.threadId, build: build.short, app });
     } catch (e) {
       log.warn('could not tell a thread the app restarted', { threadId: w.threadId, error: String(e) });

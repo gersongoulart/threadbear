@@ -10,7 +10,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=native/media_views.m");
     println!("cargo:rerun-if-changed=native/canvas_webkit.m");
-    println!("cargo:rerun-if-changed=assets/review-canvas.html");
+    println!("cargo:rerun-if-changed=assets/review-pane.html");
     println!("cargo:rerun-if-changed=native/menu_icons.m");
     println!("cargo:rerun-if-changed=native/popup_window.m");
     println!("cargo:rerun-if-changed=native/file_icons.m");
@@ -149,6 +149,7 @@ fn main() {
             "UniformTypeIdentifiers",
             "WebKit",
             "Network",
+            "IOKit",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

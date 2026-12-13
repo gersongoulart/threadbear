@@ -92,7 +92,7 @@ updatedAt, closedAt? }`. Older coordinators without `loops` default to `[]`.
 - `coordinators.replyLoop` sends the user's reply to the coordinator thread
   referencing the loop's title (refused while paused). For `waiting_on_user`
   (default `close: true`) it records the answer and closes the loop. A Not now
-  reply postpones it until tomorrow at 9 a.m. local time. For `user_question`
+  reply closes it with the answer Not now and no wake, so it isn't asked again. For `user_question`
   (`close: false`, follow-up) it moves the loop back to `open`.
 
 The runner stores briefs, helper sessions and checkpoints outside model context.
@@ -112,14 +112,23 @@ coordinator can run multiple spawned threads in parallel (no one-at-a-time cap)
 using `create_thread` (defaulting to the project's folder and pinning the new
 thread to the project) or `coordinator` action `startHelper`, and can send
 follow-ups to a task's thread via `resumeHelper` (or `send_message`).
-Model and login changes wait for a later dispatch. An update can only reach
-a task thread or helper that has no more access than the coordinator has saved. The
-runner keeps restricted updates in its own queue so it can check that
+Model and login changes wait for a later dispatch. A start brief, a
+resume of a run that has ended (completed, failed, interrupted or stopped)
+and an update alike can only reach a task thread or helper that has no
+more access than the coordinator has saved, and carry that saved mode as
+their ceiling, bound to the run (Daybreak finding 223, 2 Dec 2026: a resume
+of an ended run skipped this). A refused resume changes nothing about the
+run or the helper. The
+runner keeps restricted words in its own queue so it can check that
 limit again just before sending. The helper report tells the coordinator if
-a change of permissions kept an update from reaching the helper. Wait
-until the turn reading a restricted update finishes before raising the
-helper's permissions above that update's limit. Pausing ends that run and
-a later explicit resume uses its new brief.
+a change of permissions kept a brief or update from reaching the helper. A
+helper can't be raised above a restricted brief's or update's limit until its
+run ends (a busy error says so), as the run can go on by itself past its
+turn. The runner's carry-ons of a helper's run (after a restart, the network
+coming back, or a move to a login with room) keep that ceiling too, and a
+restart's isn't sent to a helper raised above it. A run saved before runs
+kept their brief's ceiling goes by its coordinator's saved mode.
+Pausing ends that run and a later explicit resume uses its new brief.
 
 **Restarts.** A runner update (a handover or a plain restart), a crash or a
 reboot cuts off a helper mid-turn. Coordinator and helper sessions never stay
@@ -165,6 +174,19 @@ another compaction, and clearing the conversation does not compact the old conte
 message still goes ahead and the runner records the attempt as skipped.
 
 ### Tasks and work items
+
+With the `projectTasks` experiment on, the board has moved into the
+project's tasks (projects.md, "Tasks"): the runner copies each board's open
+tasks and work items there once at start (`coordinator-board-move.ts`; work
+items become parent tasks, `doneWhen`, `now` and a recommendation go into
+`details`, `postponed` and `ready_to_close` become `waiting`, the latter
+owned by Mike, a decision becomes a question with its options, an `at` due
+is kept, and the coordinator wakes for the soonest one). The coordinator is
+told to use `list_tasks` and `update_tasks`, its brief lists the project's
+tasks instead of the board, and the board actions below (`addWorkItem`
+through `closeLoop`) answer with an error pointing there. `get`, `update`,
+`answer` and the legacy helper actions stay. Needs-you asks still work as
+below. Everything else in this section is for the experiment off.
 
 The coordinator tool offers `addWorkItem`, `updateWorkItem`, `removeWorkItem`,
 `addWorkTask`, `updateWorkTask`, `moveWorkTask` and `postponeTask`.
@@ -218,8 +240,8 @@ when it matches a choice on one active ask. Convex continues to mirror the
 legacy card fields. Only a reply to the current card can resolve a task through
 the legacy card route. Include new or changed decisions that are ready to ask.
 The runner keeps omitted decisions on the card and in Tasks. Ask new questions
-when a job finishes if they would hold that card back. Not now postpones until
-9 a.m. tomorrow. Linked comparisons stay open across unrelated turns.
+when a job finishes if they would hold that card back. Not now closes the decision
+for good (answer Not now, no wake); Postpone in Tasks puts it off to a date. Linked comparisons stay open across unrelated turns.
 
 `markTaskDone` marks a user-owned action done. `closeTask` confirms an
 agent-owned action that is ready to close, including a substantive question

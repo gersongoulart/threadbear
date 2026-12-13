@@ -355,7 +355,7 @@ fn an_animated_webp_is_held_to_the_same_frames_and_bytes() {
 
 fn ready(width: u32, height: u32) -> Ready {
     let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
-    super::decode(&png(width, height), &renderer).unwrap()
+    super::decode(&png(width, height), &renderer, None).unwrap()
 }
 
 /// Makes room as `reserve` does: look again, then clear out after `settle`.
@@ -460,7 +460,7 @@ fn an_svg_is_drawn_through_the_books_and_a_raster_named_svg_is_a_raster() {
     let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
     assert!(image_budget::is_svg(svg));
-    let drawn = super::decode(svg, &renderer).unwrap();
+    let drawn = super::decode(svg, &renderer, None).unwrap();
     assert!(drawn.cost > 0);
     // Its peak is reserved for, canvas and all.
     assert!(peak(svg) >= LIMITS.svg_pixels * 4);
@@ -468,9 +468,12 @@ fn an_svg_is_drawn_through_the_books_and_a_raster_named_svg_is_a_raster() {
     assert!(!image_budget::is_svg(&png(4, 4)));
     let bomb = png_header(16_384, 16_384, 0);
     assert!(!image_budget::is_svg(&bomb));
-    assert_eq!(super::decode(&bomb, &renderer).err(), Some(Refused::TooBig));
+    assert_eq!(
+        super::decode(&bomb, &renderer, None).err(),
+        Some(Refused::TooBig)
+    );
     // Neither: not drawn.
-    assert!(super::decode(b"hello", &renderer).is_err());
+    assert!(super::decode(b"hello", &renderer, None).is_err());
 }
 
 #[test]
@@ -493,10 +496,23 @@ fn decode_now_keeps_one_frame_within_the_books() {
         decode_now(|| Some(b"hello".to_vec()), plan(), Some).err(),
         Some(Missed::Failed)
     );
-    // What it does with the picture is done with its room still taken.
-    let before = books().used();
-    let during = decode_now(|| Some(png(4, 4)), plan(), |_| Some(books().used())).unwrap();
-    assert!(during > before);
+    // What it does with the picture is done with its room still taken, and
+    // given back after. Its own books: other tests share the app's, so its
+    // count can move under this one.
+    static LEDGER: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(24 << 20)));
+    let used = || LEDGER.lock().unwrap().used();
+    let (during, lease) = decode_now_within(
+        &LEDGER,
+        || Some(png(4, 4)),
+        plan(),
+        LIMITS.max_side,
+        |_| 0,
+        |_| Some(used()),
+    )
+    .unwrap();
+    assert!(during > 0);
+    drop(lease);
+    assert_eq!(used(), 0);
     // The plan is made from the picture's own size, and what it asks for
     // is what's kept.
     let picture = decode_now(
@@ -543,10 +559,10 @@ fn an_svg_holding_too_many_layers_isnt_drawn() {
         svg
     };
     // What's held is counted in pixels, so a small icon may nest deeply...
-    assert!(super::decode(nested(64, 40).as_bytes(), &renderer).is_ok());
+    assert!(super::decode(nested(64, 40).as_bytes(), &renderer, None).is_ok());
     // ...and a canvas-sized one only a few deep.
-    assert!(super::decode(nested(2048, 3).as_bytes(), &renderer).is_ok());
-    assert!(super::decode(nested(2048, 40).as_bytes(), &renderer).is_err());
+    assert!(super::decode(nested(2048, 3).as_bytes(), &renderer, None).is_ok());
+    assert!(super::decode(nested(2048, 40).as_bytes(), &renderer, None).is_err());
     // Gzipped, it isn't inflated at all.
     assert!(renderer
         .render_single_frame(&[0x1f, 0x8b, 8, 0], 1.0)
@@ -629,16 +645,16 @@ fn every_picture_path_shares_this_one() {
         ("file_thumbs.rs", include_str!("../file_thumbs.rs")),
         ("folders.rs", include_str!("../folders.rs")),
         (
-            "review_window/canvas.rs",
-            include_str!("../review_window/canvas.rs"),
+            "review_window/pane.rs",
+            include_str!("../review_window/pane.rs"),
         ),
         (
-            "review_window/stage.rs",
-            include_str!("../review_window/stage.rs"),
+            "review_window/pane/native_body.rs",
+            include_str!("../review_window/pane/native_body.rs"),
         ),
         (
-            "review_window/reply_pictures.rs",
-            include_str!("../review_window/reply_pictures.rs"),
+            "review_window/html_canvas.rs",
+            include_str!("../review_window/html_canvas.rs"),
         ),
         ("composer.rs", include_str!("../composer.rs")),
         ("open_gate.rs", include_str!("../open_gate.rs")),
@@ -701,12 +717,12 @@ fn an_svg_patterns_tile_and_whats_in_it_are_counted() {
         svg
     };
     // Stripes and dots, as icons use them, still draw.
-    assert!(super::decode(patterned(8, 0).as_bytes(), &renderer).is_ok());
-    assert!(super::decode(patterned(8, 2).as_bytes(), &renderer).is_ok());
+    assert!(super::decode(patterned(8, 0).as_bytes(), &renderer, None).is_ok());
+    assert!(super::decode(patterned(8, 2).as_bytes(), &renderer, None).is_ok());
     // Codex's: a canvas-sized cell, 100 layers deep in it.
-    assert!(super::decode(patterned(1024, 100).as_bytes(), &renderer).is_err());
+    assert!(super::decode(patterned(1024, 100).as_bytes(), &renderer, None).is_err());
     // A cell far bigger than the canvas is a tile that size.
-    assert!(super::decode(patterned(200_000, 0).as_bytes(), &renderer).is_err());
+    assert!(super::decode(patterned(200_000, 0).as_bytes(), &renderer, None).is_err());
 }
 
 // A layer is its group's box, which resvg lets grow to 5 canvases each
@@ -728,10 +744,10 @@ fn an_svg_layer_bigger_than_its_canvas_is_counted_at_its_size() {
         svg.push_str("</svg>");
         svg
     };
-    assert!(super::decode(wide(1).as_bytes(), &renderer).is_ok());
+    assert!(super::decode(wide(1).as_bytes(), &renderer, None).is_ok());
     // The first is 25 canvases (a 512 square is drawn at 1,024); resvg
     // cuts the ones inside it smaller. A handful no longer fit.
-    assert!(super::decode(wide(8).as_bytes(), &renderer).is_err());
+    assert!(super::decode(wide(8).as_bytes(), &renderer, None).is_err());
 }
 
 // Daybreak 170, round 5: a filter works in its own region, which resvg
@@ -741,13 +757,13 @@ fn an_svg_filter_is_counted_at_its_own_region() {
     let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
     // Codex's: a flood over a region 20,000 square at the drawn scale.
     let flood = br#"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><defs><filter id="f" filterUnits="userSpaceOnUse" x="-5000" y="-5000" width="10000" height="10000"><feFlood flood-color="red"/></filter></defs><g filter="url(#f)"><rect width="256" height="256"/></g></svg>"#;
-    assert!(super::decode(flood, &renderer).is_err());
+    assert!(super::decode(flood, &renderer, None).is_err());
     // Codex's: a drop shadow over a region bigger than the canvas.
     let shadow = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1440" height="1440"><feDropShadow stdDeviation=".5"/></filter></defs><g filter="url(#f)"><rect width="1024" height="1024"/></g></svg>"#;
-    assert!(super::decode(shadow, &renderer).is_err());
+    assert!(super::decode(shadow, &renderer, None).is_err());
     // An icon's own shadow still draws.
     let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><filter id="f"><feDropShadow dx="1" dy="1" stdDeviation="2"/></filter></defs><g filter="url(#f)"><rect x="8" y="8" width="48" height="48"/></g></svg>"#;
-    assert!(super::decode(icon, &renderer).is_ok());
+    assert!(super::decode(icon, &renderer, None).is_ok());
 }
 
 // Daybreak 170, round 5 (Gemini's): nested `<use>`s copy a long path
@@ -774,9 +790,9 @@ fn an_svg_whose_uses_multiply_its_paths_isnt_made_into_a_tree() {
         svg
     };
     // An icon reusing a part a few times draws.
-    assert!(super::decode(tens(1, 20).as_bytes(), &renderer).is_ok());
+    assert!(super::decode(tens(1, 20).as_bytes(), &renderer, None).is_ok());
     // A long path copied ten thousand times doesn't.
-    assert!(super::decode(tens(4, 5_000).as_bytes(), &renderer).is_err());
+    assert!(super::decode(tens(4, 5_000).as_bytes(), &renderer, None).is_err());
     // Nor does one that names itself.
     let looped = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><g id="a"><use href="#a"/></g></svg>"##;
     assert!(renderer.render_single_frame(looped, 1.0).is_err());
@@ -800,14 +816,14 @@ fn an_svg_whose_markers_multiply_its_paths_isnt_made_into_a_tree() {
         path(5_000),
         path(50_000)
     );
-    assert!(super::decode(sheet.as_bytes(), &renderer).is_err());
+    assert!(super::decode(sheet.as_bytes(), &renderer, None).is_err());
     // Gemini's: inherited over a `<use>`.
     let used = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><marker id="m" markerWidth="1" markerHeight="1"><path d="{}"/></marker><path id="p" d="{}"/></defs><g marker-mid="url(#m)"><use href="#p"/></g></svg>"##,
         path(20_000),
         path(10_000)
     );
-    assert!(super::decode(used.as_bytes(), &renderer).is_err());
+    assert!(super::decode(used.as_bytes(), &renderer, None).is_err());
     // A diagram's arrows still draw.
     let mut arrows = String::from(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><defs><marker id="a" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10 z"/></marker></defs>"#,
@@ -819,7 +835,7 @@ fn an_svg_whose_markers_multiply_its_paths_isnt_made_into_a_tree() {
     }
     arrows.push_str("</svg>");
     // A diagram's arrows still draw.
-    assert!(super::decode(arrows.as_bytes(), &renderer).is_ok());
+    assert!(super::decode(arrows.as_bytes(), &renderer, None).is_ok());
 }
 
 // Daybreak 170, round 6: what's checked before the tree is built can't be
@@ -885,7 +901,7 @@ fn a_wait_gives_up_only_on_a_look_taken_after_it_began() {
 fn a_pictures_svg_has_no_text_or_pictures_in_it() {
     let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
     let logo = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" viewBox="0 0 64 64"><title>Logo</title><sodipodi:namedview/><defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient><clipPath id="c"><circle cx="32" cy="32" r="30"/></clipPath><symbol id="s"><rect width="8" height="8"/></symbol></defs><g clip-path="url(#c)" opacity="0.9"><rect width="64" height="64" fill="url(#g)"/><use xlink:href="#s" x="4"/><use href="#s" x="20"/><path d="M0 0L64 64" stroke="#000" stroke-width="2"/><polygon points="0,0 8,0 4,8"/><line x2="10" y2="10" stroke="red"/></g></svg>"##;
-    assert!(super::decode(logo, &renderer).is_ok());
+    assert!(super::decode(logo, &renderer, None).is_ok());
     for (what, inner) in [
         ("text", "<text>@</text>"),
         ("tspan", "<tspan>@</tspan>"),
@@ -899,7 +915,10 @@ fn a_pictures_svg_has_no_text_or_pictures_in_it() {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{inner}<rect width="8" height="8"/></svg>"#
         );
-        assert!(super::decode(svg.as_bytes(), &renderer).is_err(), "{what}");
+        assert!(
+            super::decode(svg.as_bytes(), &renderer, None).is_err(),
+            "{what}"
+        );
     }
     // Gemini's: a chain of copies whose depth hid behind what was already
     // counted. 15 blocks of 240 groups, each using the one before.
@@ -921,7 +940,7 @@ fn a_pictures_svg_has_no_text_or_pictures_in_it() {
         chain.push_str("</g>");
     }
     chain.push_str(r##"</defs><use href="#b15"/></svg>"##);
-    assert!(super::decode(chain.as_bytes(), &renderer).is_err());
+    assert!(super::decode(chain.as_bytes(), &renderer, None).is_err());
 }
 
 // Threadbear's patch (Daybreak 170): the app's own icons may have
@@ -973,7 +992,7 @@ fn a_pictures_svg_comes_back_from_its_drawing_process() {
     assert_eq!(drawn.size(0), here.size(0));
     assert_eq!(drawn.as_bytes(0), here.as_bytes(0));
     // Through the books, the same picture.
-    assert!(super::decode(svg, &renderer).is_ok());
+    assert!(super::decode(svg, &renderer, None).is_ok());
     // Refused there: too big, so it isn't tried again.
     let text =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>@</text></svg>"#;
@@ -1052,7 +1071,7 @@ fn a_pngs_size_is_read_without_inflating_a_huge_profile() {
     assert!(!image_budget::png_without_compressed_extras(&bomb)
         .windows(4)
         .any(|w| w == b"iCCP"));
-    let _ = super::decode(&bomb, &gpui_kit::SvgRenderer::new(Arc::new(())));
+    let _ = super::decode(&bomb, &gpui_kit::SvgRenderer::new(Arc::new(())), None);
     // Not after inflating 300 MB.
     assert!(started.elapsed() < Duration::from_secs(5));
     // A real picture with a profile still draws.
@@ -1064,7 +1083,7 @@ fn a_pngs_size_is_read_without_inflating_a_huge_profile() {
     chunk.extend_from_slice(&iccp);
     chunk.extend_from_slice(&crc32(&iccp).to_be_bytes());
     real.splice(after_ihdr..after_ihdr, chunk);
-    assert!(super::decode(&real, &gpui_kit::SvgRenderer::new(Arc::new(()))).is_ok());
+    assert!(super::decode(&real, &gpui_kit::SvgRenderer::new(Arc::new(())), None).is_ok());
     // What's reserved for any picture covers what its header may hold.
     assert!(peak_bytes(0, Some((1, 1)), false, &LIMITS) >= image_budget::METADATA_BYTES);
 }
@@ -1099,7 +1118,7 @@ fn a_webp_frame_bigger_than_its_canvas_isnt_decoded() {
     let lying = riff([chunk(b"VP8X", &vp8x), chunk(b"VP8 ", &vp8)].concat());
     assert!(!image_budget::webp_frames_fit(&lying));
     assert_eq!(
-        super::decode(&lying, &gpui_kit::SvgRenderer::new(Arc::new(()))).err(),
+        super::decode(&lying, &gpui_kit::SvgRenderer::new(Arc::new(())), None).err(),
         Some(Refused::TooBig)
     );
     // The same frame in a canvas its size fits (and is then too big anyway).
@@ -1156,7 +1175,10 @@ fn a_picture_of_a_kind_not_read_here_isnt_decoded() {
             ),
             "{format:?}"
         );
-        assert!(super::decode(&bytes, &renderer).is_err(), "{format:?}");
+        assert!(
+            super::decode(&bytes, &renderer, None).is_err(),
+            "{format:?}"
+        );
         // GPUI's own loaders hold to it too.
         let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes);
         assert!(image.to_image_data(renderer.clone()).is_err(), "{format:?}");
@@ -1301,10 +1323,6 @@ fn decode_now_is_waited_for_off_the_background_threads() {
     for (name, source) in [
         ("folders.rs", include_str!("../folders.rs")),
         ("projects_page.rs", include_str!("../projects_page.rs")),
-        (
-            "review_window/canvas.rs",
-            include_str!("../review_window/canvas.rs"),
-        ),
         ("file_thumbs.rs", include_str!("../file_thumbs.rs")),
     ] {
         let code = source.split("#[cfg(test)]").next().unwrap_or(source);
@@ -1316,4 +1334,155 @@ fn decode_now_is_waited_for_off_the_background_threads() {
             .unwrap_or_else(|| panic!("{name}"));
         assert!(work < 400, "{name}");
     }
+}
+
+// Daybreak 236, 237, 238: a browser is handed only a PNG the app made,
+// within the budget, never the bytes as they came.
+#[test]
+fn a_browser_is_handed_only_a_bounded_png_of_a_kind_read_here() {
+    let made = for_browser(|| Some(png(300, 200))).unwrap();
+    assert_eq!(made.size, (300, 200));
+    assert!(made.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let back = image::load_from_memory(&made.png).unwrap();
+    assert_eq!((back.width(), back.height()), (300, 200));
+    assert_eq!(
+        made.held.bytes(),
+        browser_cost((300, 200), made.png.len() as u64)
+    );
+    // Past the browser's pixels: shrunk, its shape kept.
+    let wide = for_browser(|| Some(grey_png(9000, 2000))).unwrap();
+    let (w, h) = wide.size;
+    assert!(u64::from(w) * u64::from(h) <= BROWSER_PIXELS && w <= BROWSER_SIDE);
+    assert!((f64::from(w) / f64::from(h) - 4.5).abs() < 0.05, "{w}x{h}");
+    // A compressed PNG over 64 million pixels, from its header alone.
+    assert_eq!(
+        for_browser(|| Some(png_header(9000, 9000, 0))).err(),
+        Some(Missed::Failed)
+    );
+    assert_eq!(
+        for_browser(|| Some(png_header(16_384, 16_384, 6))).err(),
+        Some(Missed::Failed)
+    );
+    // An SVG, and kinds a browser reads but this app doesn't: refused.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#;
+    assert_eq!(
+        for_browser(|| Some(svg.to_vec())).err(),
+        Some(Missed::Failed)
+    );
+    let avif = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf".to_vec();
+    assert_eq!(for_browser(|| Some(avif)).err(), Some(Missed::Failed));
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 0, 0];
+    ico.extend(png(4, 4));
+    assert_eq!(for_browser(|| Some(ico)).err(), Some(Missed::Failed));
+    // A moving picture is handed over as its first frame, still.
+    let still = for_browser(|| Some(gif(10, 10, 5))).unwrap();
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&still.png)).unwrap();
+    assert!(!decoder.is_apng().unwrap());
+}
+
+// Daybreak 236: what browsers hold is in the books with everything else,
+// so a review of many pictures can't hold more than the budget, and
+// letting one go makes room again.
+#[test]
+fn what_browsers_hold_stays_within_the_books() {
+    static LEDGER: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(24 << 20)));
+    let picture = png(512, 512);
+    let mut held = Vec::new();
+    let refused = loop {
+        let bytes = picture.clone();
+        // The janitor's part, played here: looks, then finds nothing to drop.
+        let waiting = std::thread::spawn(move || for_browser_in(&LEDGER, move || Some(bytes)));
+        while !waiting.is_finished() {
+            LEDGER
+                .lock()
+                .unwrap()
+                .clear_out(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match waiting.join().unwrap() {
+            Ok(made) => held.push(made),
+            Err(missed) => break missed,
+        }
+        assert!(held.len() < 100, "never full");
+    };
+    assert_eq!(refused, Missed::Busy);
+    assert!(held.len() >= 2, "{}", held.len());
+    let total: u64 = held.iter().map(|m| m.held.bytes()).sum();
+    assert!(total <= 24 << 20);
+    assert_eq!(LEDGER.lock().unwrap().used(), total);
+    // A page closed gives its pictures' room back.
+    held.clear();
+    assert_eq!(LEDGER.lock().unwrap().used(), 0);
+    assert!(for_browser_in(&LEDGER, || Some(png(512, 512))).is_ok());
+}
+
+// Daybreak 237, 238: Chromium's pages ask the app's bounder, which is this.
+#[test]
+fn chromiums_pages_take_pictures_through_the_books() {
+    threadbear_web::pictures::set_bounder(browser_bounder);
+    let b64 = base64_encode;
+    let shelf = threadbear_web::pictures::Shelf::new();
+    let page = format!(
+        r#"<p>hi</p><img src="data:image/png;base64,{}"><img src="data:image/png;base64,{}"><img src="data:image/svg+xml;base64,{}">"#,
+        b64(&png_header(16_384, 16_384, 6)),
+        b64(&png(40, 30)),
+        b64(br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#),
+    );
+    let out = shelf.take_from(&page);
+    assert!(out.starts_with("<p>hi</p>"));
+    assert!(out.contains(&shelf.address(0)) && out.contains(&shelf.address(1)));
+    // The SVG stays as written, for the page's policy to refuse.
+    assert!(out.contains("data:image/svg+xml"));
+    assert!(!out.contains("data:image/png"));
+    assert!(shelf.made(0).is_err(), "the bomb isn't decoded");
+    let made = shelf.made(1).unwrap();
+    assert_eq!((made.width, made.height), (40, 30));
+    assert!(made.png.starts_with(b"\x89PNG"));
+    // A local page's picture file, the same way.
+    assert!(shelf
+        .bound("/bomb.png", &png_header(9000, 9000, 0))
+        .is_err());
+    assert!(shelf.bound("/a.avif", b"\0\0\0\x1cftypavif").is_err());
+    let small = png(8, 8);
+    let once = shelf.bound("/a.png", &small).unwrap();
+    assert_eq!(once.width, 8);
+    // Asked again the same way: one PNG and one hold. Another spelling,
+    // which Chromium decodes apart: held apart.
+    assert!(Arc::ptr_eq(&once, &shelf.bound("/a.png", &small).unwrap()));
+    assert!(!Arc::ptr_eq(
+        &once,
+        &shelf.bound("/a.png?2", &small).unwrap()
+    ));
+}
+
+/// An icon is shrunk to the pixels it's drawn at by averaging, so a fine
+/// pattern comes out an even grey rather than the GPU's skipped samples.
+#[test]
+fn icon_is_averaged_down_to_its_drawn_pixels() {
+    let mut checks = image::RgbaImage::new(256, 256);
+    for (x, y, pixel) in checks.enumerate_pixels_mut() {
+        let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+        *pixel = image::Rgba([v, v, v, 255]);
+    }
+    let mut bytes = Vec::new();
+    checks
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
+    let side = icon_pixels(22., 2.);
+    assert_eq!(side, 44);
+    let drawn = super::decode(&bytes, &renderer, Some(side)).unwrap();
+    let size = drawn.image.size(0);
+    assert_eq!((size.width.0, size.height.0), (44, 44));
+    assert_eq!(drawn.source, (256, 256));
+    let pixels = drawn.image.as_bytes(0).unwrap();
+    for pixel in pixels.as_chunks::<4>().0 {
+        assert!((100..=155).contains(&pixel[0]), "{pixel:?}");
+    }
+    // Without a size it's kept whole.
+    let whole = super::decode(&bytes, &renderer, None).unwrap();
+    assert_eq!(whole.image.size(0).width.0, 256);
 }

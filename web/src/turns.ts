@@ -32,7 +32,7 @@ export type TurnMessage = {
   at: string;
 };
 
-export type WokeTask = { kind: string; description: string };
+type WokeTask = { kind: string; description: string };
 
 // The wait before a turn the agent started by itself, or the runner's own
 // message did with its reason: "6 min later · Mine the repo finished",
@@ -56,7 +56,7 @@ export function isNote(m: TurnMessage): boolean {
 // Whether a runner's message is a code-review delivery (structured,
 // unstructured, or a review/panel put away before finishing), matching
 // desktop/core's ReviewNote::is_review_message.
-export function isReviewMessage(m: TurnMessage): boolean {
+function isReviewMessage(m: TurnMessage): boolean {
   if (m.role !== 'user' || m.origin !== 'runner') return false;
   const text = m.text.trim();
   if (
@@ -82,7 +82,7 @@ function isReviewHibernateNote(m: TurnMessage): boolean {
 }
 
 // Tool calls between two messages go together as one run.
-export function group<M extends TurnMessage>(messages: M[]): Item<M>[] {
+function group<M extends TurnMessage>(messages: M[]): Item<M>[] {
   const out: Item<M>[] = [];
   for (const m of messages) {
     const last = out.at(-1);
@@ -322,10 +322,6 @@ function wakeCause(tasks: WokeTask[]): string | undefined {
 // fold away the answer before it, unless a summary covers them. A summary
 // from a wake-up doesn't. Quiet code-review rounds fold into `Worked for …`
 // behind the reply they reviewed (Mike, 30 Nov 2026).
-export function replies(body: TurnMessage[], keepTurn?: string): number[] {
-  return pickReplies(body, keepTurn ? new Set([keepTurn]) : new Set()).shown;
-}
-
 function pickReplies(body: TurnMessage[], keepTurns: ReadonlySet<string>): { shown: number[]; foldedReviewEnds: number[] } {
   const turns: [number, number][] = [];
   let start = 0;
@@ -367,7 +363,7 @@ function pickReplies(body: TurnMessage[], keepTurns: ReadonlySet<string>): { sho
 // A finished turn's reply: the messages after its last step (and before
 // the summary) when they say more than the summary's bullets; else the
 // bullets; else the last thing the agent wrote.
-export function replyIndexes(body: TurnMessage[]): number[] {
+function replyIndexes(body: TurnMessage[]): number[] {
   const summary = lastIndex(body, (m) => m.role === 'assistant' && !!m.summary);
   const lastStep = lastIndex(body, isStep);
   if (summary >= 0 && lastStep < summary) {

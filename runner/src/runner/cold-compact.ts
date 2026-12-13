@@ -59,7 +59,7 @@ function envNumber(name: string): number | undefined {
 // longer knows what was decided ("I thought we..."), and compaction is how
 // that happens inside one thread. Sent with /compact only, so it costs no
 // standing context.
-export const COLD_COMPACT_INSTRUCTIONS =
+const COLD_COMPACT_INSTRUCTIONS =
   'This thread was idle long enough for its cache to expire, so it is being compacted before the next message. ' +
   'Keep, in the user\'s own words where you can: what was decided and why; what the user asked for that is not done yet; ' +
   'anything still running or being waited on (background jobs, other threads by title and id, schedules and check-ins); ' +
@@ -115,7 +115,7 @@ export function coldWake(
   return { tokens, idleMs };
 }
 
-export function idleWords(ms: number): string {
+function idleWords(ms: number): string {
   const h = ms / 3_600_000;
   const n = h < 1.5 ? Math.round(ms / 60_000) : h < 36 ? Math.round(h) : Math.round(h / 24);
   const unit = h < 1.5 ? 'minute' : h < 36 ? 'hour' : 'day';
@@ -181,9 +181,10 @@ export const coldCompactPart = {
     if (fromMike(msg.text, msg)) {
       if (seq === undefined || rec.interruptedMessages?.includes(seq)) return;
       rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+      this.noteInterruptedCeiling(st, seq, msg.ceiling);
       this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, turn.turnId);
     } else if (!isAutomaticInput(msg)) {
-      rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}) });
+      rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.notOwner ? { notOwner: true as const } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}), ...(msg.outside ? { outside: msg.outside } : {}) });
       this.emit(st, { type: 'system.note', text: 'Queued an unread message again after the CLI interrupted its delivery.' }, turn.turnId);
     }
     this.markDirty(st);
@@ -220,6 +221,14 @@ export const coldCompactPart = {
     }
     // Raised above its ceiling while it compacted (runner/ceiling.ts).
     if (this.heldAtDispatch(st, pre.msg)) return;
+    // Login removed while /compact ran (Login pools F4): drop the session
+    // instead of dispatching the held prompt on a revoked token.
+    if (this.accountRemoved(rec.accountId)) {
+      this.releaseSession(st);
+      turn.precompact = pre;
+      this.failTurn(st, `Account ${rec.accountId} isn't available on this Mac.`);
+      return;
+    }
     try {
       pre.send();
     } catch (e) {
@@ -288,6 +297,7 @@ export const coldCompactPart = {
           if (rt.turn) rt.turn.messages = rt.turn.messages.filter((id) => id !== q.turnId);
           if (!rec.interruptedMessages?.includes(seq)) {
             rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+            this.noteInterruptedCeiling(st, seq, q.ceiling);
             this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, rt.turn?.turnId);
           }
         }

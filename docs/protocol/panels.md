@@ -118,11 +118,11 @@ default export says so, beside its actions:
 export default {
   worktree: {
     setup: "./scripts/setup.sh",    // run in the new worktree before the first turn; optional
-                                    // (one script and plain words: see "Trusting a folder's patches")
+                                    // (one script and plain words: see "Trusting a repo's patches")
     check: "./check.sh --quick",    // run by `tb land` before main moves; optional
     teardown: "./scripts/teardown.sh", // run in the worktree's root when the thread is archived
                                     // or deleted, before the cleanup; optional (as setup)
-    keep: ["app/.build"],           // folders inside the repo (relative, no ..) kept between threads, so a
+    keep: [".build"],               // folders inside the repo (relative, no ..) kept between threads, so a
                                     // build cache survives; optional (see below)
   },
 }
@@ -206,8 +206,9 @@ or resizes a panel that's open: Mike's layout is his.
 
 `panel` is `highlights`, `browser` (`threadbear.browser`) or `patches` (the thread's own; Patches only when
 it has patches), one of the thread's `panels` by id or title (any case),
-or `usage`, `updates` or `connectors` (the app's Usage, Updates and
-Connectors panels). `reload: true` loads a
+or `usage`, `updates` or `connectors` (the app's Usage and Updates
+panels, and Settings > Connectors, which was a panel until 11 Dec 2026).
+`reload: true` loads a
 web panel's page afresh as it's shown, for an agent that has just changed
 it (a patch's page served from its folder, say). `where`
 says where a closed one opens: `tab` (a tab beside the thread, which
@@ -272,8 +273,7 @@ message, so a later return to the thread still shows the handoff.
 
 ### The Browser panel
 
-The Mac apps' Browser panel (Swift's `AgentBrowserPanel.swift`, GPUI's
-`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
+The desktop app's Browser panel (`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
 (`~/Library/Application Support/BrowserBear/browserbear.sock`). It lists the
 pages a thread is using, each with a still and a Show window button. It doesn't
 stream pages or send input to them (since 8 Nov 2026): the page is used in its
@@ -340,7 +340,12 @@ keeps the files the first answer brought.
 
 `github.prStates` gives the coloured state of each PR link in a transcript,
 one `gh pr list` per repo (its latest 300), kept a minute; `github.prAct`
-forgets that repo's states so the icons catch up. None of these is in a
+forgets that repo's states so the icons catch up. `github.repoPrs` lists a
+project's open (or all) pull requests across the GitHub repos resolved from
+its folders (through `safe-git.ts`'s `untrustedGitRunSync`, never executing
+repo hooks, and `gh pr list -R owner/repo` from the temp folder), cached 45
+seconds per repo and cleared on `github.prAct`; clicking one opens the normal
+PR tab. None of these is in a
 thread key's reads (rpc-gate.ts): a thread can't merge or comment through
 the app's connection. Another runner's thread still opens its PRs through
 this Mac's gh.
@@ -351,10 +356,40 @@ app asks `github.prStatus` for them: one `gh api graphql` call for up to 40 PRs,
 each answer kept 30 seconds (`PrStatus`: `title`, `state`, `ci`, `review`,
 `mergeable`, `unresolved`, `updatedAt`). Each open PR row has an auto-fix wand
 (`prWatch.set`, `prWatch.list`, kept in `pr-watch.json`). While any PR is
-watched, the runner checks GitHub every minute and sends the thread a message
-for new problems (conflict, failing CI, unresolved review threads, changes
+watched, the runner checks GitHub for the ones due a look (a minute apart for
+a PR's first quiet hour, 5 minutes up to a day, 15 up to a week, hourly
+after; quiet is since it last changed on GitHub, its wand went on or a
+message was sent for it) and sends the thread a message for new problems (conflict, failing CI, unresolved review threads, changes
 requested, or new non-bot reviews/comments), asks whether to merge once
-approved, and snoozes for a day while all watched PRs wait for review.
+approved, and snoozes for a day while all watched PRs wait for review. The
+message has the thread fix what's obvious and ask about the rest. An archived
+thread is sent it too (which brings it back), told to archive itself after.
+
+A PR a thread opens (a `gh pr create` tool call whose result is ok and prints
+its link) is watched for that thread from then on, marked `auto`, while
+`Settings.prAutoFix` is on (runner.json `prAutoFix`, on unless false). Once,
+as it's opened: a wand turned off stays off, and a PR another thread watches
+stays with it. An `auto` watch leaves out review threads, reviews and comments
+whose author can't push to the repo (`authorAssociation` other than `OWNER`,
+`MEMBER` or `COLLABORATOR`, and not a bot or you), and never snoozes its
+thread. With the setting off, the next look drops the `auto` watches.
+
+An `auto` watch is only kept in a repo whose owner is the login `gh` is signed
+in as, or one `Settings.prAutoFixAlso` names, and never in one
+`Settings.prAutoFixNever` names (an owner, `owner/repo`, or `*`; `owner/*`
+is the owner). A PR opened where the login of the last look, or
+`prAutoFixAlso`, says it may be is watched at once; anywhere else `gh` is
+asked who it is first, and the PR is watched only if that makes the repo its
+own (so not at all when `gh` can't say). Every look re-checks the watches
+against the login and both lists before anything is sent, so a change to
+either, or `gh auth switch`, takes effect at the next look. An `auto` watch
+is also let go once its PR has been quiet for 30 days, or GitHub has left
+it out three looks running with nothing known to have happened on it for
+that long (a repo deleted). A wand turned on by hand is kept
+in any repo, for as long as the PR is open, and clicking the wand of an
+`auto` watch on makes it one. A thread's watched PRs are looked at together,
+at the pace of its least quiet one. In a hand-edited `runner.json` an entry
+of either list that isn't an owner or a repo is ignored, the rest kept.
 
 ## Connectors
 
@@ -412,7 +447,7 @@ connectUrl? }`, and unknown fields are ignored. A service with no
 `connectUrl` of its own gets `<base>/admin/connect/<id>`. A relative one
 is made absolute against the base; anything but http(s) is dropped.
 
-The app's Connectors panel lists the services with their state and a
+The app's Settings > Connectors lists the services with their state and a
 Connect button (Reconnect for one in `error`) that opens `connectUrl` in
 the browser. Its icon in the activity bar gets the accent dot while a
 service is `signed_out` (only Mike can fix that), and a grey dot while the

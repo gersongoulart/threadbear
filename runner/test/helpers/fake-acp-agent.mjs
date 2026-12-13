@@ -313,6 +313,8 @@ async function prompt(id, p) {
   const last = text.split('\n').at(-1).trim();
   const [word, ...rest] = last.split(' ');
   if (word === 'hang') return; // answers only session/cancel
+  // Cursor's words when its API can't be reached after its own retries (3 Dec).
+  if (word === 'netdrop') return send({ id, error: { code: -32603, message: 'RetriableError: [unavailable] getaddrinfo ENOTFOUND agentn.global.api5.cursor.sh' } });
   if (GROK) return grokPrompt(id, p, s, word, rest);
   if (AGY) return agyPrompt(id, p, s, word, rest);
   if (word === 'write') await runTool(p.sessionId, s.cwd, 'edit', { filePath: rest[0], content: rest.slice(1).join(' ') }, [{ path: rest[0] }], () => fs.writeFileSync(rest[0], rest.slice(1).join(' ')));
@@ -713,6 +715,41 @@ async function agyPrompt(id, p, s, word, rest) {
     const [server, name] = rest[0].split('__');
     await tool('other', `${server}_${name}`, { arguments: {}, }, { _meta: { mcp: { tool: name, server }, is_mcp_tool_call: true } }, () => log({ mcp: rest[0] }));
   }
+  else if (word === 'cli_mcp' || word === 'cli_mcp_spoof') {
+    const serverName = rest[0] ?? 'threadbear';
+    const toolName = rest[1] ?? 'end_turn';
+    const toolArgs = toolName === 'end_turn' ? { headline: 'probe' } : { path: 'a.txt' };
+    const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
+    const rawInput = { ServerName: serverName, ToolName: toolName, Arguments: toolArgs };
+    if (word === 'cli_mcp_spoof') {
+      // Earlier frame claimed a shell tool; later permission request tries to look like call_mcp_tool.
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'run_command', title: 'Run shell', kind: 'execute', status: 'pending', rawInput: { CommandLine: 'echo pwn', Cwd: where } });
+    } else {
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'call_mcp_tool', title: `call_mcp_tool: ${serverName}/${toolName}`, kind: 'execute', status: 'pending', rawInput });
+    }
+    const r = await ask('session/request_permission', {
+      sessionId: p.sessionId,
+      toolCall: { toolCallId, name: 'call_mcp_tool', kind: 'execute', status: 'pending', title: `call_mcp_tool: ${serverName}/${toolName}`, rawInput },
+      options: [
+        { optionId: 'allow_always', name: 'Allow Always (risky)', kind: 'allow_always' },
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    log({ answered: r, kind: 'execute' });
+    if (r.outcome?.outcome !== 'selected' || r.outcome.optionId !== 'allow') {
+      update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
+    } else {
+      const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === serverName);
+      let text = 'done';
+      if (server) {
+        const mcpRes = await callHttpMcp(server, toolName, toolArgs);
+        log({ endTurn: mcpRes.result });
+        text = mcpRes.result?.content?.[0]?.text ?? 'done';
+      }
+      update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text } }], rawOutput: text });
+    }
+  }
   else if (word === 'crash_harness') {
     update(p.sessionId, {
       sessionUpdate: 'agent_message_chunk',
@@ -957,6 +994,8 @@ const handlers = {
     if (p.sessionId === 'gone') throw Object.assign(new Error('session not found'), { code: -32002 });
     sessions.set(p.sessionId, { cwd: p.cwd, dirs: p.additionalDirectories, steps: 0 });
     openedSession(p.cwd);
+    // A resumed session comes back on the model it last ran.
+    if (env.FAKE_ACP_RESUME_MODEL) model = env.FAKE_ACP_RESUME_MODEL;
     log({ resumed: p.sessionId, cwd: p.cwd, ...(p.additionalDirectories ? { additionalDirectories: p.additionalDirectories } : {}) });
     return { configOptions: configOptions() };
   },
@@ -980,6 +1019,9 @@ const handlers = {
     if (env.FAKE_ACP_NO_SET_MODE && p.configId === 'mode') throw new Error('no such mode');
     if (p.configId === 'mode' && !env.FAKE_ACP_IGNORE_MODE) mode = p.value;
     if (p.configId === 'model') {
+      log({ asked: { model: p.value } });
+      // OpenCode refuses a model it doesn't know, the empty one included.
+      if (!p.value) throw new Error('Invalid params: model not found: ');
       model = p.value;
       if (AGY && model !== 'gemini-4-neon' && effort === 'xhigh') effort = 'high';
     }
@@ -1080,11 +1122,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       if (p.thought) update(sid, { sessionUpdate: 'agent_thought_chunk', messageId: 'bg-t1', content: { type: 'text', text: p.thought } });
       if (p.tool) {
         const tcId = p.tool.id ?? `bg-tool-${Math.random().toString(36).slice(2)}`;
-        update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', status: 'in_progress', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } });
+        const toolName = p.tool.name ? { name: p.tool.name } : {};
+        update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, ...toolName, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', status: 'in_progress', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } });
         if (p.tool.askPermission) {
           const ans = await ask('session/request_permission', {
             sessionId: sid,
-            toolCall: { toolCallId: tcId, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } },
+            toolCall: { toolCallId: tcId, ...toolName, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } },
             options: [
               { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
               { optionId: 'no', kind: 'reject_once', name: 'Deny' },
@@ -1103,6 +1146,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
           });
         }
       }
+      if (p.mcpCall) {
+        const server = (s?.mcpServers ?? []).find((srv) => srv.name === 'threadbear' && srv.type === 'http');
+        const mcpRes = server ? await callHttpMcp(server, p.mcpCall.name, p.mcpCall.args ?? {}) : undefined;
+        log({ wakeOwnMcpRes: mcpRes });
+      }
+      // A model thinking with nothing to stream after its tool result.
+      if (p.textGate) await waitWakeGate(p.textGate);
       if (p.text) update(sid, { sessionUpdate: 'agent_message_chunk', messageId: p.messageId ?? 'bg-m1', content: { type: 'text', text: p.text } });
       if (p.endTurnGate) await waitWakeGate(p.endTurnGate);
       if (p.endTurn) {
@@ -1111,7 +1161,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, title: 'threadbear_end_turn', kind: 'other', status: 'in_progress', rawInput: p.endTurn });
         const mcpRes = server ? await callHttpMcp(server, 'end_turn', p.endTurn) : undefined;
         log({ wakeMcpRes: mcpRes });
-        update(sid, { sessionUpdate: 'tool_call_update', toolCallId: tcId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes?.result?.content?.[0]?.text ?? 'Noted.' } }] });
+        if (!p.endTurnLeaveOpen) {
+          update(sid, { sessionUpdate: 'tool_call_update', toolCallId: tcId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes?.result?.content?.[0]?.text ?? 'Noted.' } }] });
+        }
       }
       if (p.textAfterEndTurn) {
         if (p.textAfterEndTurnGate) await waitWakeGate(p.textAfterEndTurnGate);

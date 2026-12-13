@@ -32,16 +32,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { CLAIMED, git, listCheckouts, MAIN, MAX_SPARES, readPlainFile, realpath, SPARE } from './worktrees.ts';
+import { CLAIMED, git, listCheckouts, MAIN, MAX_SPARES, readPlainFile, realpath, removeWorktree, SPARE } from './worktrees.ts';
 import { readSlots, type SlotClaim } from './slot.ts';
 import { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower } from './borrow-marks.ts';
 import { evaluateBorrowEligibility, initBorrowReclaim, moveBorrowReclaim, rollbackPlanOf, workingBranchMatchesBorrow, type BorrowReclaimState } from './borrow-machine.ts';
-export { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower };
+export { BORROW_FILE };
 
 // How long a borrow nobody's said is still theirs sits unused before it
 // goes back. A day: a thread that borrowed and is still working commits,
 // rebases or lands well inside that.
-export const BORROW_IDLE_MS = 24 * 3_600_000;
+const BORROW_IDLE_MS = 24 * 3_600_000;
 // Git's own markers of something half done in a checkout.
 const HALF_DONE = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer', 'BISECT_LOG'];
 
@@ -70,7 +70,7 @@ export type SweepOptions = {
   cwds?: () => Promise<string[] | undefined>;
 };
 
-export type Reclaimed = { path: string; branch?: string; to: 'spare' | 'removed'; why: string; thread?: string };
+type Reclaimed = { path: string; branch?: string; to: 'spare' | 'removed'; why: string; thread?: string };
 export type SweepResult = { reclaimed: Reclaimed[]; branches: string[]; skipped: { path: string; why: string }[] };
 
 // Tests' hooks into the moments a race would hit.
@@ -314,8 +314,9 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
     if (spares < MAX_SPARES && (await git(mainCheckout, ['worktree', 'lock', '--reason', SPARE, c.path])).ok) {
       spares++;
       to = 'spare';
-    } else if ((await git(mainCheckout, ['worktree', 'remove', c.path])).ok) {
-      // Without --force, git refuses one with changes or untracked files.
+    } else if ((await removeWorktree(mainCheckout, c.path, () => !threadReopened() && !hasLockOrNewClaim() && readHead(admin) === tip && !!checkoutItself(c.path, admin))).ok) {
+      // Refused for one with changes or untracked files, and if it changed
+      // or was claimed while that was checked (its record's gone by now).
       to = 'removed';
     } else {
       await abortReclaim("git couldn't lock or remove it", { recreateBranch: true });
