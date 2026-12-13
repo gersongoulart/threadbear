@@ -23,6 +23,12 @@ import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 // Until the clock has moved on, so what's written next has a later ctime
 // than what was just recorded (a trust's time).
 const movedOn = () => {
