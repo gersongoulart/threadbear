@@ -13,6 +13,12 @@ import { applyLive, findWorktreePatch, loadPatchSet, renderListPanel } from '../
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { clicksOnly, CLICKS_ONLY_NOTE } from '../../src/platform.ts';
 
+// Patch trust looks the hook's program up on PATH and refuses a folder owned by
+// another user (Homebrew's can be). Keep the user's PATH out of these tests.
+if (process.platform !== 'win32') {
+  process.env.PATH = '/usr/bin:/bin';
+}
+
 function write(folder: string, files: Record<string, string>): void {
   for (const [name, body] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
