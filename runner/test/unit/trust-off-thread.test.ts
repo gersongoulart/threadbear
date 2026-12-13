@@ -13,6 +13,12 @@ import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { until } from '../helpers/worktrees-git.ts';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 // Windows has no FIFOs in folders (its named pipes live only under \\.\pipe\),
 // so a look there can't get stuck on one: Git Bash's mkfifo makes an
 // ordinary file that only MSYS treats as a pipe.

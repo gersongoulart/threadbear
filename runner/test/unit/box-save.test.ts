@@ -24,6 +24,12 @@ import { toMessageDoc } from '../../src/sync.ts';
 import { BOX_THREAD_LOST_NOTE } from '../../src/runner/new-threads.ts';
 import { reviewPrompt } from '../../src/runner/card-review.ts';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 const THREAD = 'b0c0ffee-1111-4222-8333-444455556666';
 const KEY = crypto.randomBytes(32);
 const BOX_KEY = `tbb_${'b'.repeat(64)}`;

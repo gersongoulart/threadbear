@@ -21,6 +21,21 @@ import { nullLogger } from '../../src/log.ts';
 import { HELD_EXTRA, HELD_SKIP, runCheck, type CheckResult } from '../../src/schedule-check.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+// Two tests below treat /opt/homebrew/bin as a folder only its owner can write
+// to. Where another user owns it, as on a shared Mac, they can't hold, so skip them.
+const foreignHomebrew = ((): boolean => {
+  try {
+    return process.platform !== 'win32' && typeof process.getuid === 'function' && fs.statSync('/opt/homebrew/bin').uid !== process.getuid();
+  } catch {
+    return false;
+  }
+})();
+
 const MIN = 60_000;
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=a@b', '-c', 'user.name=a', ...args], { stdio: 'pipe' }).toString();
 
@@ -1443,7 +1458,7 @@ test('a check from a thread that asks first may use [[ ]] and case, which run no
 // well-known program folders on PATH (the system's, Homebrew's, your own
 // ~/.local/bin and the like, and what's on the runner's PATH), run a
 // program by its path only from one, and never write into one.
-test('a check from a thread that asks first runs programs only from folders nobody can slip one into', () => {
+test('a check from a thread that asks first runs programs only from folders nobody can slip one into', { skip: foreignHomebrew }, () => {
   const sh = (s: string) => `#!/bin/bash\n${s}\n`;
   const dir = repo({
     'payload.txt': 'touch /tmp/x\n',
@@ -1510,7 +1525,7 @@ test('a check from a thread that asks first runs programs only from folders nobo
 // The cross-lab reviews of the PATH fix (Gemini and Grok, 23 Nov): other
 // ways to change what a command name runs, or to put a program where one
 // is looked for, each refused for a check from a thread that asks first.
-test('PATH fix reviews: no other route changes what a command name runs', () => {
+test('PATH fix reviews: no other route changes what a command name runs', { skip: foreignHomebrew }, () => {
   const dir = repo({
     'payload.txt': 'touch /tmp/x\n',
     'interp.sh': '#!/tmp/sh\nprintf hi\n',

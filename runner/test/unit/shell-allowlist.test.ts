@@ -18,6 +18,12 @@ import { runCommand } from '../../src/patches.ts';
 import { liveCommandProblem, namedPaths, PatchTrust, scanModule } from '../../src/patch-trust.ts';
 import { allowCommand, liveCommandEnv, ownedPathProblem, repoGitConfigProblem } from '../../src/shell-allowlist.ts';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', cwd, ...args], { stdio: 'pipe' }).toString();
 
 function write(folder: string, files: Record<string, string>): void {
