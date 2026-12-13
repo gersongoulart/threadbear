@@ -18,6 +18,12 @@ import { Scheduler } from '../../src/schedules.ts';
 import type { ThreadRecord } from '../../src/store.ts';
 import crypto from 'node:crypto';
 
+// The program check turns down a PATH folder another user owns (Homebrew's can
+// be). Keep only this node's folder and the system's, as panel-buttons.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+}
+
 function put(file: string, text: string, mode = 0o644): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text, { mode });
