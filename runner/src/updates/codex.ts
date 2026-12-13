@@ -21,9 +21,8 @@ import { CODEX_PINS } from './codex-pins.ts';
 import { CodexIntegrity, recordTestInstall, testInstallIntact } from './codex-integrity.ts';
 import { VERSION_RE, compareVersions, type Exec } from './exec.ts';
 
-export const CODEX_PACKAGE = '@openai/codex';
+const CODEX_PACKAGE = '@openai/codex';
 export const NPM_LATEST = 'https://registry.npmjs.org/@openai/codex/latest';
-export const INSTALL_TIMEOUT_MS = 5 * 60_000;
 
 // A's resolver (adapters/codex/appserver.ts resolveCodexBinary): from an
 // install folder, a launcher or codex.js to the native binary behind it.
@@ -98,16 +97,42 @@ export class CodexCopies {
     atomicWriteFileSync(path.join(this.dir, 'state.json'), JSON.stringify({ ...s, installs: s.installs.slice(-50) }, null, 2) + '\n');
   }
 
-  // The version `current` points at, from the link itself.
-  currentVersion(): string | undefined {
-    let v: string;
+  // The version `current` names, from the link itself, checked or not.
+  private pointedAt(): string | undefined {
     try {
-      v = (this.o.platform ?? process.platform) === 'win32' ? fs.readFileSync(this.pointer, 'utf8').trim() : fs.readlinkSync(this.pointer);
-      if (path.basename(v) !== v) return undefined;
+      const v = (this.o.platform ?? process.platform) === 'win32' ? fs.readFileSync(this.pointer, 'utf8').trim() : fs.readlinkSync(this.pointer);
+      return path.basename(v) === v ? v : undefined;
     } catch {
       return undefined;
     }
-    return this.has(v) ? v : undefined;
+  }
+
+  // The version `current` points at, once its copy checks out.
+  currentVersion(): string | undefined {
+    const v = this.pointedAt();
+    return v && this.has(v) ? v : undefined;
+  }
+
+  // Reads what the checks of the current copy, the previous one (the
+  // Updates panel offers it back) and a held one need, off this thread and
+  // all at once, so the first Codex process after a start doesn't wait on
+  // them (codex-integrity.ts prepare). With updates off nothing starts the
+  // current copy, so it isn't read.
+  async prepare(o: { current: boolean } = { current: true }): Promise<void> {
+    if (this.o.installArtifacts) return;
+    let versions: Set<string | undefined>;
+    try {
+      const s = this.state();
+      versions = new Set([o.current ? this.pointedAt() : undefined, s.previous, s.hold?.version]);
+    } catch {
+      return;
+    }
+    const looks = [...versions].filter((v): v is string => !!v && VERSION_RE.test(v) && this.supports(v));
+    await Promise.all(looks.map((v) => this.integrity.prepare(path.join(this.dir, v), this.artifactPins(v))));
+  }
+
+  stopPreparing(): void {
+    this.integrity.stop();
   }
 
   supports(version: string): boolean {

@@ -151,11 +151,6 @@ function legacySection(r: ThreadRow, now: number, wakes: Map<string, number>): '
 // Legacy: whether it counts in the Needs you filter, before the live check.
 const legacyCounts = (r: ThreadRow) => legacyUrgency(r) === 0 || r.needsYou || legacyWaitingOnMike(r);
 
-// Missing or malformed metadata keeps an ordinary thread in its usual section.
-export function isCoordinator(r: ThreadRow): boolean {
-  return typeof r.coordinatorProjectId === 'string' && r.coordinatorProjectId.trim().length > 0;
-}
-
 // ------------------------------------------------------------ headings
 
 // The sub line of a hibernating row that waits for more than a time:
@@ -264,7 +259,7 @@ export function placesOf(r: ThreadRow): string[] {
 // What a project filter picks by: a project as its runner's (runnerId and id),
 // never its title, which any runner can give its own thread (Daybreak 141),
 // or a folder by name. Kept apart from placesOf, which is only words.
-export function placeKeysOf(r: ThreadRow): { key: string; label: string }[] {
+function placeKeysOf(r: ThreadRow): { key: string; label: string }[] {
   return r.projects?.length ? r.projects.map((p) => ({ key: `project\n${r.runnerId ?? ''}\n${p.id}`, label: p.title })) : [{ key: `folder\n${folderName(r.cwd)}`, label: folderName(r.cwd) }];
 }
 
@@ -343,7 +338,7 @@ export function neighbour(order: string[], selected: string | undefined, step: 1
 // ------------------------------------------------------------ folds and width
 
 // As the Mac starts: Hibernating and Archived folded, the rest open.
-export const INITIAL_FOLDED: SectionKey[] = ['hibernating', 'archived'];
+const INITIAL_FOLDED: SectionKey[] = ['hibernating', 'archived'];
 
 export function readFolded(saved: string | null): Set<SectionKey> {
   try {

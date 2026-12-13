@@ -32,6 +32,10 @@ const HAND_RAISED_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
 /// wide as SF's at 12 pt when drawn at 13.
 const LOCK_OPEN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="11" width="13" height="11" rx="2.5"/><path d="M12.5 11V7.5a4.5 4.5 0 0 1 9 0V9.5"/></svg>"#;
 
+/// `envelope`, shown on the permission chip while an email holds the thread
+/// back on Auto (docs/protocol/outside.md).
+const ENVELOPE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></svg>"#;
+
 /// SF's `checkmark` as the done card draws it at its title's size: a short
 /// stroke and a long one rising well above it. Lucide's check is wide and
 /// low, and beside the Swift card's it read as a different mark.
@@ -157,6 +161,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "pencil" => IconName::Pencil,
         "rectangle.split.2x1" => IconName::Columns2,
         "square.stack" => IconName::Layers,
+        "rectangle.3.group" => IconName::Group,
         // The project menu's Merge into, and a task
         // card's thread chip (projects.rs, project_page.rs).
         "square.on.square" => IconName::Copy,
@@ -168,6 +173,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.turn.down.right" => IconName::CornerDownRight,
         "plus" => IconName::Plus,
         "desktopcomputer" => IconName::Monitor,
+        "display" => IconName::ScreenShare,
         "macmini" => IconName::Server,
         // The symbols a runner can name for itself (`RunnerInfo.icon`).
         "laptopcomputer" => IconName::Laptop,
@@ -212,7 +218,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.down.circle" => IconName::CircleArrowDown,
         "checklist" => IconName::ListChecks,
         "powerplug" => IconName::Plug,
-        // The Runners, Updates and Connectors panels'.
+        // The Updates panel's, and Settings' Runners and Connectors.
         "line.3.horizontal" => IconName::Menu,
         "arrow.up.forward.square" => IconName::SquareArrowOutUpRight,
         "arrow.up.forward" => IconName::ArrowUpRight,
@@ -236,6 +242,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "bolt.horizontal" | "bolt.horizontal.circle" => IconName::Zap,
         "lock" => IconName::Lock,
         "lock.open" => return Some(Icon::default().data(LOCK_OPEN)),
+        "envelope" => return Some(Icon::default().data(ENVELOPE)),
         "cpu" => IconName::Cpu,
         // The trust chip over the composer, and the origin badges' marks.
         "lock.shield" | "lock.shield.fill" => IconName::ShieldLock,
@@ -315,6 +322,9 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "task.decision" => return Some(Icon::default().data(TASK_DECISION)),
         "task.progress" => return Some(Icon::default().data(TASK_PROGRESS)),
         "arrow.left" => IconName::ArrowLeft,
+        // The Live pages page, its panel and its list's filter (live_pages_list.rs).
+        "macwindow" => IconName::AppWindow,
+        "line.3.horizontal.decrease" => IconName::ListFilter,
         "scope" => IconName::Target,
         _ => return None,
     };

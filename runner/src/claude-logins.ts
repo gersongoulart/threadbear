@@ -9,7 +9,6 @@
 // only resolved to compare them.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isDirectory } from './fsutil.ts';
 import { ACP_AGENTS } from './adapters/acp/agents.ts';
 
 export type ClaudeLogin = { id: string; dir: string };
@@ -40,7 +39,7 @@ function isFullPath(dir: string): boolean {
 }
 
 // The folder itself, for comparing: links followed where it exists.
-export function sameFolderKey(dir: string): string {
+function sameFolderKey(dir: string): string {
   try {
     // The native one: Node's own collapses `..` before following links, so
     // `<link to ~/x>/..` would compare as the link's folder, not home.
@@ -115,6 +114,7 @@ export function claudeLoginsToAdd(
   logins: readonly ClaudeLogin[],
   taken: { ids: Iterable<string>; dirs: Iterable<string> },
   forbidden: { never?: readonly string[]; notIn?: readonly string[] } = {},
+  onScanError?: () => void,
 ): ClaudeLogin[] {
   const ids = new Set(taken.ids);
   const dirs = new Set([...taken.dirs].map(sameFolderKey));
@@ -122,7 +122,14 @@ export function claudeLoginsToAdd(
   const notIn = new Set((forbidden.notIn ?? []).map(sameFolderKey));
   const out: ClaudeLogin[] = [];
   for (const login of logins) {
-    if (!isDirectory(login.dir)) continue;
+    let dirOk = false;
+    try {
+      dirOk = fs.statSync(login.dir).isDirectory();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') onScanError?.();
+    }
+    if (!dirOk) continue;
     const key = sameFolderKey(login.dir);
     const clash = ids.has(login.id)
       ? 'another login has that id'

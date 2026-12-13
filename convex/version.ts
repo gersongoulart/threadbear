@@ -568,9 +568,75 @@
 //    them in its own tasks.json before 122.
 // 123: a hosted page's rows read in pages (`cursor`), and its owner's table
 //    list carries each table's row count, for the app's Data view.
+// 124: phone:projectTasks and phone:setTaskState, a project's tasks for the
+//    iPhone's project sheet and the website (tick off or open again).
+// 125: sync:artifactDataWatch, which a runner follows while a page's Data view
+//    is open, so new rows show up without a Refresh.
+// 126: phone:createTask adds a task or question to a project from the website
+//    or the phone.
+// 127: sync:saveSchedule takes `mustExist` (updates refuse to resurrect a
+//    deleted schedule) and preserves run state unless timing changed;
+//    sync:scheduleRan takes `expectAt` so a paused one-off still records
+//    `finishedAt`; moves:move looks up an unlisted move by id (and owner).
+// 128: sync:threadsOf, messageHeads, sharedThreads and prune take an optional
+//    `cursor` and go a page at a time (`{ page, cursor, done }`; prune
+//    `{ removed, cursor, done }`), as a runner key's whole lists can be more
+//    than one call may read (Daybreak 230); without it, the old answers,
+//    bounded for a runner key. A runner key's project tasks are capped in rows
+//    and bytes, a task past them answered `full` by putProjectTasks (231).
+// 129: visitor access requests on private hosted HTML pages
+//    (`artifactAccessRequests` table, `/a/<slug>/access-request`,
+//    `/a/<slug>/access-status`, sync:artifactAccessRequests,
+//    sync:resolveArtifactAccessRequest, phone:artifactAccessRequests,
+//    phone:resolveArtifactAccessRequest).
+// 130: usagePools entries carry optional `folderKept: true` when a pool is
+//    tied to specific folders, so phones skip them as defaults and don't
+//    remember them in synced `lastPicker.poolId`.
+// 131: design reviews on another runner from the desktop app: relay:queueCommand
+//    accepts `designReviews` and `respondReview`, and relay:reviewImages reads
+//    the stills, clips, sounds and HTML files that runner uploaded for a review.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
 // 124 in this fork: owner-key relay calls check and create conversation
 //    forks on the owning runner, with an optional inclusive throughTurnId.
-export const API_VERSION = 124;
+// (Mike's 134 below includes it: a backend at or above 124 serves those calls.)
+// Note: since 7 Dec 2026 (Daybreak 240, 241), with no bump as no client asks
+// for anything new: phone:cancel refuses another token's send, and
+// phone:registerDevice, setNotifications and setViewing another token's phone
+// (registerDevice moves one with its pushKey).
+// 131: optional Linear-style task metadata on projectTasks (`list`, `priority`,
+//    `kind`, `links`). Runners strip these fields when writing to backends
+//    before 131 and preserve them locally across snapshots.
+// 132: runner screens (experiment runnerScreens, runner/src/screen.ts):
+//    sync:heartbeat takes an optional `screen` ({ state, needs?, message?,
+//    host? }, checked and cut to fit, never refused), kept on the runners row
+//    and returned by sync:runnersList and sync:otherRunnersList;
+//    relay:queueCommand's `call` takes `screen.set` ({ on }) and
+//    `screen.token` ({ key }, a raw X25519 public key in base64).
+// 133: the heartbeat's `screen` takes `port` (1 to 65535, else left out),
+//    the port the screen is served on, so the main Mac opens it only there.
+// 134: relay:queueCommand's `send` takes `by: "agent"` (an agent on the main
+//    Mac sent it, not Mike), with its `ceiling` (a permission mode) and
+//    `outside` (the source its sender is held back by, 40 characters), and
+//    then keeps no `answers`. A backend before it dropped all three and that
+//    runner took the words as Mike's, so a runner refuses to send an agent's
+//    message through one.
+// 135: relay:queueCommand's `create` keeps `outside`, and relay:fileRequest's
+//    request takes it (runnerRequests.outside, read back by
+//    relay:runnerRequest): the source the asking thread is held back by, 40
+//    characters. A thread a held-back one starts on another runner starts
+//    held back too. A backend before it dropped the one and refused the
+//    other, so a runner refuses to start one through it.
+// 136: relay:queueCommand's `create` takes `by: "agent"` with `starter` (the
+//    main Mac's thread that asked for it), so that runner records the new
+//    thread as started by a thread, not Mike. A backend before it dropped
+//    them and that runner took the thread as Mike's own, so a runner
+//    refuses an agent's create through one. `by: "agent"` with no `starter`
+//    is refused.
+// 137: sync:artifactsList (owner key only): every hosted HTML page's link,
+//    title, visibility, whether it has tables, size, when it last changed
+//    and the hash of its file's path, for the runner's Live pages list
+//    (artifacts.list). A backend before it has no such function, so a
+//    runner lists only the pages it has seen opened itself.
+export const API_VERSION = 137;

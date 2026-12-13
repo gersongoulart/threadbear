@@ -2,9 +2,9 @@
 // shape on both apps), for the highlights, previews, patches and folder steps.
 import type { Dump } from './driver.ts';
 
-export type PaneRow = { title: string; lead?: string | null; trailing?: string | null; note?: string | null; detail?: string | null; symbol?: string | null; ticked?: boolean | null; tone?: string | null; /** A list row's drawn symbol: its own icon, else its tone's shape. */ mark?: string | null; /** Its tone's shape beside the title, for a row with its own icon. */ toneMark?: string | null; /** A list row's switch (`toggle`); `pending` while a press is on its way. */ switch?: { id: string; on: boolean; symbol: string; pending: boolean } | null };
-export type PaneBriefQuestion = { id: string; title: string; note?: string | null; tag: string; urgent: boolean; kind: string };
-export type PaneBriefThread = { id: string; title: string; running: boolean; tag: string };
+type PaneRow = { title: string; lead?: string | null; trailing?: string | null; note?: string | null; detail?: string | null; symbol?: string | null; ticked?: boolean | null; tone?: string | null; /** A list row's drawn symbol: its own icon, else its tone's shape. */ mark?: string | null; /** Its tone's shape beside the title, for a row with its own icon. */ toneMark?: string | null; /** A list row's switch (`toggle`); `pending` while a press is on its way. */ switch?: { id: string; on: boolean; symbol: string; pending: boolean } | null };
+type PaneBriefQuestion = { id: string; title: string; note?: string | null; tag: string; urgent: boolean; kind: string };
+type PaneBriefThread = { id: string; title: string; running: boolean; tag: string };
 export type PaneSection = {
   key: string;
   title: string;
@@ -13,6 +13,8 @@ export type PaneSection = {
   rows: PaneRow[];
   hasCoordinator?: boolean;
   coordinatorOpenTasks?: number;
+  /** The project's own open tasks (projectTasks experiment), when on. */
+  projectTasksOpen?: number | null;
   state?: string | null;
   stateUpdated?: string | null;
   collapsedSummary?: string | null;
@@ -52,7 +54,6 @@ export const previewLine = (d: Dump): string | undefined => (d as WithPane).pane
 // The preview line without " (editing)": code and plain text open with their
 // own text up to type in, which is still that file showing.
 export const previewShown = (d: Dump): string | undefined => previewLine(d)?.replace(/ \(editing\)$/, '');
-export const paneItems = (d: Dump) => (d as WithPane).panels?.items ?? [];
 export const highlightsFetching = (d: Dump): boolean => (d as WithPane).panels?.fetchingHighlights ?? false;
 export const sections = (d: Dump): PaneSection[] => pane(d)?.sections ?? [];
 export const section = (d: Dump, title: string) => sections(d).find((s) => s.title === title);

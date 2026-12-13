@@ -1,12 +1,11 @@
 // The Usage panel and the activity bar's honey pot (features/usage.feature).
-// Both apps' dumps say what each part of the panel draws, under `usage`
-// (app/README.md, the `usage` command).
+// The app's dump says what each part of the panel draws, under `usage`.
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-type Login = { name: string; reset?: { line: string; button?: string; tip: string; expiring: boolean; busy: boolean } | null; open?: boolean; provider?: string | null; status?: string | null; logo?: string; line?: string | null; ring?: number | null; why?: string | null; spend?: { badge: string; line: string; weekTotal: string; breakdown: { provider: string; model?: string | null; summary: string }[] } | null; signInEnds?: string | null; yearToken?: string | null; tokenButton?: boolean; findWork?: boolean; findingWork?: boolean; meters: { title: string; left: string; verdict?: string | null }[]; more: string[] };
+type Login = { name: string; reset?: { line: string; button?: string; tip: string; expiring: boolean; busy: boolean } | null; open?: boolean; provider?: string | null; status?: string | null; logo?: string; line?: string | null; lineTip?: string | null; ring?: number | null; why?: string | null; spend?: { badge: string; line: string; weekTotal: string; breakdown: { provider: string; model?: string | null; summary: string }[] } | null; signInEnds?: string | null; yearToken?: string | null; tokenButton?: boolean; findWork?: boolean; findingWork?: boolean; meters: { title: string; left: string; verdict?: string | null }[]; more: string[] };
 type Usage = {
   shown: boolean;
   pools?: { id: string; backup?: Record<string, boolean> }[];
@@ -15,6 +14,7 @@ type Usage = {
   chart?: { title: string; range: string; key: string[]; empty?: string | null } | null;
   cards: { title: string; today?: string | null; logins: Login[] }[];
   settings?: { switch: string; on: boolean } | null;
+  menu?: { title: string; on: boolean }[];
 };
 
 const usage = (d: Dump) => (d as unknown as { usage?: Usage }).usage;
@@ -28,6 +28,17 @@ When('I scroll to settings in Usage', async function (this: ThreadbearWorld) {
   await this.until('Usage has loaded its spend chart', (d) => Boolean(usage(d)?.chart?.title));
   await this.app.do({ cmd: 'usage', scrollToSettings: true });
   await this.app.dump();
+});
+
+// The menu on the panel's header: the dump's `usage.menu` says what each
+// line is set to, and a line is chosen by a real click on it while it's open.
+Then("Usage's settings menu has {string} {word}", async function (this: ThreadbearWorld, title: string, state: string) {
+  assert.ok(state === 'ticked' || state === 'unticked', `ticked or unticked, not ${state}`);
+  await this.until(`"${title}" ${state} in Usage's settings menu`, (d) => usage(d)?.menu?.find((l) => l.title === title)?.on === (state === 'ticked'));
+});
+
+When("I choose {string} in Usage's settings menu", async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', title });
 });
 
 When('I click the honey pot in the activity bar', async function (this: ThreadbearWorld) {
@@ -51,8 +62,10 @@ Then('the Usage chart is {string}', async function (this: ThreadbearWorld, title
   await this.until(`the Usage chart "${title}"`, (d) => usage(d)?.chart?.title === title);
 });
 
-When('I show the last 7 days on the Usage chart', async function (this: ThreadbearWorld) {
-  await this.app.do({ cmd: 'usage', range: 'week' });
+When('I show the last {int} days on the Usage chart', async function (this: ThreadbearWorld, days: number) {
+  const range = ({ 7: 'week', 30: 'month', 90: 'quarter' } as Record<number, string>)[days];
+  assert.ok(range, `the chart's menu has 7, 30 and 90 days, not ${days}`);
+  await this.app.do({ cmd: 'usage', range });
 });
 
 Then("the Usage chart's key names {string}", async function (this: ThreadbearWorld, names: string) {
@@ -90,6 +103,15 @@ Then('in the {string} card, {string} has the {string} logo and no ring', async f
 
 Then("in the {string} card, {string}'s line starts {string}", async function (this: ThreadbearWorld, card: string, name: string, start: string) {
   await this.until(`${name}'s line in ${card} starting "${start}"`, (d) => Boolean(login(d, card, name)?.line?.startsWith(start)));
+});
+
+Then("in the {string} card, {string}'s line matches {string}", async function (this: ThreadbearWorld, card: string, name: string, pattern: string) {
+  const re = new RegExp(pattern);
+  await this.until(`${name}'s line in ${card} matching /${pattern}/`, (d) => re.test(login(d, card, name)?.line ?? ''));
+});
+
+Then("in the {string} card, {string}'s line tooltip contains {string}", async function (this: ThreadbearWorld, card: string, name: string, part: string) {
+  await this.until(`${name}'s line tooltip in ${card} containing "${part}"`, (d) => Boolean(login(d, card, name)?.lineTip?.includes(part)));
 });
 
 Then('in the {string} card, {string} says why: {string}', async function (this: ThreadbearWorld, card: string, name: string, why: string) {
@@ -318,15 +340,6 @@ When('I press the backup checkbox for Grok in Main', async function (this: Threa
 
 Then('Grok in Main is a {word} login', async function (this: ThreadbearWorld, role: string) {
   await this.until(`Grok is ${role}`, (d) => usage(d)?.pools?.find((p) => p.id === 'main')?.backup?.['grok-main'] === (role === 'backup'));
-});
-
-When('an OpenCode login with API spend is added', async function (this: ThreadbearWorld) {
-  const { accounts } = answer(await this.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: object[] };
-  await this.app.do({
-    cmd: 'mock',
-    method: 'accounts',
-    params: { accounts: [...accounts, { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '~/.config/opencode', models: [{ id: 'google/gemini-4-neon', model: 'google/gemini-4-neon', title: 'google/gemini-4-neon' }] }] },
-  });
 });
 
 Then('in the {string} card, {string} shows spend badge {string} and line {string}', async function (this: ThreadbearWorld, card: string, name: string, badge: string, line: string) {

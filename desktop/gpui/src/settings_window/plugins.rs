@@ -1,4 +1,4 @@
-// Settings › Plugins (agentPlugins experiment): load local agent-plugins.org
+// Settings › Plugins: load local agent-plugins.org
 // v1.0.0 folders, approve their MCP servers, toggle them on or off, and
 // inspect their skills, MCP servers and validation diagnostics.
 use super::{plain_note, row_with, section, SettingsWindow};
@@ -21,7 +21,7 @@ use threadbear_core::new_thread::abbreviate_home;
 /// Plugins tab state while the Settings window is open.
 #[derive(Default)]
 pub(crate) struct PluginsDraft {
-    snapshot: Option<PluginsSnapshot>,
+    pub(super) snapshot: Option<PluginsSnapshot>,
     loaded: bool,
     unsupported: bool,
     error: Option<String>,
@@ -50,9 +50,12 @@ impl SettingsWindow {
                 || !self.plugins.was_connected
                 || app_rev != self.plugins.seen_rev)
         {
+            // A reload because the runner published a change keeps any error
+            // on show ("changed since it was shown" publishes as it refuses).
+            let fresh = !self.plugins.asked || !self.plugins.was_connected;
             self.plugins.asked = true;
             self.plugins.seen_rev = app_rev;
-            self.load_plugins(true, cx);
+            self.load_plugins(fresh, cx);
         }
         self.plugins.was_connected = connected;
     }
@@ -211,7 +214,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn trust_plugin(&mut self, id: String, cx: &mut Context<Self>) {
+    fn trust_plugin(&mut self, id: String, digest: Option<String>, cx: &mut Context<Self>) {
         if self.plugins.busy_ids.contains(&id) {
             return;
         }
@@ -220,7 +223,11 @@ impl SettingsWindow {
         cx.notify();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = call(client, "plugins.trust", json!({ "id": id, "enable": true })).await;
+            let mut params = json!({ "id": id, "enable": true });
+            if let Some(digest) = digest {
+                params["digest"] = json!(digest);
+            }
+            let res = call(client, "plugins.trust", params).await;
             this.update(cx, |this, cx| {
                 this.plugins.busy_ids.remove(&id);
                 match res {
@@ -373,6 +380,7 @@ impl SettingsWindow {
                 .into_any_element()
         } else if plugin.valid && plugin.trust_state.needs_trust() {
             let trust_id = id.clone();
+            let trust_digest = plugin.digest.clone();
             PushButton::new(
                 SharedString::from(format!("plugin-trust-{id}")),
                 if plugin.trust_state == TrustState::Changed {
@@ -384,7 +392,8 @@ impl SettingsWindow {
             )
             .render(cx, move |_, _, cx| {
                 let trust_id = trust_id.clone();
-                me.update(cx, |this, cx| this.trust_plugin(trust_id, cx))
+                let trust_digest = trust_digest.clone();
+                me.update(cx, |this, cx| this.trust_plugin(trust_id, trust_digest, cx))
                     .ok();
             })
         } else if plugin.valid {
@@ -531,7 +540,7 @@ impl SettingsWindow {
         sections.push(section(
             "settings-plugins",
             "Agent plugins",
-            "Load portable agent-plugins.org v1.0.0 folders across Claude Code, Codex and OpenCode. Skills link into each harness; MCP servers stay off until you trust them.",
+            "Load portable agent-plugins.org v1.0.0 folders across Claude Code, Codex and OpenCode. Skills and MCP servers stay off until you trust them, and again after the folder changes.",
             "explain how Agent Plugins work or help debug a plugin manifest.",
             rows,
             cx,

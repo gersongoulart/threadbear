@@ -183,8 +183,8 @@ test('the GPUI app restarting is told apart from the Swift app', () => {
   assert.equal(said(h, thread.id).message, undefined);
   watcher.appHello(D2, 'desktop');
   const evs = h.events(thread.id);
-  assert.equal(evs.findLast((e) => e.type === 'system.note')?.text, 'Threadbear GPUI app restarted: dddd111 to dddd222');
-  assert.match(String(evs.findLast((e) => e.type === 'user.message' && e.origin === 'runner')?.text), /The Threadbear GPUI app has restarted onto dddd222/);
+  assert.equal(evs.findLast((e) => e.type === 'system.note')?.text, 'Threadbear app restarted: dddd111 to dddd222');
+  assert.match(String(evs.findLast((e) => e.type === 'user.message' && e.origin === 'runner')?.text), /The Threadbear app has restarted onto dddd222/);
   assert.equal(watcher.isWatching(thread.id), false);
 });
 
@@ -204,7 +204,7 @@ test('with no build known at all, either app coming back counts', () => {
   const { h, watcher, thread } = setUp();
   watcher.watch(thread.id);
   watcher.appHello(D1, 'desktop');
-  assert.match(String(h.events(thread.id).findLast((e) => e.type === 'user.message' && e.origin === 'runner')?.text), /GPUI app has restarted onto dddd111/);
+  assert.match(String(h.events(thread.id).findLast((e) => e.type === 'user.message' && e.origin === 'runner')?.text), /Threadbear app has restarted onto dddd111/);
 });
 
 // With both apps connected, what the wait says it's waiting to change from
@@ -213,10 +213,10 @@ test('the wait names each running app with its build', () => {
   const { watcher, thread } = setUp();
   watcher.appHello(A, 'mac');
   watcher.appHello(B, 'desktop');
-  assert.equal(watcher.watch(thread.id).running, 'the GPUI app on bbbb222, the Swift app on aaaa111');
+  assert.equal(watcher.watch(thread.id).running, 'the desktop app on bbbb222, the Swift app on aaaa111');
   const { watcher: w2, thread: t2 } = setUp();
   w2.appHello(B, 'desktop');
-  assert.equal(w2.watch(t2.id).running, 'the GPUI app on bbbb222');
+  assert.equal(w2.watch(t2.id).running, 'the desktop app on bbbb222');
   const { watcher: w3, thread: t3 } = setUp();
   assert.equal(w3.watch(t3.id).running, undefined);
 });
@@ -415,7 +415,7 @@ test('a build due after a handover is dropped when the app rolls back', () => {
   assert.ok(watcher.isWatching(thread.id));
 });
 
-test('the Swift app\'s tree is its app and dock folders\' trees', async () => {
+test('a tree joins its folders\' trees with +', async () => {
   const { execFileSync } = await import('node:child_process');
   const fs = await import('node:fs');
   const { realGit } = await import('../../src/app-restarts.ts');
@@ -423,15 +423,16 @@ test('the Swift app\'s tree is its app and dock folders\' trees', async () => {
   const repo = h.runner.get(thread.id).cwd;
   const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8' }).trim();
   git('init', '-q', '-b', 'main');
-  for (const d of ['app', 'dock']) {
+  for (const d of ['desktop', 'shared']) {
     fs.mkdirSync(`${repo}/${d}`, { recursive: true });
     fs.writeFileSync(`${repo}/${d}/f`, d);
   }
   git('add', '.');
   git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x');
-  // As app/build-app.sh makes it.
-  const expected = git('rev-parse', 'HEAD:app', 'HEAD:dock').split('\n').join('+');
-  assert.equal(realGit.tree!(repo, git('rev-parse', 'HEAD'), ['app', 'dock']), expected);
+  const head = git('rev-parse', 'HEAD');
+  // As desktop/scripts/make-bundle.sh makes it.
+  assert.equal(realGit.tree!(repo, head, ['desktop']), git('rev-parse', 'HEAD:desktop'));
+  assert.equal(realGit.tree!(repo, head, ['desktop', 'shared']), git('rev-parse', 'HEAD:desktop', 'HEAD:shared').split('\n').join('+'));
 });
 
 test('a done turn waiting on the app restart hibernates until it comes, then wakes', () => {
@@ -560,4 +561,41 @@ test('a wait with no commit to look for is still listed', () => {
   });
   watcher.watch(thread.id);
   assert.deepEqual(watcher.waitingFor(thread.id), {});
+});
+
+test('a thread hibernating for a timed snooze only gets a note and stays asleep', () => {
+  const { h, watcher, thread } = setUp();
+  h.adapter.last.result('completed');
+  watcher.appHello(A);
+  watcher.watch(thread.id);
+  const tomorrow = new Date(h.clock.now() + 20 * 60 * 60_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: tomorrow });
+  watcher.appHello(B);
+  assert.equal(said(h, thread.id).message, undefined, 'does not wake early');
+  assert.match(String(said(h, thread.id).note), /this thread is hibernating/);
+  assert.equal(h.runner.get(thread.id).snoozedUntil, tomorrow, 'keeps its timed snooze');
+});
+
+test('a thread hibernating for the app restart itself still wakes when the app comes back', () => {
+  const { h, watcher, thread } = setUp();
+  h.adapter.last.result('completed');
+  h.runner.awaitingAppRestart = (id) => watcher.isWatching(id);
+  watcher.appHello(A);
+  watcher.watch(thread.id);
+  const until = new Date(h.clock.now() + 24 * 60 * 60_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: until }, { thenPark: [{ kind: 'forApp' }] });
+  watcher.appHello(B);
+  assert.match(String(said(h, thread.id).message), /restarted onto bbbb222/);
+  assert.equal(h.runner.get(thread.id).snoozedUntil, undefined, 'woken for the app restart');
+});
+
+test('a thread with an agent backstop snooze alongside wait_for_app_restart still wakes on app restart', () => {
+  const { h, watcher, thread } = setUp();
+  h.adapter.last.result('completed');
+  watcher.appHello(A);
+  watcher.watch(thread.id);
+  const later = new Date(h.clock.now() + 2 * 60 * 60_000).toISOString();
+  h.runner.update({ threadId: thread.id, snoozedUntil: later, byAgent: true });
+  watcher.appHello(B);
+  assert.match(String(said(h, thread.id).message), /restarted onto bbbb222/);
 });

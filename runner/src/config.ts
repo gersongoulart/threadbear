@@ -11,7 +11,6 @@ import type { MailWatchSettings } from './mail-watch.ts';
 import type { ArchiveSettings } from './agent-archive.ts';
 import { credentialUrlProblem, websiteUrl } from './secure-url.ts';
 import { reviewerLists, type LabReviewer } from './lab-reviewers.ts';
-import { findGatewayClient } from './notion-tasks.ts';
 import { dataDirFor, exeName, logFileFor, onPath } from './platform.ts';
 import { PROVIDER_INFO } from './providers.ts';
 import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type PermissionMode, type Provider } from './protocol.ts';
@@ -24,7 +23,7 @@ export const RUNNER_VERSION = RELEASE.version;
 // goes in their runner.json's defaults.cwd.
 export const DEFAULT_CWD = '~';
 export const DEFAULT_PORT = 8797;
-export const DEFAULT_MAX_LIVE = 6;
+const DEFAULT_MAX_LIVE = 6;
 
 // Notes shown with an account in the app's account menu (runner.json
 // accountNotes, e.g. { "claude-2": "Work only" }). None by
@@ -37,7 +36,7 @@ export const DEFAULT_ACCOUNT_NOTES: Record<string, string> = {};
 // person's folders would otherwise apply to anyone's second login. A runner.json `pools` list carries its own folders.
 export const DEFAULT_POOL_FOLDERS: Record<string, string[]> = {};
 
-export type CliUpdatesConfig = {
+type CliUpdatesConfig = {
   claude: CliPolicy;
   codex: CliPolicy;
   // The ACP agents: absent is off, as they have no version feed to notify from.
@@ -50,7 +49,7 @@ export type CliUpdatesConfig = {
   // Other CLIs' update commands, run daily (updates/extra.ts). None by default.
   extra?: ExtraUpdate[];
 };
-export const DEFAULT_CLI_UPDATES: CliUpdatesConfig = { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2, extra: [] };
+const DEFAULT_CLI_UPDATES: CliUpdatesConfig = { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2, extra: [] };
 
 // Everything that differs between the real install and a test lives here, so
 // tests can point THREADBEAR_HOME and THREADBEAR_PORT somewhere harmless and
@@ -186,14 +185,10 @@ export type Config = {
   // The silent on-device secret check (src/secret-check.ts): off unless asked.
   secretCheck?: boolean;
   // Mike's Connectors gateway's base URL (connectors.ts), for the app's
-  // Connectors panel. Unset means there's none to watch.
+  // Settings > Connectors. Unset means there's none to watch.
   connectorsUrl?: string;
-  // The same gateway's MCP endpoint and the command that prints its
-  // Authorization header, for reading projects' Notion boards
-  // (notion-tasks.ts). Only with connectorsUrl.
-  connectorsClient?: { mcpUrl: string; headersHelper: string };
   // Why a configured gateway URL isn't used (plain http off this Mac,
-  // secure-url.ts): the Connectors panel's off state and the log say it.
+  // secure-url.ts): Settings > Connectors' off state and the log say it.
   connectorsRefused?: string;
 };
 
@@ -268,6 +263,18 @@ export type RunnerJson = {
   // threads when you didn't need to read the reply (runner/inbox-guess.ts).
   // Off unless true.
   quietInbox?: boolean;
+  // outsideHold: false lets a thread an email reaches with nobody watching
+  // keep its own access: no Auto cap, no cards for sends (runner/outside.ts).
+  // On unless false. Mike's alone to change (rpc-gate.ts).
+  outsideHold?: boolean;
+  // prAutoFix: false stops the runner watching a pull request a thread opens
+  // as if its auto-fix wand had been clicked (runner/pr-watch.ts). On when
+  // absent.
+  prAutoFix?: boolean;
+  // Where that happens by itself beyond the gh login's own repos, and where
+  // it never does: owners ("acme"), repos ("acme/api") or "*".
+  prAutoFixAlso?: string[];
+  prAutoFixNever?: string[];
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
   // checkup: false stops that thread offering Mike a check-up (checkup.ts).
@@ -288,12 +295,18 @@ export type RunnerJson = {
   archivedMediaDays?: number;
   // Features still being tried out, each off unless it says (experiments.ts).
   experiments?: Record<string, boolean>;
+  // Runner screens (experiment runnerScreens, runner-screens.ts): a web
+  // address for a runner's screen, by its name or id, for Settings > Runners.
+  screens?: Record<string, string>;
+  // This Mac's own screen (experiment runnerScreens, screen.ts): the Runners
+  // panel's Screen switch, and the port it's served on (6901 if left out).
+  screen?: { on?: boolean; port?: number };
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
-  connectors?: { url?: string; enabled?: boolean; headersHelper?: string };
-  // The email watcher (experiment mailWatch, mail-watch.ts): the command
-  // that prints new emails, how often, when the pile comes, and the
-  // decisions it may act on.
+  connectors?: { url?: string; enabled?: boolean };
+  // The email watcher (mail-watch.ts): the command that prints new emails,
+  // whether it's enabled, how often, when the pile comes, and the decisions
+  // it may act on.
   mailWatch?: MailWatchSettings;
   // Agent Archive through Threadbear (agent-archive.ts): its repo and the machines its sync is pushed to.
   archive?: ArchiveSettings;
@@ -309,12 +322,12 @@ export type RunnerJson = {
 // What defaults.permissionMode may be. Not Plan first: that waits for Mike
 // to approve a plan, so a thread nobody's watching (a schedule, one from
 // the phone) would only sit there.
-export type DefaultMode = Exclude<PermissionMode, 'plan'>;
+type DefaultMode = Exclude<PermissionMode, 'plan'>;
 // See Config.labPanelLines.
-export const LAB_PANEL_LINES = 150;
+const LAB_PANEL_LINES = 150;
 
 
-export function defaultModeOf(v: unknown): DefaultMode | undefined {
+function defaultModeOf(v: unknown): DefaultMode | undefined {
   return v === 'full' || v === 'ask' || v === 'auto' ? v : undefined;
 }
 
@@ -364,7 +377,7 @@ export class RunnerJsonError extends Error {
 // "...secret..." is not valid JSON"), and this goes to the log, an RPC
 // error and, through a logged warning, Sentry. Only its generic part and a
 // line and column worked out here.
-export function jsonProblem(text: string, error: unknown): string {
+function jsonProblem(text: string, error: unknown): string {
   if (!text.trim()) return 'it is empty';
   const message = error instanceof Error ? error.message : '';
   const at = /^(.*?) in JSON at position (\d+)/.exec(message);
@@ -384,6 +397,37 @@ export function jsonProblem(text: string, error: unknown): string {
 // parsed again for each caller, so none can change another's copy (and a
 // structuredClone of a deeply nested file overflowed the stack).
 const lastGoodRunnerJson = new Map<string, string>();
+
+// A runner.json that's a link (to a dotfiles folder, say) is read through
+// it, so the file it leads to is the settings, and nothing kept a thread
+// below Full access from writing that file: only the data folder is denied
+// (Codex's review of the email hold, 11 Dec 2026). The runner's own
+// process (main.ts calls ownRunnerJson) therefore puts a plain copy of
+// what it read in the link's place, as any write of runner.json already
+// did (the rename in writeRunnerJson replaces the link), and from then on
+// the settings are the file in the data folder. Only for the data folder
+// it owns, once it holds that folder's lock (a second runner that finds it
+// taken changes nothing); `tb` and tests leave a link alone. `told`: called
+// for each link replaced.
+const ownedHomes = new Map<string, () => void>();
+export function ownRunnerJson(home: string, told: () => void = () => {}): void {
+  ownedHomes.set(home, told);
+}
+export function disownRunnerJson(home: string): void {
+  ownedHomes.delete(home);
+}
+
+function replaceLink(home: string, file: string, text: string): void {
+  const told = ownedHomes.get(home);
+  if (!told) return;
+  try {
+    if (!fs.lstatSync(file).isSymbolicLink()) return;
+    atomicWriteFileSync(file, text);
+  } catch {
+    return; // can't be written here: it stays a link, read as before
+  }
+  told();
+}
 
 // runner.json, or {} when there's none yet. Throws RunnerJsonError when it's
 // there but broken, so a caller that writes it back can't wipe it.
@@ -417,6 +461,7 @@ export function readRunnerJson(home: string): RunnerJson {
   }
   if (!json || typeof json !== 'object' || Array.isArray(json)) throw new RunnerJsonError(file, 'it holds JSON, but not an object in { }');
   lastGoodRunnerJson.set(home, text);
+  replaceLink(home, file, text);
   return json as RunnerJson;
 }
 
@@ -558,7 +603,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
 // then runner.json, then the main login's `connectors` MCP server. The
 // gateway's calls carry its token, so a URL that isn't https (or plain
 // http to this Mac) leaves it off rather than falling back on the next.
-function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsClient' | 'connectorsRefused'> {
+function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsRefused'> {
   const fromEnv = env.THREADBEAR_CONNECTORS_URL;
   const found = fromEnv !== undefined ? (fromEnv.trim() && fromEnv.trim() !== 'off' ? { url: fromEnv.trim(), from: 'THREADBEAR_CONNECTORS_URL' } : undefined) : gatewayUrlFrom(raw, claudeJson);
   if (!found) return {};
@@ -566,8 +611,7 @@ function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv,
   if (problem) return { connectorsRefused: `${found.from} ${problem}` };
   const url = gatewayBase(found.url);
   if (!url) return {};
-  const client = fromEnv !== undefined ? undefined : findGatewayClient(raw, claudeJson);
-  return { connectorsUrl: url, ...(client ? { connectorsClient: client } : {}) };
+  return { connectorsUrl: url };
 }
 
 // THREADBEAR_SYNC=off wins over runner.json; THREADBEAR_SYNC_URL points a
@@ -652,7 +696,7 @@ function cliUpdatesConfig(raw: Partial<CliUpdatesConfig> | undefined, envValue: 
   };
 }
 
-export const DEFAULT_SMALL_MODEL_POOL = 'claude';
+const DEFAULT_SMALL_MODEL_POOL = 'claude';
 
 // Small-job providers in Mike's chosen order (runner.json `models.providers`).
 // Lenient on disk: unknown or non-smallJobs entries are skipped, duplicates
@@ -677,7 +721,7 @@ export function smallJobProviderProblem(raw: unknown): string | undefined {
   return undefined;
 }
 
-export function modelSettingsFrom(json: RunnerJson): Config['models'] {
+function modelSettingsFrom(json: RunnerJson): Config['models'] {
   const folders = json.models?.privateFolders;
   const pool = json.models?.pool;
   const providers = parseSmallJobProviders(json.models?.providers);

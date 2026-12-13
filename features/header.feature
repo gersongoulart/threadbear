@@ -27,7 +27,7 @@ Feature: The thread's bar, banners and notes
   # Continue now on, with a menu of the logins outside the pool with room.
   # Since 24 Nov that's one Continue now, which opens the model picker on
   # the pool of the login with most room, its logins listed.
-  @banner.limit @swift-pending
+  @banner.limit
   Scenario: A pool thread out of room says so, offers to continue now on a login outside the pool, and carries on by itself
     When I open the thread "Draft the release notes for 0.4"
     Then the limit line starts "Every login in Weekends is out of room."
@@ -35,7 +35,7 @@ Feature: The thread's bar, banners and notes
     And the limit box carries on by itself
     And the model chip is marked "Limit reached"
 
-  @banner.limit @swift-pending
+  @banner.limit
   Scenario: Continue now opens the model picker on the logins with room, and a pick there carries on
     When I open the thread "Draft the release notes for 0.4"
     And I click the limit box's Continue now
@@ -87,12 +87,47 @@ Feature: The thread's bar, banners and notes
 
   # The Swift app's is an NSPopover, which closes on Escape by itself; its
   # script can't press a key into one.
-  @header.share @swift-pending
+  @header.share
   Scenario: Escape closes the share popover
     When I open the thread "Morning brief"
     And I click the share button
     Then the share popover is open
     When I press Escape
+    Then the share popover is closed
+
+  # The popover opens under the share button, clear of the bar, so a click on
+  # the ... button beside it reaches it: drawn over the bar, it took that click
+  # and nothing happened (the fuzzing run, 10 Dec 2026).
+  @header.share @header.more
+  Scenario: The ... button opens its menu with the share popover up
+    When I open the thread "Compare account picker designs"
+    And I click the share button
+    Then the share popover is open
+    When I click "Anyone with the link" in the share popover
+    And I click the ... button
+    Then the share popover is closed
+    And exactly one context menu offers "Copy thread id"
+
+  # Next Inbox Thread with the ... menu up left the menu over the next thread,
+  # the keyboard gone to its message box, so Escape no longer closed it (the
+  # bug hunt, 11 Dec 2026).
+  @header.more
+  Scenario: The ... menu closes when a key opens another thread
+    When I open the first thread in the Inbox
+    And I click the ... button
+    Then a right-click menu is open
+    When I press "down" with "cmd,opt"
+    Then the second thread in the Inbox is open
+    And no right-click menu is open
+
+  # The press that closes it mustn't also open it again: the popover's
+  # press-outside closed it and the button's click that followed reopened it.
+  @header.share
+  Scenario: The share button closes its own popover
+    When I open the thread "Morning brief"
+    And I click the share button
+    Then the share popover is open
+    When I click the share button
     Then the share popover is closed
 
   @banner.error
@@ -127,7 +162,7 @@ Feature: The thread's bar, banners and notes
     Then the open thread is "Morning brief"
     And the "Archived" section lists "Morning brief"
 
-  @toast.archived @swift-pending
+  @toast.archived
   Scenario: The Archived note's x puts it away, leaving the thread archived
     When I open the thread "Morning brief"
     And I archive the open thread
@@ -135,9 +170,27 @@ Feature: The thread's bar, banners and notes
     Then there's no Archived note
     And the "Archived" section lists "Morning brief"
 
+  @toast.archived
+  Scenario: Hibernating a thread shows the note too, and Undo wakes it
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    Then the Hibernated note names "Morning brief"
+    When I press Undo on the Archived note
+    Then there's no Archived note
+    And the "Inbox" section lists "Morning brief"
+    And the open thread is "Morning brief"
+
+  @toast.archived
+  Scenario: Clicking the Hibernated note opens the thread in the Hibernating section
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    And I click the Archived note
+    Then the open thread is "Morning brief"
+    And the "Hibernating" section lists "Morning brief"
+
   # ⌘Z outside a text box is bound on a Mac only: elsewhere it would be
   # Ctrl+Z, which a terminal panel needs for itself (window_menu.rs).
-  @toast.archived @swift-pending @linux-pending @windows-pending
+  @toast.archived @linux-pending @windows-pending
   Scenario: ⌘Z brings back the last thread archived, after its note has gone
     When I open the thread "Morning brief"
     And I archive the open thread
@@ -146,7 +199,7 @@ Feature: The thread's bar, banners and notes
     Then the "Inbox" section lists "Morning brief"
     And the open thread is "Morning brief"
 
-  @toast.archived @swift-pending @linux-pending @windows-pending
+  @toast.archived @linux-pending @windows-pending
   Scenario: ⌘Z brings archived threads back newest first
     When I open the thread "Morning brief"
     And I archive the open thread
@@ -158,7 +211,16 @@ Feature: The thread's bar, banners and notes
     When I press ⌘Z
     Then the "Inbox" section lists "Morning brief"
 
-  @toast.archived @swift-pending
+  @toast.archived @linux-pending @windows-pending
+  Scenario: ⌘Z wakes the last thread hibernated, after its note has gone
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    And I dismiss the Archived note
+    And I press ⌘Z
+    Then the "Inbox" section lists "Morning brief"
+    And the open thread is "Morning brief"
+
+  @toast.archived
   Scenario: ⌘Z in a message box with words in it is for the words
     When I open the thread "Morning brief"
     And I archive the open thread
@@ -181,7 +243,7 @@ Feature: The thread's bar, banners and notes
   # The mock refuses a message saying "mock refusal" as Claude's safeguards
   # do. The offer sits just above the box (RefusalOffer in ComposerView), not
   # over the transcript at the top; the Swift dump has no "offerAbove".
-  @banner.refusal @swift-pending
+  @banner.refusal
   Scenario: A refused message offers to carry on with Codex just above the box
     When I open the thread "Morning brief"
     And I send "mock refusal please"

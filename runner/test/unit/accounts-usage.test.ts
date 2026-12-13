@@ -365,6 +365,10 @@ test('a rejected rate limit blocks the account, fails the turn as usageLimit, an
   const [byText] = normalizer().handle({ type: 'result', subtype: 'success', is_error: true, result: 'Claude AI usage limit reached|1793002800', duration_ms: 5 });
   assert.equal((byText as any).result.errorKind, 'usageLimit');
 
+  const [spend] = normalizer().handle({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your individual spend limit", duration_ms: 5 });
+  assert.ok(spend?.kind === 'result');
+  assert.equal(spend.result.errorKind, 'usageLimit');
+
   const s = setup({ now: GENERATED + 1000 });
   const store = s.make();
   store.start();
@@ -390,6 +394,91 @@ test('a rejected rate limit blocks the account, fails the turn as usageLimit, an
   } finally {
     store.stop();
   }
+});
+
+// A rejection with no window it could read (a rateLimitType it doesn't know,
+// like "overage", or no utilization, which sdk.d.ts makes optional) was
+// stored blocked with no end, and a Claude login is never rechecked: blocked
+// for good (spec/notes/login-pools.md, F1). The event's own reset ends it.
+test('a rejection with no window it can read still ends at the reset the event names', () => {
+  const reset = Math.floor(GENERATED / 1000) + 600;
+  for (const info of [
+    { status: 'rejected', rateLimitType: 'overage', resetsAt: reset },
+    { status: 'rejected', rateLimitType: 'five_hour', resetsAt: reset },
+  ]) {
+    const [limits] = normalizer().handle({ type: 'rate_limit_event', rate_limit_info: info }) as Extract<AdapterOutput, { kind: 'limits' }>[];
+    assert.deepEqual(limits, { kind: 'limits', windows: [], blocked: true, blockedUntil: reset * 1000 }, info.rateLimitType);
+    const s = setup({ now: GENERATED + 1000 });
+    const store = s.make();
+    store.record('claude-3', limits);
+    assert.equal(store.usageFor(s.accounts.three)!.blocked, true, info.rateLimitType);
+    s.clock.advance(reset * 1000 - s.clock.now());
+    assert.equal(store.usageFor(s.accounts.three)!.blocked, undefined, `${info.rateLimitType}: over at its reset`);
+  }
+  // A window at its limit says when it ends; no reset at all says nothing.
+  assert.equal(rateLimitReading({ status: 'rejected', rateLimitType: 'five_hour', utilization: 1, resetsAt: reset })?.blockedUntil, undefined);
+  assert.deepEqual(rateLimitReading({ status: 'rejected', rateLimitType: 'overage' }), { windows: [], blocked: true });
+});
+
+// An older runner saved such a block with no end: after the update it still
+// ends, rather than holding the login out for good.
+test('a block saved with no end by an older runner ends 30 minutes after this one starts', () => {
+  const s = setup({ now: GENERATED + 1000 });
+  const old = s.make();
+  old.record('claude-3', { windows: [], blocked: true });
+  assert.equal(old.blockedUntil('claude-3'), undefined);
+  const store = s.make();
+  assert.equal(store.usageFor(s.accounts.three)!.blocked, true);
+  s.clock.advance(29 * 60_000);
+  assert.equal(store.usageFor(s.accounts.three)!.blocked, true);
+  s.clock.advance(2 * 60_000);
+  assert.equal(store.usageFor(s.accounts.three)?.blocked, undefined);
+  // That end was saved: a restart after it doesn't start another 30 minutes.
+  assert.equal(s.make().usageFor(s.accounts.three)?.blocked, undefined);
+});
+
+test("past the plan's limit on extra usage, the login isn't blocked and an unrelated failure isn't a usage limit", () => {
+  const n = normalizer();
+  const reset = Math.floor(GENERATED / 1000) + 600;
+  const info = {
+    status: 'rejected',
+    resetsAt: reset,
+    rateLimitType: 'five_hour',
+    overageStatus: 'allowed',
+    isUsingOverage: true,
+    unifiedWindows: {
+      five_hour: { utilization: 1, resetsAt: reset, status: 'rejected' },
+      seven_day: { utilization: 0.4, resetsAt: reset + 86_400, status: 'allowed' },
+    },
+  };
+  const [limits] = n.handle({ ...RATE_LIMIT_EVENT, rate_limit_info: info });
+  assert.ok(limits?.kind === 'limits');
+  assert.equal(limits.blocked, false);
+  assert.equal(limits.windows.find((w) => w.kind === 'five_hour')?.remainingPercent, 0);
+  const [res] = n.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom', duration_ms: 5 });
+  assert.ok(res?.kind === 'result');
+  assert.equal(res.result.errorKind, undefined);
+  // Once extra usage runs out too, or if overageStatus itself is rejected, it blocks again.
+  assert.equal(rateLimitReading({ ...info, overageStatus: 'rejected', isUsingOverage: false })?.blocked, true);
+  assert.equal(rateLimitReading({ ...info, overageStatus: 'rejected', isUsingOverage: true })?.blocked, true);
+  // Older CLIs without isUsingOverage fall back to overageStatus.
+  assert.equal(rateLimitReading({ ...info, isUsingOverage: undefined, overageStatus: 'allowed_warning' })?.blocked, false);
+  // ...except for a model-specific rejection (e.g. Fable), which still triggers usageLimit.
+  const n2 = normalizer();
+  const [fableLimits] = n2.handle({
+    ...RATE_LIMIT_EVENT,
+    rate_limit_info: {
+      status: 'rejected', rateLimitType: 'seven_day_overage_included', resetsAt: reset, overageStatus: 'allowed',
+      unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: reset + 86_400 } },
+    },
+  });
+  assert.ok(fableLimits?.kind === 'limits');
+  assert.deepEqual(fableLimits.windows.map((w) => [w.title, w.remainingPercent]), [['Weekly', 90], ['Weekly Fable', 0]]);
+  const [fableRes] = n2.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Could not run the model', duration_ms: 5 });
+  assert.ok(fableRes?.kind === 'result');
+  assert.equal(fableRes.result.errorKind, 'usageLimit');
+  // A refusal the CLI made itself carries isUsingOverage: false even while overage is allowed.
+  assert.equal(rateLimitReading({ ...info, isUsingOverage: false })?.blocked, true);
 });
 
 test("a rejected Fable window fails the turn without blocking the login's other models", () => {
@@ -603,10 +692,67 @@ test('live readings that move less than a point are not a change', () => {
   assert.deepEqual(changes.at(-1), ['claude-7']);
 });
 
+test("a spend limit's hold outlasts readings that say allowed or name a sooner end, and a restart", () => {
+  const { make, accounts, clock } = setup();
+  const store = make();
+  const id = accounts.three.id;
+  const MIN = 60_000;
+  const start = clock.now();
+  const week: UsageWindow = { kind: 'weekly', title: 'Weekly', remainingPercent: 100, resetsAt: new Date(start + 7 * 86400000).toISOString() };
+  store.record(id, { windows: [], blocked: true, blockedUntil: start + 60 * MIN, spendLimit: true });
+  // Another session's reading of the plan's windows: not the cap's.
+  store.record(id, { windows: [week], blocked: false });
+  assert.equal(store.blockedUntil(id), start + 60 * MIN);
+  assert.equal(store.spendLimitHeld(id), true);
+  // A rejection naming ten minutes, or a 5-hour window out for ten.
+  store.record(id, { windows: [], blocked: true, blockedUntil: start + 10 * MIN });
+  store.record(id, { windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: new Date(start + 10 * MIN).toISOString() }], blocked: true });
+  assert.equal(store.blockedUntil(id), start + 60 * MIN);
+  // The runner restarted: the store it reads back says the same.
+  const again = make();
+  again.record(id, { windows: [week], blocked: false });
+  assert.equal(again.blockedUntil(id), start + 60 * MIN);
+  assert.equal(again.usageFor(accounts.three)?.notice, 'Individual spend limit reached');
+  // Its own end is what ends it, and the next reading is taken as it is.
+  clock.advance(61 * MIN);
+  assert.equal(again.spendLimitHeld(id), false);
+  assert.equal(again.usageFor(accounts.three)?.blocked, undefined);
+  // An ordinary block is still lifted by a reading that says allowed.
+  again.record(id, { windows: [], blocked: true, blockedUntil: clock.now() + 60 * MIN });
+  again.record(id, { windows: [week], blocked: false });
+  assert.equal(again.blockedUntil(id), undefined);
+  assert.equal(again.usageFor(accounts.three)?.notice, undefined);
+});
+
+test("another machine's spend-limit block shows as one here, not as a window's reset", () => {
+  const { make, accounts, clock } = setup();
+  const store = make();
+  const three = { ...accounts.three, email: 'three@example.com' };
+  const week: UsageWindow = { kind: 'weekly', title: 'Weekly', remainingPercent: 100, resetsAt: new Date(clock.now() + 7 * 86400000).toISOString() };
+  const shared = (notice?: string) => store.setShared([{ runnerId: 'bruce', provider: 'claude', email: 'three@example.com', byOwnerKey: true, usage: { windows: [week], readAt: new Date(clock.now()).toISOString(), source: 'live', blocked: true, ...(notice ? { notice } : {}) } }]);
+  shared('Individual spend limit reached · Token Stats is signed out');
+  const u = store.usageFor(three);
+  assert.equal(u?.blocked, true);
+  assert.equal(u?.notice, 'Individual spend limit reached');
+  assert.equal(usageLine(u, clock.now()), 'limit reached');
+  // An ordinary block from there still names the window's reset.
+  shared();
+  assert.equal(store.usageFor(three)?.notice, undefined);
+  // And once that machine's block has aged out here, the notice goes too.
+  shared('Individual spend limit reached');
+  clock.advance(31 * 60_000);
+  assert.equal(store.usageFor(three)?.notice, undefined);
+});
+
 test('usageLine', () => {
   const now = new Date(2026, 9, 27, 9, 0).getTime(); // a Tuesday, local time
   const at = (d: number, h: number, m = 0) => new Date(2026, 9, d, h, m).toISOString();
   const u = (windows: UsageWindow[], extra: Partial<AccountUsage> = {}): AccountUsage => ({ windows, readAt: new Date(now).toISOString(), source: 'tokenStats', ...extra });
+  // Refused before the reading caught up: the tighter window's reset still
+  // shows. Under a spend limit it doesn't, as no window measures that cap.
+  const room: UsageWindow[] = [{ kind: 'five_hour', title: '5-hour', remainingPercent: 3, resetsAt: at(27, 15, 40) }, { kind: 'weekly', title: 'Weekly', remainingPercent: 78, resetsAt: at(29, 13) }];
+  assert.equal(usageLine(u(room, { blocked: true }), now), 'limit reached, resets 3:40 pm');
+  assert.equal(usageLine(u(room, { blocked: true, notice: 'Individual spend limit reached' }), now), 'limit reached');
   assert.equal(
     usageLine(u([{ kind: 'five_hour', title: '5-hour', remainingPercent: 89.4, resetsAt: at(27, 15, 40) }, { kind: 'weekly', title: 'Weekly', remainingPercent: 78, resetsAt: at(29, 13) }, { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: 5 }]), now),
     '5-hour 89% left, weekly 78% left, resets Thu 1 pm',
@@ -799,4 +945,36 @@ test("registry: a login whose plan lapsed is planEnded, with no plan name or usa
   } finally {
     mock.timers.reset();
   }
+});
+
+test('UsageStore: full snapshots drop retired windows and timeless legacy windows expire', () => {
+  const s = setup();
+  const store = s.make();
+  const codex = s.acct('codex-1', '/nowhere-codex', 'codex');
+
+  // Full snapshot replaces older live windows that were dropped.
+  store.record('codex-1', {
+    windows: [
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 60 },
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 80 },
+    ],
+  });
+  assert.equal(store.usageFor(codex)?.windows.length, 2);
+  s.clock.advance(60_000);
+  store.record('codex-1', {
+    full: true,
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 55 }],
+  });
+  assert.deepEqual(store.usageFor(codex)?.windows.map((w) => w.kind), ['weekly']);
+
+  // Timeless window (no resetsAt) from an older non-full reading expires once a newer reading omits it past its window length.
+  store.record('codex-1', {
+    windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 90 }],
+  });
+  assert.equal(store.usageFor(codex)?.windows.length, 2);
+  s.clock.advance(6 * 3_600_000);
+  store.record('codex-1', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 50 }],
+  });
+  assert.deepEqual(store.usageFor(codex)?.windows.map((w) => w.kind), ['weekly']);
 });

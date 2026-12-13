@@ -204,6 +204,15 @@ async function confirmStart(s: Awaited<ReturnType<typeof setup>>, requestId: str
   return confirmation;
 }
 
+test('a runner request keeps what holds the asking thread back, for the main Mac to read', async () => {
+  const s = await setup();
+  await call(s.ctx, relay.fileRequest, { key: MINI_KEY, requestId: 'req-held1', threadId: 'B', target: 'main', request: { text: 'start one', outside: 'email' } });
+  assert.equal(s.rows('runnerRequests').find((r) => r.requestId === 'req-held1')!.outside, 'email');
+  assert.equal(((await call(s.ctx, relay.runnerRequest, { key: OWNER, requestId: 'req-held1' })) as { outside?: string }).outside, 'email');
+  assert.equal(await outcome(call(s.ctx, relay.fileRequest, { key: MINI_KEY, requestId: 'req-held2', threadId: 'B', target: 'main', request: { text: 'start one', outside: 'x'.repeat(41) } })), 'badArgs');
+  assert.equal(await outcome(call(s.ctx, relay.fileRequest, { key: MINI_KEY, requestId: 'req-held3', threadId: 'B', target: 'main', request: { text: 'start one', outside: '' } })), 'badArgs');
+});
+
 test("a runner request's claim: the same claim asked again is told yes, any other is refused, and a handed-back claim is spent", async () => {
   const s = await setup();
   await call(s.ctx, relay.fileRequest, { key: MINI_KEY, requestId: 'req-00001', threadId: 'B', target: 'main', request: { text: 'start one' } });
@@ -421,7 +430,7 @@ test("the Machines page's queries answer only one of this deployment's tokens", 
     assert.equal(await call(s.ctx, viewer.row, { token, table: 'commands', id }), null);
   }
   const overview = await call(s.ctx, viewer.overview, { token: TOKEN });
-  assert.deepEqual(overview.machines.map((m: { name: string }) => m.name), ['command', 'move', 'request', 'clear', 'box', 'cloudToken', 'relayInstall', 'boxTokenGrant']);
+  assert.deepEqual(overview.machines.map((m: { name: string }) => m.name), ['command', 'move', 'request', 'clear', 'box', 'cloudToken', 'relayInstall', 'boxTokenGrant', 'artifactAccessRequest']);
   assert.equal((await call(s.ctx, viewer.counts, { token: TOKEN, machine: 'command' })).counts.taken, 1);
   const row = await call(s.ctx, viewer.row, { token: TOKEN, table: 'commands', id });
   assert.equal(row.summary.states.command.kind, 'taken');

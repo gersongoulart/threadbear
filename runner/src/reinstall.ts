@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 
-export const DEFAULT_LABEL = 'com.mikerosoft.threadbear.runner';
+const DEFAULT_LABEL = 'com.mikerosoft.threadbear.runner';
 // launchAgentBehind's one reason about what's running rather than what's on
 // disk: only launchd starting the job again fixes it, so after staging it's
 // `staged`. Every other reason is about files, and still being behind on
@@ -53,9 +53,9 @@ export function stagedAppPath(app: string): string {
 // would pass any limit.
 export const RUNNING_LIMIT_MS = 30 * 60_000;
 // Right after it's started, launchd may not say it's running yet.
-export const START_GRACE_MS = 15_000;
+const START_GRACE_MS = 15_000;
 // How often a running one's result is looked for.
-export const POLL_MS = 5_000;
+const POLL_MS = 5_000;
 
 // runner.updates' `reinstall` (docs/protocol/updates.md, "Runner updates").
 export type ReinstallStatus = {
@@ -106,9 +106,9 @@ export type ReinstallDeps = {
   checkout?: string;
   clock: Clock;
   log: Logger;
-  // Why the LaunchAgent is behind main, and a key for what main has
-  // (updater.status()), or undefined when it isn't.
-  behind: () => { reason: string; key: string } | undefined;
+  // Why the LaunchAgent is behind main, a key for what main has, and the
+  // verified commit SHA to stage (updater.status()), or undefined when it isn't.
+  behind: () => { reason: string; key: string; commit?: string } | undefined;
   onChange?: () => void;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -235,7 +235,7 @@ ${env}
 // Starts the job with launchd (or systemd-run on Linux). A job by the same
 // label from an earlier reinstall is booted out first: it has exited, but
 // stays loaded.
-export function spawnJob(job: JobSpec, platform: NodeJS.Platform = process.platform): string | undefined {
+function spawnJob(job: JobSpec, platform: NodeJS.Platform = process.platform): string | undefined {
   const run = (cmd: string, args: string[]) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 20_000 });
   if (platform === 'linux') {
     const unit = `${job.label}.service`;
@@ -260,7 +260,7 @@ export function spawnJob(job: JobSpec, platform: NodeJS.Platform = process.platf
 
 // Whether the job is still going: launchd's `state = running` (or about to
 // be), systemd's active. Undefined when neither can be asked.
-export function jobAlive(label: string, platform: NodeJS.Platform = process.platform): boolean | undefined {
+function jobAlive(label: string, platform: NodeJS.Platform = process.platform): boolean | undefined {
   if (platform === 'darwin') {
     const r = spawnSync('launchctl', ['print', `gui/${process.getuid?.() ?? 501}/${label}`], { encoding: 'utf8', timeout: 5_000 });
     if (r.error) return undefined;
@@ -278,7 +278,7 @@ export function jobAlive(label: string, platform: NodeJS.Platform = process.plat
 }
 
 // The last lines of the log that say something, for a failure's reason.
-export function lastWords(logFile: string, lines = 3): string | undefined {
+function lastWords(logFile: string, lines = 3): string | undefined {
   let text = '';
   try {
     const fd = fs.openSync(logFile, 'r');
@@ -464,11 +464,11 @@ export class Reinstaller {
     const triedThis = s.key === behind.key && s.finished !== undefined;
     const due = s.requested || !triedThis;
     if (!due) return;
-    this.begin(behind.key);
+    this.begin(behind.key, behind.commit);
     this.timer = this.deps.clock.setTimeout(() => this.consider(), POLL_MS);
   }
 
-  private begin(key: string): void {
+  private begin(key: string, commit?: string): void {
     const { home, checkout, log } = this.deps;
     if (!checkout) return;
     const env = this.deps.env ?? process.env;
@@ -478,11 +478,19 @@ export class Reinstaller {
     const logFile = reinstallLogPath(home);
     fs.appendFileSync(logFile, `\n--- ${new Date(this.deps.clock.now()).toISOString()} staging the LaunchAgent\n`);
     // Start with code from this running release, never an import from the
-    // original checkout. The helper verifies and materializes main before
-    // the installer or any of its working-tree dependencies can execute.
+    // original checkout. The helper verifies and materializes the pinned
+    // commit before the installer or any of its dependencies can execute.
     const helper = fileURLToPath(new URL('./reinstall-source.ts', import.meta.url));
     const args = [helper, checkout, path.join(this.dir, 'source'), ...installArgs(checkout, home, env, platform).slice(1)];
-    const job: JobSpec = { label: `${jobLabel(env, platform)}.reinstall`, program: 'node', args, env: jobEnv(env, this.resultFile), logFile, resultFile: this.resultFile, dir: this.dir };
+    const job: JobSpec = {
+      label: `${jobLabel(env, platform)}.reinstall`,
+      program: 'node',
+      args,
+      env: { ...jobEnv(env, this.resultFile), ...(commit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? { THREADBEAR_REINSTALL_REF: commit } : {}) },
+      logFile,
+      resultFile: this.resultFile,
+      dir: this.dir,
+    };
     this.saved = { key, requested: this.saved.requested, startedAt: new Date(this.deps.clock.now()).toISOString(), label: job.label };
     this.aliveCache = undefined;
     const err = (this.deps.spawnJob ?? spawnJob)(job, platform);

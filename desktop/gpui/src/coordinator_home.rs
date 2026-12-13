@@ -29,15 +29,25 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.selected.as_deref() != Some(coordinator.thread_id.as_str()) || self.pane.is_none() {
+            // Opening the coordinator's backing thread during render is internal
+            // setup for the project page, not a navigation step: recording it
+            // would push a duplicate entry with `project: None` and trap Back
+            // inside the coordinated project.
+            let was = self.restoring_place;
+            self.restoring_place = true;
             self.open(coordinator.thread_id.clone(), window, cx);
             self.projects.open = Some(project.id.clone());
+            self.restoring_place = was;
+            let now = self.place();
+            self.history.settle_current(now);
         }
         // The tabs sit in the bar beside Pause and the arrows (`render_coordinator_bar`)
         // and drop to a row of their own here only when the panel's too narrow
         // for them beside the title (Mike, 26 Nov: the old header, title again,
         // status and tabs, took about 176px over the conversation).
-        let tabs =
-            (!self.coordinator_tabs_in_bar()).then(|| self.coordinator_tabs(coordinator, cx));
+        // When `projectTasks` is on, the Projects sidebar sub-tree replaces these tabs.
+        let tabs = (!self.project_tasks_on() && !self.coordinator_tabs_in_bar())
+            .then(|| self.coordinator_tabs(coordinator, cx));
         let body = match self.coordinators.tab {
             Tab::Conversation => self.pane.as_ref().map_or_else(
                 || {
@@ -49,6 +59,11 @@ impl Threadbear {
                 |pane| div().size_full().child(pane.clone()).into_any_element(),
             ),
             Tab::Activity => self.render_coordinator_activity(coordinator, cx),
+            // The board has moved into the project's tasks (runner
+            // coordinator-board-move.ts), so the tab shows those.
+            Tab::Tasks if self.project_tasks_on() => {
+                self.render_project_tasks_workspace(&project.id, window, cx)
+            }
             Tab::Tasks => self.render_coordinator_tasks(coordinator, window, cx),
             Tab::Threads => {
                 let threads = threadbear_core::projects::threads_in(
@@ -139,6 +154,9 @@ impl Threadbear {
     /// The bar's controls over a coordinator's home, before its arrows: the
     /// tabs as a segmented control (when they fit) and Pause or Resume.
     pub(crate) fn render_coordinator_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.projects.subview != crate::projects::ProjectSubView::Home {
+            return None;
+        }
         let project = self.open_project()?.clone();
         let coordinator = self.coordinator_for_project(&project.id)?.clone();
         let busy = self
@@ -147,8 +165,7 @@ impl Threadbear {
             .contains(&format!("pause:{}", project.id));
         let paused = coordinator.state == State::Paused;
         let pause = coordinator.clone();
-        let tabs = self
-            .coordinator_tabs_in_bar()
+        let tabs = (!self.project_tasks_on() && self.coordinator_tabs_in_bar())
             .then(|| self.coordinator_segments(&coordinator, cx));
         Some(
             h_flex()
@@ -191,10 +208,7 @@ impl Threadbear {
             .rounded(px(7.))
             .bg(style::primary_opacity(cx, 0.075))
             .role(Role::TabList);
-        let tasks_count = coordinator
-            .task_board
-            .as_deref()
-            .map_or(0, |board| board.open_count());
+        let tasks_count = self.coordinator_tasks_count(coordinator);
         for tab in Tab::ALL {
             let active = self.coordinators.tab == tab;
             let mut label = h_flex().gap(px(6.)).items_center().child(tab.title());
@@ -244,6 +258,22 @@ impl Threadbear {
 
     /// The number beside Conversation: open loops to act on, else the
     /// decisions on its card.
+    /// The count on the Tasks tab: the project's open tasks once its board
+    /// has moved into them, else the board's.
+    fn coordinator_tasks_count(&self, coordinator: &Coordinator) -> usize {
+        if self.project_tasks_on() {
+            return self
+                .tasks_for(&coordinator.project_id)
+                .iter()
+                .filter(|t| !t.state.closed())
+                .count();
+        }
+        coordinator
+            .task_board
+            .as_deref()
+            .map_or(0, |board| board.open_count())
+    }
+
     fn conversation_count(&self, coordinator: &Coordinator) -> usize {
         if coordinator.task_board.is_some() {
             return self
@@ -272,10 +302,7 @@ impl Threadbear {
             .gap(px(23.))
             .border_b_1()
             .border_color(cx.theme().border);
-        let tasks_count = coordinator
-            .task_board
-            .as_deref()
-            .map_or(0, |board| board.open_count());
+        let tasks_count = self.coordinator_tasks_count(coordinator);
         for tab in Tab::ALL {
             let active = self.coordinators.tab == tab;
             let ink = if active {

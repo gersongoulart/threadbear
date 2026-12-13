@@ -114,8 +114,11 @@ export function treeOf(root) {
 // A check host's copy has the list of what the checkout changes from main
 // beside its files (scripts/check-remote.sh): which steps run, not what
 // any of them reads, and different for the same files in a group's check.
+// And, when the checkout changes eslint-suppressions.json, main's copy of
+// it: only the "lint suppressions" step reads that, and it's never skipped.
 function withoutCheckFiles(tree) {
   tree.delete('.check-changed');
+  tree.delete('.check-suppressions-base');
   return tree;
 }
 
@@ -151,7 +154,10 @@ const code = (f) => /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|json)$/.test(f) || rootCon
 // skipped only when nothing at all changed (a rebase with nothing new).
 const STEPS = [
   [/^runner typecheck$/, code],
-  [/^app tools parse$/, under('app/Tools/', 'mock-runner/')],
+  [/^mock runner parse$/, under('mock-runner/')],
+  // scripts/unused-exports.mjs reads every module, each HTML page's script
+  // tags, each package.json and its own list of what passes.
+  [/^unused exports$/, (f) => code(f) || f.endsWith('.html') || f === 'scripts/unused-exports-allow.txt'],
   // web's tests read shared/cases/; web and convex import nothing outside
   // these (the packages are the top's lockfile, and vendor/'s tarball).
   [/^(convex|web) /, (f) => rootConfig(f) || under('convex/', 'web/', 'shared/', 'vendor/', 'convex.json')(f)],
@@ -164,16 +170,14 @@ const STEPS = [
   [/^desktop (lint|app check|macos check|build)/, under('desktop/', 'rust-toolchain.toml', 'features/support/', 'site/app-doc-slugs.json', 'shared/')],
   [/^desktop /, under('desktop/', 'rust-toolchain.toml', 'features/support/', 'site/app-doc-slugs.json', 'mock-runner/',
     'runner/package.json', 'runner/package-lock.json', 'shared/')],
-  // app/ links to the iPhone kit's Swift files; its tests start the mock
-  // runner, which imports the runner's code, and TourTests reads the site's
-  // doc slugs (Gemini's review).
-  [/^(app|dock) /, under('app/', 'dock/', 'shared/', 'mock-runner/', 'ios/', 'runner/src/', 'runner/package.json',
-    'runner/package-lock.json', 'site/app-doc-slugs.json', 'features/support/')],
-  [/^iphone /, under('ios/', 'app/', 'dock/', 'shared/')],
+  [/^iphone /, under('ios/', 'shared/')],
 ];
-// Never skipped: installs aren't checks, and the end-to-end tests and the
-// screenshots are asked for to be run.
-const NEVER = /( packages| e2e|screenshots)$/;
+// Never skipped: installs aren't checks, and the end-to-end tests are asked
+// for to be run. Nor "lint suppressions" (scripts/check-suppressions.mjs):
+// its answer depends on main's copy of eslint-suppressions.json as well,
+// which isn't a file of the checkout, so the same files can pass against one
+// main and fail against another. It costs nothing when no count rose.
+const NEVER = /( packages| e2e)$|^lint suppressions$/;
 // Where the checks run: a record from one system never vouches for another
 // (a test that skips itself on Linux passes there).
 const PLATFORM = `platform ${process.platform} ${process.arch}`;
@@ -593,7 +597,7 @@ function scopedGitPaths(text, blanked, matchIndex, rootVar, tree, dirs) {
 
 // What one file reads: its relative imports, and any string in it that
 // names a file or folder of the checkout ('docs/guide.md', path.join(ROOT,
-// 'scripts', 'check-remote.sh'), 'app/Tests/Fixtures', a folder beside it
+// 'scripts', 'check-remote.sh'), 'runner/test/fixtures', a folder beside it
 // that it lists). A bare name matching more than three files counts only
 // beside the file, at the top or in runner/ (index.ts, package.json).
 function indexTree(tree) {

@@ -45,8 +45,23 @@ test('the Convex panel offers the embedded dashboard only for a cloud deployment
   assert.deepEqual(projectPanels(vite, home)[0].convex, { deployment: 'calm-cat-1', deploymentUrl: 'https://calm-cat-1.eu-west-1.convex.cloud' });
   const noUrl = project(home, 'dev/nourl', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=dev:calm-cat-2\n' });
   assert.equal(projectPanels(noUrl, home)[0].convex, undefined);
-  const local = project(home, 'dev/local', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:my-local-1\nCONVEX_URL=http://127.0.0.1:3210\n' });
-  assert.equal(projectPanels(local, home)[0].convex, undefined);
+  // A local deployment (convex dev's own, on this Mac) gets it too, at its
+  // loopback address and no other: Convex's own dashboard would ask the
+  // panel for a sign-in it can't finish.
+  const local = project(home, 'dev/local', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:local-alex-walkies # team: alex, project: walkies\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.deepEqual(projectPanels(local, home)[0].convex, { deployment: 'local-alex-walkies', deploymentUrl: 'http://127.0.0.1:3210', team: 'alex', project: 'walkies' });
+  const notLocal = ['https://127.0.0.1:3210', 'http://127.0.0.1', 'http://u:p@127.0.0.1:3210', 'http://192.168.1.5:3210', 'http://127.0.0.1.evil.example:3210', 'http://localhost.evil.example:3210', 'https://local-alex-walkies.convex.cloud']
+    .map((url, i) => project(home, `dev/notlocal${i}`, { convex: null, 'package.json': '{}', '.env.local': `CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=${url}\n` }));
+  for (const p of notLocal) assert.equal(projectPanels(p, home)[0].convex, undefined, fs.readFileSync(path.join(p, '.env.local'), 'utf8'));
+  // A team or project with a hyphen in its name gets an underscore there.
+  const underscore = project(home, 'dev/underscore', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:local-alex-my_app-1\nCONVEX_URL=http://127.0.0.1:3212\n' });
+  assert.deepEqual(projectPanels(underscore, home)[0].convex, { deployment: 'local-alex-my_app-1', deploymentUrl: 'http://127.0.0.1:3212' });
+  // Only under the CLI's own kind of name for one: not a cloud deployment's.
+  const cloudNamed = project(home, 'dev/cloudnamed', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:happy-otter-123\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(cloudNamed, home)[0].convex, undefined);
+  // A cloud deployment's key never goes to a loopback address.
+  const cloudAtLocal = project(home, 'dev/cloudlocal', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=dev:calm-cat-5\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(cloudAtLocal, home)[0].convex, undefined);
   const anon = project(home, 'dev/anon', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=anonymous:anonymous-app\nCONVEX_URL=https://x.convex.cloud\n' });
   assert.equal(projectPanels(anon, home)[0].convex, undefined);
   // The name goes on a command line, so anything odd isn't offered.
@@ -100,6 +115,12 @@ test("a self-hosted backend's panel opens its own dashboard, not dashboard.conve
   assert.equal(panel?.url, 'https://box.example.ts.net:6791');
   assert.equal(panel?.note, 'self-hosted, box.example.ts.net');
   assert.equal(panel?.convex, undefined);
+  // A local deployment left in .env from before the move doesn't take the panel back.
+  const moved = project(home, 'moved', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\n', '.env': 'CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(moved, home)[0].url, 'http://127.0.0.1:6791');
+  assert.equal(projectPanels(moved, home)[0].convex, undefined);
+  const movedElsewhere = project(home, 'moved2', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_SELF_HOSTED_URL=https://convex.example.com\n', '.env': 'CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(movedElsewhere, home)[0].convex, undefined);
 });
 
 test('an Xcode project gets the Simulator panel; both patches can apply', () => {
@@ -503,6 +524,24 @@ test('a tool patch (appliesTo) applies only where its name is found, from any pr
   const viaProject = await loadPatchSet(misc, home, new Map(), [{ folder: video, projectId: 'p_v' }], [tool]);
   assert.equal(viaProject.patches[0]?.folder, video);
   assert.equal(viaProject.actions[0]?.projectId, 'p_v');
+  // A hidden name matches a glob that starts with a dot, and only that.
+  const sb = project(home, 'dev/shop', { '.storybook': null, '.git': null, 'package.json': '{}' });
+  writePatch(path.join(tool, '.threadbear/patches'), 'storybook.ts', `export default { appliesTo: ".storybook", panels: [{ title: "Storybook", url: "http://localhost:6006" }] };`);
+  writePatch(path.join(tool, '.threadbear/patches'), 'any.ts', `export default { appliesTo: "*", actions: [{ title: "Any", run: "true" }] };`);
+  const inShop = await loadPatchSet(sb, home, new Map(), [], [tool]);
+  assert.deepEqual(inShop.patches.find((p) => p.id === 'storybook')?.matched, [path.join(sb, '.storybook')]);
+  assert.deepEqual(inShop.patches.find((p) => p.id === 'any')?.matched?.map((m) => path.basename(m)), ['package.json']);
+  // Home itself is never matched: tools keep user-level settings there (like
+  // ~/.storybook), which must not apply to every thread or shadow a project's.
+  fs.mkdirSync(path.join(home, '.storybook'));
+  const miscPlain = await loadPatchSet(misc, home, new Map(), [], [tool]);
+  assert.equal(miscPlain.patches.find((p) => p.id === 'storybook'), undefined);
+  const inHome = await loadPatchSet(home, home, new Map(), [], [tool]);
+  assert.equal(inHome.patches.find((p) => p.id === 'storybook'), undefined);
+  const miscWithSb = await loadPatchSet(misc, home, new Map(), [{ folder: sb, projectId: 'p_sb' }], [tool]);
+  assert.equal(miscWithSb.patches.find((p) => p.id === 'storybook')?.folder, sb);
+  assert.deepEqual(miscWithSb.patches.find((p) => p.id === 'storybook')?.matched, [path.join(sb, '.storybook')]);
+  assert.equal(miscWithSb.panels.find((p) => p.id === 'storybook.storybook')?.projectId, 'p_sb');
   assert.equal(readPatchModule('x', 'project', '/x.ts', { appliesTo: 'a/*.tandem' }).info.error, 'appliesTo should be a name glob like "*.tandem", or a list of them (names in a folder, no slashes).');
 });
 
@@ -549,6 +588,34 @@ test('live state: when hides, badge counts, label retitles, a shared command run
   assert.equal(hasLive(without), false);
   assert.equal(await applyLive(without, ctx), without);
   assert.equal(readPatchModule('x', 'project', '/x.ts', { actions: [{ title: 'A', run: 'x', when: true }] }).info.error, 'actions[0] ("A") has a when that isn\'t a function.');
+});
+
+test('live state: a url function gives each thread its own page, and a panel with no page is hidden and sent nowhere', async () => {
+  const { applyLive, withThreadId } = await import('../../src/patches.ts');
+  const home = tmpDir();
+  const main = project(home, 'dev/shop', { '.storybook': null, '.git': null });
+  const other = project(home, 'dev/shop-fix', { '.storybook': null, '.git': 'gitdir: x' });
+  const file = writePatch(path.join(home, '.threadbear/patches'), 'storybook.ts', `
+    export default {
+      appliesTo: ".storybook",
+      panels: [
+        { title: "Storybook", url: async ({ cwd, sh }) => "http://localhost:" + (await sh("test -d .git && echo 6006 || echo 6123")).trim() },
+        { title: "Not a page", url: () => "localhost:6006" },
+        { title: "Throws", url: () => { throw new Error("no port yet") } },
+      ],
+    };
+  `);
+  const ctx = (cwd: string) => ({ cwd, threadId: 't1', timeoutMs: 120_000, run: async (command: string, dir: string) => runCommand(command, { cwd: dir, env: process.env }) });
+  for (const [cwd, port] of [[main, 6006], [other, 6123]] as const) {
+    const base = await loadPatchSet(cwd, home);
+    // Before its function answers, the panel has no page and isn't sent.
+    assert.equal(base.panels[0]?.url, undefined);
+    assert.deepEqual(withThreadId(base.panels, 't1'), []);
+    const set = await applyLive(base, ctx(cwd));
+    assert.deepEqual(set.panels.map((p) => [p.title, p.url]), [['Storybook', `http://localhost:${port}`]]);
+    for (const p of set.panels) assert.deepEqual(checkPanel(p as never), []);
+    assert.match(set.patches.find((p) => p.file === file)?.liveError ?? '', /isn't|not a page|no port yet/);
+  }
 });
 
 test("live state: a hidden item's failing badge isn't a problem, a failing when is", async () => {

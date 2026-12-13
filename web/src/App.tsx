@@ -3,7 +3,7 @@
 // "Worked for 4m 12s" and its reply, and the agent's card of asks joined to
 // the composer. A shared thread (/s/<slug>) is share.tsx.
 import { Component, Fragment, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation, useQuery } from 'convex/react';
 import { useLiveQuery } from './live';
 import { InboxProvider, useInbox } from './inbox';
 import { useTranscript } from './transcript';
@@ -12,8 +12,8 @@ import { api } from '../../convex/_generated/api';
 import { go, threadPath, useRoute } from './route';
 import { stillWorking } from './sections';
 import { useSignInNote, useSigningIn, useToken } from './token';
-import { EditedDrafts, MessageText, Pictures, PlanCard, picturesByRow, ToolRun, Worked, type PageMessage } from './messages';
-import { splitEdited } from './draft';
+import { MessageText, WorkingLine, type PageMessage } from './messages';
+import { TranscriptRows } from './transcript-rows';
 import { ReplyButton } from './reply-button';
 import { OutLink } from './link-confirm';
 import { CommandNote, useCommand } from './command-state';
@@ -24,7 +24,6 @@ import { isPaged, nextUnanswered } from './ask-pager';
 import { previewOf, ShareControl, SharePage } from './share';
 import { busy, Lists, ResizeHandle, type Row, useSidebarWidth } from './sidebar';
 import { Pop } from './menu';
-import { pastedOf } from './picture-chips';
 import { Rail } from './rail';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
 const MachinesPage = lazy(() => import('./machines'));
@@ -32,10 +31,9 @@ const MachinesPage = lazy(() => import('./machines'));
 const ThreadReviews = lazy(() => import('./review-board'));
 import { OpenReview } from './review-open';
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
-import { duration, fold, gapLabel, isNote, splitTurns, type Item } from './turns';
-import { folderName, sender } from './format';
+import { duration, fold, isNote, splitTurns } from './turns';
+import { folderName } from './format';
 import * as Icon from './icons';
-import { ReviewRow } from './review-row';
 import { reviewSeq, type LabReviewLedger } from './lab-review';
 
 type Approval = NonNullable<Row['pendingApproval']>;
@@ -86,9 +84,13 @@ function SignIn({ expired }: { expired?: boolean }) {
       <h1>Threadbear</h1>
       {note ? <p>{note}</p> : null}
       <p>{expired ? 'This browser’s sign-in has expired or been revoked.' : 'This browser isn’t signed in yet.'}</p>
-      <p>On the Mac, open Threadbear, then Settings › Phone &amp; browser › Open signed in.</p>
+      <p className="signin-actions">
+        <a className="btn primary" href="threadbear://sign-in">
+          Sign in with Threadbear
+        </a>
+      </p>
       <p className="muted small">
-        It opens this site in your browser, signed in. From a terminal instead, in the repo: <code>npm run web:sign-in</code> (add <code>-- --qr</code> for a code to scan on another device).
+        Or open Threadbear on your Mac › Settings › Phone &amp; browser › Open signed in. From a terminal: <code>npm run web:sign-in</code>.
       </p>
     </main>
   );
@@ -137,39 +139,120 @@ function Shell({ token, route }: { token: string; route: ReturnType<typeof useRo
   // On a phone there's one column: a list, or what's open from it.
   const open = !!selected || !!id || route.page === 'new';
   return (
-    <div ref={shell} className={`shell ${open ? 'has-thread' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
-      <Rail token={token} route={route} />
-      <aside className="sidebar">
-        {route.page === 'scheduled' ? (
-          <ScheduledList token={token} selected={id} />
-        ) : route.page === 'projects' ? (
-          <ProjectsList token={token} selected={route.page === 'projects' && id && route.runnerId ? { runnerId: route.runnerId, id } : undefined} />
-        ) : route.page === 'runners' ? (
-          <RunnersList token={token} selected={id} />
-        ) : route.page === 'usage' ? (
-          <UsageList token={token} selected={id} />
-        ) : (
-          <Lists token={token} selected={selected} isNew={route.page === 'new'} />
-        )}
-        <ResizeHandle shell={shell} width={width} setWidth={setWidth} />
-      </aside>
-      <main className="main">
-        {selected ? (
-          <ThreadView key={selected} token={token} threadId={selected} />
-        ) : route.page === 'new' ? (
-          <NewThread token={token} />
-        ) : route.page === 'scheduled' && id ? (
-          <SchedulePage key={id} token={token} id={id} />
-        ) : route.page === 'projects' && id ? (
-          <ProjectPage key={`${route.runnerId ?? ''}/${id}`} token={token} runnerId={route.runnerId} id={id} />
-        ) : route.page === 'runners' && id ? (
-          <RunnerPage key={id} token={token} id={id} />
-        ) : route.page === 'usage' && id ? (
-          <UsagePage key={id} token={token} id={id} />
-        ) : (
-          <Empty text={route.page === 'scheduled' ? 'Pick a schedule.' : route.page === 'projects' ? 'Pick a project.' : route.page === 'runners' ? 'Pick a runner.' : route.page === 'usage' ? 'Pick a login.' : 'Pick a thread.'} />
-        )}
-      </main>
+    <div className="app-frame">
+      <AccessRequestBanners token={token} />
+      <div ref={shell} className={`shell ${open ? 'has-thread' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
+        <Rail token={token} route={route} />
+        <aside className="sidebar">
+          {route.page === 'scheduled' ? (
+            <ScheduledList token={token} selected={id} />
+          ) : route.page === 'projects' ? (
+            <ProjectsList token={token} selected={route.page === 'projects' && id && route.runnerId ? { runnerId: route.runnerId, id } : undefined} />
+          ) : route.page === 'runners' ? (
+            <RunnersList token={token} selected={id} />
+          ) : route.page === 'usage' ? (
+            <UsageList token={token} selected={id} />
+          ) : (
+            <Lists token={token} selected={selected} isNew={route.page === 'new'} />
+          )}
+          <ResizeHandle shell={shell} width={width} setWidth={setWidth} />
+        </aside>
+        <main className="main">
+          {selected ? (
+            <ThreadView key={selected} token={token} threadId={selected} />
+          ) : route.page === 'new' ? (
+            <NewThread token={token} />
+          ) : route.page === 'scheduled' && id ? (
+            <SchedulePage key={id} token={token} id={id} />
+          ) : route.page === 'projects' && id ? (
+            <ProjectPage key={`${route.runnerId ?? ''}/${id}`} token={token} runnerId={route.runnerId} id={id} />
+          ) : route.page === 'runners' && id ? (
+            <RunnerPage key={id} token={token} id={id} />
+          ) : route.page === 'usage' && id ? (
+            <UsagePage key={id} token={token} id={id} />
+          ) : (
+            <Empty text={route.page === 'scheduled' ? 'Pick a schedule.' : route.page === 'projects' ? 'Pick a project.' : route.page === 'runners' ? 'Pick a runner.' : route.page === 'usage' ? 'Pick a login.' : 'Pick a thread.'} />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+const ACCESS_REQUESTS_API = 129;
+
+function AccessRequestBanners({ token }: { token: string }) {
+  const me = useQuery(api.phone.me, { token });
+  const supported = me?.apiVersion !== undefined && me.apiVersion >= ACCESS_REQUESTS_API;
+  const requests = useLiveQuery(api.phone.artifactAccessRequests, supported ? { token } : 'skip');
+  const resolve = useMutation(api.phone.resolveArtifactAccessRequest);
+  const [busy, setBusy] = useState<Record<string, 'makePublic' | 'ignore'>>({});
+  const [error, setError] = useState<string>();
+
+  if (!requests?.length) return null;
+
+  const answer = async (id: string, action: 'makePublic' | 'ignore', expectedUpdatedAt?: number) => {
+    if (busy[id]) return;
+    setError(undefined);
+    setBusy((prev) => ({ ...prev, [id]: action }));
+    try {
+      const res = await resolve({
+        token,
+        id,
+        action,
+        ...(action === 'makePublic' && expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+      });
+      if (!res.ok) setError(res.error ?? 'Could not update page access.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not update page access.');
+    } finally {
+      setBusy((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  return (
+    <div className="access-banners">
+      {requests.slice(0, 4).map((req) => {
+        const state = busy[req.id];
+        const more = Math.max(0, (req.count ?? 1) - 1);
+        const headline = req.requesterName
+          ? more === 0
+            ? `“${req.requesterName}” asked to view “${req.title}”`
+            : more === 1
+              ? `“${req.requesterName}” and 1 other asked to view “${req.title}”`
+              : `“${req.requesterName}” and ${more} others asked to view “${req.title}”`
+          : more === 0
+            ? `Someone asked to view “${req.title}”`
+            : `${req.count} people asked to view “${req.title}”`;
+        return (
+          <div key={req.id} className="access-banner">
+            <span className="access-banner-text" title={headline}>{headline}</span>
+            <div className="access-banner-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={Boolean(state)}
+                onClick={() => void answer(req.id, 'makePublic', req.artifactUpdatedAt)}
+              >
+                {state === 'makePublic' ? 'Making public…' : 'Make public'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={Boolean(state)}
+                onClick={() => void answer(req.id, 'ignore')}
+              >
+                {state === 'ignore' ? 'Ignoring…' : 'Ignore'}
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      {error ? <div className="access-banner-error">{error}</div> : null}
     </div>
   );
 }
@@ -216,7 +299,8 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   useEffect(() => {
     if (!t || seen.current) return;
     seen.current = true;
-    if (t.unread || t.needsYou) void update({ token, threadId, change: { markSeen: true } });
+    // Best effort: a refused one (too many sent for now) leaves it unread, which is all it does.
+    if (t.unread || t.needsYou) update({ token, threadId, change: { markSeen: true } }).catch(() => undefined);
   }, [t, token, threadId, update]);
 
   useEffect(() => {
@@ -245,12 +329,14 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   // A live page (API 95) runs only in the Mac and iPhone apps' sealed views:
   // here it's its title, never an <img> or a link to its file.
   const pictures = (shown.images ?? []).filter((p) => (p as { mediaType?: string }).mediaType !== 'text/html');
-  const inText = new Map(pictures.filter((p) => p.src).map((p) => [p.src!, p.url]));
-  const after = picturesByRow(messages, pictures);
-  const linkTo = (id: string) => threadPath(inbox?.find((r) => r.threadId.startsWith(id))?.threadId ?? id);
+  const resolveThreadId = (id: string) => inbox?.find((r) => r.threadId.startsWith(id))?.threadId;
+  const linkTo = (id: string) => threadPath(resolveThreadId(id) ?? id);
   const act = (c: Parameters<typeof update>[0]['change']) => void change.run(() => update({ token, threadId, change: c }), undefined);
   // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
   const reviewAt = review ? reviewSeq(messages, t.cardTurn, items) : undefined;
+  // The message the thread opened with sets it up, so it stays open where
+  // later schedules' and threads' messages fold (Model::opening_message).
+  const openingSeq = shown.hasMore ? undefined : messages.find((m) => m.role === 'user')?.seq;
 
   // The meta line under the last reply: how long its turn took and what the
   // thread has cost, as on the Mac.
@@ -266,88 +352,42 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
     return b ? <ReplyButton key={id} token={token} threadId={threadId} button={b} title={title} threadPath={linkTo} /> : <>{title}</>;
   };
 
-  const renderItem = (item: Item<PageMessage>): ReactNode => {
-    if (item.kind === 'worked') {
-      return (
-        <Worked key={`w${item.key}`} ms={item.ms}>
-          {item.items.map((w) => (w.kind === 'tools' ? <ToolRun key={w.items[0]!.seq} items={w.items} open source={{ token, threadId }} /> : renderItem(w)))}
-        </Worked>
-      );
-    }
-    if (item.kind === 'tools') {
-      return (
-        <div key={item.items[0]!.seq}>
-          <ToolRun items={item.items} source={{ token, threadId }} />
-          <Pictures items={item.items.flatMap((m) => after.get(m.seq) ?? [])} />
-        </div>
-      );
-    }
-    if (item.kind === 'gap') {
-      // "5 min later · Codex answered": the wait before a turn the agent woke
-      // up for, or the runner's own message started, as the Mac draws it.
-      return (
-        <div key={`g${item.gap.seq}`} className="turn-gap">
-          <span>{gapLabel(item.gap)}</span>
-        </div>
-      );
-    }
-    const m = item.m;
-    if (item.kind === 'note') {
-      return (
-        <div key={m.seq} className="login-note">
-          {m.text}
-        </div>
-      );
-    }
-    const from = sender(m);
-    // Drafts he changed, sent on the end of his words: chips, not the raw fences.
-    const edited = !from && m.role === 'user' ? splitEdited(m.text) : undefined;
-    const shownText = edited ? edited.words : m.text;
-    return (
-      <Fragment key={m.seq}>
-      {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
-      <div className={`msg ${m.role}`}>
-        {from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
-        {m.plan && m.role === 'assistant' ? <PlanCard m={m} pictures={inText} rows={messages} threadPath={linkTo} button={buttonFor(m)} /> : from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : edited && !shownText.trim() ? null : <MessageText text={shownText} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, shownText).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
-        {edited ? <EditedDrafts drafts={edited.drafts} /> : null}
-        <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, shownText).unplaced : [])]} />
-      </div>
-      </Fragment>
-    );
-  };
-
   return (
     <OpenReview.Provider value={setReviewShown}>
     <article className="thread">
-      <header className="thread-head">
-        <button className="icon-btn back" onClick={() => go('/')} aria-label="Back to the threads" title="Back to the threads">
+      <header className="thread-head tb-header">
+        <button type="button" className="tb-icon-btn back" onClick={() => go('/')} aria-label="Back to the threads" title="Back to the threads">
           <Icon.Back />
         </button>
-        <div className="crumbs" title={t.cwd}>
-          <span className="folder">{folderName(t.cwd)}</span>
-          <span className="sep">/</span>
-          <h1>{t.title || 'Untitled'}</h1>
+        <div className="tb-header-left" title={`In ${t.cwd}`}>
+          <span className="tb-header-folder" aria-hidden="true" title={folderName(t.cwd)}>
+            <Icon.Folder />
+          </span>
+          <h1 className="tb-title">{t.title || 'Untitled'}</h1>
         </div>
-        {(t.pendingReviews ?? 0) > 0 ? (
-          <button className="btn plain reviews-btn" onClick={() => setReviewShown('')} title="Read the pending design reviews and answer">
-            <Icon.Boards />
-            Reviews
-          </button>
-        ) : null}
-        <ShareControl token={token} threadId={threadId} share={t.share} preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
-        <MoreMenu
-          items={[
-            { label: 'Copy link', icon: <Icon.Link />, run: () => void navigator.clipboard.writeText(location.origin + location.pathname) },
-            { label: t.starredAt ? 'Unstar' : 'Star', icon: t.starredAt ? <Icon.StarOff /> : <Icon.Star />, run: () => act({ star: !t.starredAt }), busy: change.busy },
-            t.view === 'hibernating' || t.snoozedUntil ? { label: 'Wake', icon: <Icon.Sun />, run: () => act({ wake: true }), busy: change.busy } : t.view === 'inbox' ? { label: 'Hibernate', icon: <Icon.Moon />, run: () => act({ snooze: { untilRestart: true } }), busy: change.busy } : null,
-            t.view === 'den' ? { label: 'Bring back', icon: <Icon.Inbox />, run: () => act({ unarchive: true }), busy: change.busy } : { label: 'Archive', icon: <Icon.Archive />, run: () => act({ archive: true }), busy: change.busy },
-          ]}
-        />
+        <div className="tb-header-actions">
+          {(t.pendingReviews ?? 0) > 0 ? (
+            <button type="button" className="tb-pill-btn reviews-btn" onClick={() => setReviewShown('')} title="Read the pending design reviews and answer">
+              <Icon.Boards />
+              Reviews
+            </button>
+          ) : null}
+          <ShareControl token={token} threadId={threadId} share={t.share} compact preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
+          <MoreMenu
+            items={[
+              { label: 'Copy link', icon: <Icon.Link />, run: () => void navigator.clipboard.writeText(location.origin + location.pathname) },
+              { label: t.starredAt ? 'Unstar' : 'Star', icon: t.starredAt ? <Icon.StarOff /> : <Icon.Star />, run: () => act({ star: !t.starredAt }), busy: change.busy },
+              t.view === 'hibernating' || t.snoozedUntil ? { label: 'Wake', icon: <Icon.Sun />, run: () => act({ wake: true }), busy: change.busy } : t.view === 'inbox' ? { label: 'Hibernate', icon: <Icon.Moon />, run: () => act({ snooze: { untilRestart: true } }), busy: change.busy } : null,
+              t.view === 'den' ? { label: 'Bring back', icon: <Icon.Inbox />, run: () => act({ unarchive: true }), busy: change.busy } : { label: 'Archive', icon: <Icon.Archive />, run: () => act({ archive: true }), busy: change.busy },
+            ]}
+          />
+        </div>
       </header>
 
       <div className="messages" ref={list}>
         {shown.hasMore ? (
           <button
+            type="button"
             className="btn earlier"
             disabled={shown.loadingMore}
             onClick={() => {
@@ -359,12 +399,22 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
             {shown.loadingMore ? 'Loading…' : 'Load earlier messages'}
           </button>
         ) : null}
-        {items.map(renderItem)}
+        <TranscriptRows
+          items={items}
+          messages={messages}
+          pictures={pictures}
+          busy={busy(t)}
+          openingSeq={openingSeq}
+          toolSource={{ token, threadId }}
+          threadPath={linkTo}
+          resolveThreadId={resolveThreadId}
+          buttonFor={buttonFor}
+          review={review}
+          reviewAt={reviewAt}
+        />
         {meta ? <div className="meta">{meta}</div> : null}
         {busy(t) ? (
-          <div className="working">
-            <span className="spinner" /> {t.working || 'Working…'}
-          </div>
+          <WorkingLine text={t.working} />
         ) : t.status === 'error' ? (
           <div className="failed-note">The last turn failed. Send a message to try again.</div>
         ) : null}
@@ -866,10 +916,4 @@ function ApprovalCard({ token, threadId, approval }: { token: string; threadId: 
       <CommandNote command={reply} className="in-card" />
     </section>
   );
-}
-
-// ------------------------------------------------------------ bits
-
-function originLabel(origin: string): string {
-  return origin === 'schedule' ? 'Scheduled' : origin === 'runner' ? 'From Threadbear' : origin === 'agent' ? 'From another thread' : origin;
 }

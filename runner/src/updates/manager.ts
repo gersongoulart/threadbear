@@ -28,13 +28,13 @@ import { CodexCopies, NPM_LATEST, codexPackageVersion, type CodexHold, type Code
 import { VERSION_RE, compareVersions, defaultExec, defaultFetchText, type Exec, type FetchText } from './exec.ts';
 import { UpdateHistory, type ProviderState, type UpdatesFile } from './history.ts';
 
-export const FIRST_CHECK_MS = 60_000;
-export const CHECK_JITTER_MS = 5 * 60_000;
-export const LOOKUP_TIMEOUT_MS = 5_000;
-export const RUN_TIMEOUT_MS = 5 * 60_000;
-export const CLAUDE_LOCK_RETRY_MS = 10 * 60_000;
-export const CLAUDE_LOCK_TRIES = 3;
-export const RESTART_RETRY_MS = 60_000;
+const FIRST_CHECK_MS = 60_000;
+const CHECK_JITTER_MS = 5 * 60_000;
+const LOOKUP_TIMEOUT_MS = 5_000;
+const RUN_TIMEOUT_MS = 5 * 60_000;
+const CLAUDE_LOCK_RETRY_MS = 10 * 60_000;
+const CLAUDE_LOCK_TRIES = 3;
+const RESTART_RETRY_MS = 60_000;
 
 export type CliUpdatesHooks = {
   restartPending(): boolean;
@@ -109,6 +109,8 @@ export function versionFromFolder(binary: string): string | undefined {
 export class CliUpdates {
   private d: CliUpdatesDeps;
   private cfg: Config;
+  // Codex's copies being read ahead (CodexCopies.prepare), which never fails.
+  private preparing: Promise<void> = Promise.resolve();
   private exec: Exec;
   private fetchText: FetchText;
   private env: NodeJS.ProcessEnv;
@@ -163,6 +165,10 @@ export class CliUpdates {
       now: () => d.clock.now(),
       installArtifacts: d.codex.installArtifacts,
     });
+    // Codex's archives read now, while the runner loads its threads, rather
+    // than when the first Codex process starts. prepare never fails.
+    // With updates off the Updates panel still shows the previous copy.
+    if (this.managedCodex()) this.preparing = this.copies.prepare({ current: !this.configOff('codex') });
     // A previous update that was running when the runner stopped didn't
     // finish; say so rather than show it running forever.
     for (const p of PROVIDERS) {
@@ -185,13 +191,21 @@ export class CliUpdates {
 
   stop(): void {
     this.stopped = true;
+    this.copies.stopPreparing();
     for (const t of this.timers.values()) t.cancel();
     this.timers.clear();
   }
 
   // Resolves once nothing is checking or installing (for tests and for a
   // clean shutdown).
+  // Resolves once the read-ahead of Codex's copies is done (it never fails),
+  // so the statuses taken first at a start don't wait on it synchronously.
+  prepared(): Promise<void> {
+    return this.preparing;
+  }
+
   async settled(): Promise<void> {
+    await this.preparing;
     while (this.work.size) await Promise.allSettled([...this.work]);
   }
 
@@ -434,7 +448,7 @@ export class CliUpdates {
   }
 
   private async refreshInstalled(): Promise<void> {
-    const claude = await claudeInstalledVersion(this.cfg.claudePath, this.exec);
+    const claude = await claudeInstalledVersion(this.cfg.claudePath, this.exec).catch(() => undefined);
     const bin = this.codexBinary();
     const codex = bin === this.copies.currentLink ? this.copies.currentVersion() : codexPackageVersion(bin);
     const changed = claude !== this.installed.claude || codex !== this.installed.codex;
@@ -810,7 +824,7 @@ export class CliUpdates {
 // Updaters draw in colour and box characters (on Windows, letters such as
 // "x" and "T" stand in for them, set off by two spaces), and often end on a
 // bare "Failed" after the line with the reason.
-export function failureLine(output: string): string {
+function failureLine(output: string): string {
   const lines = output
     .replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g, '')
     .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '')
@@ -832,6 +846,6 @@ function sameHold(a: CodexHold | undefined, b: CodexHold): boolean {
 }
 
 // npm's 404 for the release's own download, as against any other failure.
-export function unpublished(output: string, version: string): boolean {
+function unpublished(output: string, version: string): boolean {
   return /\bE404\b/.test(output) && output.includes(`/codex-${version}.tgz`);
 }

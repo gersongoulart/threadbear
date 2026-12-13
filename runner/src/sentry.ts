@@ -140,7 +140,8 @@ export function useSentryMask(mask: (text: string) => string): void {
 // The lookbehind keeps it linear on runs like "ab-ab-ab-..." (as redaction.ts's URL rule).
 // Up to the last @ before the path, so a password holding an @ or a quote
 // goes whole too (Gemini's review of the fix); bounded, to stay linear.
-const USERINFO = /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/)[^/\s?#<>]{1,512}@/gi;
+// Digits, dots, pluses or dashes may open the run ("1.postgres://"), as there.
+const USERINFO = /((?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]{0,31}:\/\/)[^/\s?#<>]{1,512}@/gi;
 const MAX_TEXT = 1000;
 
 export function scrubForSentry(text: string): string {
@@ -159,10 +160,10 @@ export function scrubForSentry(text: string): string {
 export const ERROR_CLASSES: ReadonlySet<string> = new Set([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
   'AbortError', 'TimeoutError', 'SystemError', 'DOMException',
-  'AcpExitedError', 'AcpRpcError', 'AmbiguousPeer', 'BoxBootRefused', 'BoxFolderBroken', 'CheckRefused', 'CodexExitedError', 'CodexRpcError',
+  'AcpExitedError', 'AcpRpcError', 'AmbiguousPeer', 'BoxBootRefused', 'BoxFolderBroken', 'Cancelled', 'CheckRefused', 'CodexExitedError', 'CodexRpcError',
   'ConvexAdminError', 'CronError', 'ForeignPeer', 'GaveUp', 'HeldLocal', 'KeysBusy', 'ModelListsPending', 'NoSwitches', 'Refused', 'RewindRefusedError',
-  'RpcClientError', 'RpcError', 'RunnerJsonError', 'RunnerNotProvedError', 'SessionNotFoundError', 'SessionUsageLimitError',
-  'SpawnRefused', 'SpecialFile', 'StaleProcess', 'TooBig', 'Unknown', 'UnresolvedPeer', 'Waiting',
+  'RpcClientError', 'RpcError', 'RunnerJsonError', 'RunnerNotProvedError', 'SessionNetworkError', 'SessionNotFoundError', 'SessionUsageLimitError',
+  'SetupError', 'SpawnRefused', 'SpecialFile', 'StaleProcess', 'TooBig', 'Unknown', 'UnresolvedPeer', 'Waiting',
 ]);
 const LEADING_CLASS = /^\s*(?:Uncaught\s+)?([A-Za-z][A-Za-z0-9]{0,40})\b/;
 // Codes only from the system's own errno list, so a capitals word from the

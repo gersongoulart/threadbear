@@ -316,7 +316,24 @@ fn finding_scripts() {
     assert!(yes("<p> x <img\nsrc=a.png ONERROR=go()>"));
     assert!(yes("<<< <div onclick=go()"), "an unclosed tag still counts");
     assert!(!yes("<p>a</p> onclick=go()"));
-    assert!(yes("<!-- <script> -->"), "even in a comment");
+    assert!(!yes("<!-- <script> -->"), "commented script stays static");
+    assert!(
+        !yes("<!-- <div onclick=x> <a href=\"javascript:y()\"> -->"),
+        "commented handler and javascript url stay static"
+    );
+    assert!(yes("<!-- ok --><script>draw()</script>"));
+    assert!(yes("<!--><script>draw()</script>"));
+    assert!(yes("<!---><script>draw()</script>"));
+    assert!(yes("<div title=\"<!--\"><script>draw()</script>"));
+    assert!(
+        !yes("<p>Mentioning javascript: in prose</p>"),
+        "prose javascript: stays static"
+    );
+    assert!(
+        !yes("<p>1 < 2 and javascript: foo</p>"),
+        "bare < does not start a tag"
+    );
+    assert!(!yes("<scripting>not a script tag</scripting>"));
     assert!(yes("<a href=\"JavaScript:go()\">"));
     assert!(yes("é <b onmouseover\t=x> 😀"));
     assert!(!yes("😀<b>😀</b> onmouseover=x"));
@@ -438,29 +455,6 @@ fn a_page_with_a_digest_is_served_only_while_it_matches() {
             .serve("drawn.html")
             .is_some(),
         "the static view still shows it"
-    );
-}
-
-#[test]
-fn consent_is_for_those_bytes_of_that_file() {
-    let mut consent = ScriptConsent::default();
-    assert!(!consent.allows("/a/page.html", "1"));
-    consent.allow("/a/page.html", "1");
-    assert!(consent.allows("/a/page.html", "1"));
-    assert!(!consent.allows("/a/page.html", "2"), "changed");
-    assert!(
-        !consent.allows("/b/page.html", "1"),
-        "another file with the same bytes"
-    );
-    consent.allow("/a/page.html", "2");
-    assert!(!consent.allows("/a/page.html", "1"), "one version per file");
-    for n in 0..300 {
-        consent.allow(&format!("/p{n}.html"), "x");
-    }
-    assert_eq!(consent.0.len(), ScriptConsent::LIMIT);
-    assert!(
-        consent.allows("/p299.html", "x") && !consent.allows("/p0.html", "x"),
-        "the oldest go first"
     );
 }
 
@@ -758,6 +752,21 @@ fn a_preview_has_a_request_budget() {
         "the last request in budget"
     );
     assert!(site.serve("/pic.png").is_none(), "refused past it");
+    assert!(site.serve("/index.html").is_none(), "the page too");
+}
+
+// What's answered without reading the folder (a review card's pictures the
+// app made) comes out of the same budget, and is refused past it.
+#[cfg(unix)]
+#[test]
+fn what_the_app_answers_itself_is_charged_too() {
+    let f = Folder::new();
+    f.write("index.html", "<img src=pic.png>");
+    let site = f.site();
+    assert!(site.charge(MAX_REQUESTS - 2, 0));
+    assert!(site.charge(1, MAX_SERVED_BYTES - 1000));
+    assert!(!site.charge(0, 1000), "over the bytes");
+    assert!(!site.charge(1, 0), "over the requests");
     assert!(site.serve("/index.html").is_none(), "the page too");
 }
 

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentMark, DesignReview, ImageRef, ReviewDraft, ReviewUserMark } from './protocol.ts';
 import { convertImage } from './images.ts';
-import { maxDraftMarks } from './reviews.ts';
+import { maxDraftMarks, optionWords } from './reviews.ts';
 import { readShareImage, readShareMedia, shrinkWouldDo } from './share-images.ts';
 
 export function reviewImageSource(reviewId: string, imagePath: string): string {
@@ -28,7 +28,7 @@ function shotsOf(option: DesignReview['options'][number]) {
 // What the phone may see of a draft: the picks, notes and reply. Not its
 // pictures, which are local paths; an answer from the phone keeps the ones
 // saved on the Mac (withSavedImages in runner/reviews.ts).
-export function phoneDraft(d: ReviewDraft) {
+function phoneDraft(d: ReviewDraft) {
   return {
     notes: d.notes ?? {},
     ...(d.pickedId !== undefined ? { pickedId: d.pickedId } : {}),
@@ -64,12 +64,14 @@ export function phoneReview(review: DesignReview, noPreview: ReadonlySet<string>
   return {
     id: review.id, title: review.title, status: review.status, revision: review.revision,
     canMark: true as const,
+    canReplyImages: true as const,
     ...(review.note ? { note: review.note } : {}),
     ...(review.recommended ? { recommended: review.recommended } : {}),
     draft: { ...phoneDraft(review.response ?? review.draft), nextMark: Math.max(0, ...(review.draft.marks ?? []).map((m) => m.n)), markCount: review.draft.marks?.length ?? 0 },
     options: review.options.map((option) => ({
       id: option.id, title: option.title,
-      ...(option.note ? { note: option.note } : {}),
+      // A shot's own note goes with the option's: the phone has one place for them.
+      ...(optionWords(option) ? { note: optionWords(option) } : {}),
       ...(option.reference ? { reference: true } : {}),
       shots: shotsOf(option).map((shot) => {
         const src = reviewImageSource(review.id, shot.image.path);
@@ -125,6 +127,14 @@ export function draftFromPhone(raw: unknown, images: readonly ImageRef[] = []): 
     out.reply = r.reply;
   }
   if (r.none === true) out.none = true;
+  if (r.replyImages !== undefined) {
+    if (!Array.isArray(r.replyImages)) throw bad();
+    const replyImages = r.replyImages.map((idx): ImageRef => {
+      if (typeof idx !== 'number' || !Number.isSafeInteger(idx) || !images[idx]) throw bad();
+      return images[idx];
+    });
+    if (replyImages.length) out.images = replyImages;
+  }
   if (r.marks !== undefined) {
     if (!Array.isArray(r.marks)) throw bad();
     const marks = r.marks.map((m): ReviewUserMark => {

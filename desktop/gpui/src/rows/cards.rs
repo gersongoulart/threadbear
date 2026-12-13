@@ -43,8 +43,9 @@ pub(crate) fn pill(
         style::label_text(cx),
         style::tertiary_label(cx),
     );
+    let on_accent = style::on_accent_text(cx);
     let (bg, border, fg): (Hsla, Hsla, Hsla) = match (prominent, enabled) {
-        (true, true) => (accent, gpui_kit::transparent_black(), gpui_kit::white()),
+        (true, true) => (accent, gpui_kit::transparent_black(), on_accent),
         (true, false) => (inline_bg, gpui_kit::transparent_black(), tertiary),
         (false, true) => (card_bg, card_border, label),
         (false, false) => (card_bg, card_border, tertiary),
@@ -80,7 +81,7 @@ pub(crate) fn pill(
                 div()
                     .text_size(px(size::SMALL))
                     .text_color(if prominent && enabled {
-                        gpui_kit::white().opacity(0.7)
+                        on_accent.opacity(0.75)
                     } else {
                         tertiary
                     })
@@ -92,7 +93,7 @@ pub(crate) fn pill(
 /// A card's frame: the faint fill, the hairline border, and for one waiting on
 /// Mike an accent bar down its left edge, drawn over the border and following
 /// the corners (`FillView.accent`).
-fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div {
+pub(super) fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div {
     let left = CARD_PAD + if accent.is_some() { ACCENT_BAR } else { 0. };
     div()
         .relative()
@@ -120,7 +121,7 @@ fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div 
 }
 
 /// The vertical room a card leaves (`rowTop + 2` above, `rowBottom + 2` below).
-fn card_row(row: &Row, card: impl IntoElement) -> AnyElement {
+pub(super) fn card_row(row: &Row, card: impl IntoElement) -> AnyElement {
     row_wrap(
         row,
         div()
@@ -1765,7 +1766,7 @@ impl ThreadPane {
             "Open review".to_owned()
         };
         let open_tip = if review.is_pending() {
-            format!("Open the {plural} side by side to pick and reply")
+            format!("Open the {plural} beside the thread to pick and reply")
         } else {
             format!("Open the review to look at the {plural} and what was sent")
         };
@@ -1880,6 +1881,7 @@ impl ThreadPane {
                         ("review-lead", ix),
                         &note,
                         label,
+                        threadbear_core::open_policy::Origin::ThisMac,
                         &self.summary.cwd,
                         cx,
                     ))

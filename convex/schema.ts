@@ -15,6 +15,7 @@ import { requiredUnlessStepping } from './stepping';
 import { tokenStateV } from './cloudTokenStates';
 import { installStateV } from './relayInstallStates';
 import { grantStateV } from './boxTokenGrantStates';
+import { accessRequestStateV } from './artifactAccessRequestStates';
 
 // A thread's sharing, as the runner mirrors it (ThreadShare in
 // docs/protocol.md): "link" is readable by anyone with /s/<slug>; "off"
@@ -42,7 +43,7 @@ export const messageButton = v.object({
   failed: v.optional(v.string()),
 });
 
-export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()), backup: v.optional(v.record(v.string(), v.boolean())) });
+export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()), backup: v.optional(v.record(v.string(), v.boolean())), folderKept: v.optional(v.boolean()) });
 // API 107: the runner's default pool, login, model per provider and effort per
 // provider, for the phone's model picker and new-thread defaults.
 export const runnerDefaults = v.object({
@@ -74,6 +75,10 @@ export const projectTaskFields = {
   answer: v.optional(v.string()),
   options: v.optional(v.array(v.object({ label: v.string(), does: v.optional(v.string()) }))),
   due: v.optional(v.string()),
+  list: v.optional(v.string()),
+  priority: v.optional(v.union(v.literal('urgent'), v.literal('high'), v.literal('medium'), v.literal('low'))),
+  kind: v.optional(v.union(v.literal('feature'), v.literal('bug'), v.literal('chore'))),
+  links: v.optional(v.array(v.object({ title: v.optional(v.string()), url: v.string() }))),
   threadIds: v.array(v.string()),
   order: v.number(),
   by: v.union(v.literal('you'), v.literal('agent'), v.literal('librarian')),
@@ -295,6 +300,12 @@ export const threadFields = {
 // (archived). A starred thread that's snoozed stays in "inbox", as Starred
 // is at the top of the phone's inbox.
 // A following runner's failed update to main, in its heartbeat (API 91).
+// A runner's own screen (API 132, experiment runnerScreens): state one of
+// off, starting, needs-permission, on, failed; needs of screen and input;
+// message at most 200 bytes; host a DNS name; port (API 133) 1 to 65535
+// (sync.ts screenOf checks them).
+export const screenKept = v.object({ state: v.string(), needs: v.optional(v.array(v.string())), message: v.optional(v.string()), host: v.optional(v.string()), port: v.optional(v.number()) });
+
 export const updateFailedValidator = v.object({
   kind: v.union(v.literal('build'), v.literal('backend')),
   commit: v.string(),
@@ -328,10 +339,35 @@ export const appSchema = defineSchema({
     dataEpoch: v.optional(v.number()),
     source: v.optional(v.string()),
     updatedAt: v.optional(v.number()),
+    // Last time an access-request push went out for this page (API 129), so
+    // repeated visitors can't flood the owner's phone.
+    lastAccessPushAt: v.optional(v.number()),
   })
     .index('by_slug', ['slug'])
     .index('by_source', ['source'])
     .index('by_storageId', ['storageId']),
+  // Visitor requests to view a private hosted HTML page (API 129), managed by
+  // artifactAccessRequestMachine.ts.
+  artifactAccessRequests: defineTable({
+    slug: v.string(),
+    artifactTitle: v.string(),
+    // Opaque push thread-id derived from slug so the raw slug never leaves the deployment.
+    pushId: v.string(),
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- Visitor name is optional user-supplied metadata in every state.
+    requesterName: v.optional(v.string()),
+    sourceHash: v.string(),
+    globalSourceHash: v.string(),
+    requestedAt: v.number(),
+    requestState: accessRequestStateV,
+    requestStateTimers: machineTimers,
+  })
+    .index('by_slug_state', ['slug', 'requestState.kind'])
+    .index('by_slug_sourceHash_state', ['slug', 'sourceHash', 'requestState.kind'])
+    .index('by_state_requestedAt', ['requestState.kind', 'requestedAt'])
+    .index('by_sourceHash_requestedAt', ['sourceHash', 'requestedAt'])
+    .index('by_globalSourceHash_requestedAt', ['globalSourceHash', 'requestedAt'])
+    .index('by_slug_requestedAt', ['slug', 'requestedAt'])
+    .index('by_requestedAt', ['requestedAt']),
   // One-use 30 s view tickets minted by POST /a/auth so a browser signed in to
   // Threadbear can load a private artifact at its clean /a/<slug> URL.
   artifactViews: defineTable({
@@ -343,7 +379,10 @@ export const appSchema = defineSchema({
     expiresAt: v.number(),
   })
     .index('by_ticketHash', ['ticketHash'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    // A sign-in's tickets, oldest first: at most a few live at once, and
+    // dropped when it's revoked (Daybreak 247).
+    .index('by_tokenId_expiresAt', ['tokenId', 'expiresAt']),
   // Short-lived owner capability tokens scoped strictly to one artifact's
   // /a/<slug>/data endpoint, minted when a signed-in owner loads a page with tables.
   artifactDataTokens: defineTable({
@@ -355,7 +394,10 @@ export const appSchema = defineSchema({
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_slug', ['slug'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    // A sign-in's owner tokens, oldest first: a few a page and a few dozen
+    // in all live at once, dropped when it's revoked (Daybreak 247).
+    .index('by_tokenId_expiresAt', ['tokenId', 'expiresAt']),
   // One row per runner (the Mac, Tinker Desk later), written every minute.
   // A phone treats one not seen for 3 minutes as offline.
   runners: defineTable({
@@ -389,6 +431,9 @@ export const appSchema = defineSchema({
     // runner/src/fix-update.ts): the main Mac's runner starts the fix thread
     // there, rather than this runner asking it to on a card.
     updateFailed: v.optional(updateFailedValidator),
+    // Its own screen (API 132, experiment runnerScreens; runner/src/screen.ts),
+    // as its heartbeat last said, cut to fit (sync.ts screenOf).
+    screen: v.optional(screenKept),
     // Its active schedules have been copied to scheduleWakes (API 45), once.
     wakesSeeded: v.optional(v.boolean()),
     // How a Mac app reaches this runner to open one of its threads (API 12):
@@ -754,6 +799,13 @@ export const appSchema = defineSchema({
     bodyBytes: v.optional(v.number()),
     // messageBytes counted again from its rows (sync.ts recountMessageBytes), once.
     messagesRecounted: v.optional(v.boolean()),
+    // Its project tasks, rows and bytes (sync.ts taskUsage), against
+    // MAX_TASKS_PER_RUNNER and MAX_TASK_BYTES_PER_RUNNER. Unset: not counted yet.
+    taskRows: v.optional(v.number()),
+    taskBytes: v.optional(v.number()),
+    // Its rows from before the counts were more than a call may count: full
+    // until they're purged, whatever is taken out meanwhile.
+    taskCountFull: v.optional(v.boolean()),
     pushMinute: v.optional(v.number()),
     pushes: v.optional(v.number()),
   }).index('by_runnerId', ['runnerId']),
@@ -943,6 +995,16 @@ export const appSchema = defineSchema({
     // quickAsk is legacy (retained so existing rows still validate on deploy).
     kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save')),
     args: v.any(),
+    // The phone or browser token that queued it (phone.ts queue), so only that
+    // token can cancel it, and its runner runs it only while that token is
+    // still good (commandSender.ts senderGone). None on a runner's or the backend's own
+    // (commandSender.ts queuedByBackend), and on a phone's from before 7 Dec 2026,
+    // which no token can cancel and no runner takes. The id as
+    // plain text, not v.id('tokens'): an id field on a machine's table makes
+    // the Machines page list the table it names (viewer.ts), and tokens has
+    // every token's hash.
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- app data set once at insert and the same in every state; absent on rows no token queued
+    issuerTokenId: v.optional(v.string()),
     state: v.union(v.literal('pending'), v.literal('taken'), v.literal('done'), v.literal('failed')),
     // The same, as its state machine has it (commandMachine.ts), which writes
     // `state` from it on every move. Required, once the backfill has given
@@ -972,6 +1034,8 @@ export const appSchema = defineSchema({
     .index('by_state', ['state'])
     // phone:waiting (API 57): a thread's messages its runner hasn't taken yet.
     .index('by_thread_state', ['threadId', 'state'])
+    // sync:dropSenderCommands: what a revoked phone or browser left waiting (Daybreak 242).
+    .index('by_issuer_state', ['issuerTokenId', 'state'])
     // pruneOld: finished ones by when they finished.
     .index('by_state_done', ['state', 'doneAt'])
     // pruneOld: ones no runner took in COMMAND_KEEP_MS, by when they were made.
@@ -1042,6 +1106,10 @@ export const appSchema = defineSchema({
     effort: v.optional(v.string()),
     permissionMode: v.optional(v.string()),
     why: v.optional(v.string()),
+    // What holds the asking thread back, if outside content does (relay.ts
+    // requestFields): the thread started for it starts held back too.
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- Said by the asking runner as it files, or not at all, and the same in every state.
+    outside: v.optional(v.string()),
     createdAt: v.number(),
     // claimed: the main Mac's runner is starting it (so a retry can't start
     // a second); closed: the asking runner gave up on it (its card expired,
@@ -1133,7 +1201,9 @@ export const appSchema = defineSchema({
   })
     .index('by_hash', ['hash'])
     // The audit's live tokens, without reading revoked ones.
-    .index('by_revokedAt', ['revokedAt']),
+    .index('by_revokedAt', ['revokedAt'])
+    // sync:dropExpiredSenders: the ones whose sign-in just ran out (Daybreak 242).
+    .index('by_expiresAt', ['expiresAt']),
 
   // One-use pairing codes (API 80, tokens.ts): what the Mac's QR code
   // carries in place of a token. Only the code's SHA-256; the phone trades
@@ -1343,6 +1413,14 @@ export const appSchema = defineSchema({
     runRequestedAt: v.optional(v.string()),
     runRequestedAuthority: v.optional(v.string()),
     runRequestedBy: v.optional(v.union(v.literal('full'), v.literal('ask'), v.literal('auto'))),
+    // Internal rearm tracking (stripped from schedules/schedulesSince queries):
+    // `postRearm` lists the `updatedAt` strings written at or after the latest
+    // explicit `rearm: true` (clock-skew-safe), and `supersededRunAt` records a
+    // pre-rearm run's `lastRun.at` so runner retries with the rearmed revision
+    // cannot cancel the replacement. (`rearmedAt` kept optional for rows from 8e437fe06.)
+    rearmedAt: v.optional(v.string()),
+    postRearm: v.optional(v.array(v.string())),
+    supersededRunAt: v.optional(v.string()),
     // When what a runner reads last changed (API 48), for sync:schedulesSince.
     // A claim doesn't move it: runners aren't told about claims, so a claim
     // re-runs nobody. Rows from before have none until they're next written,
@@ -1428,7 +1506,7 @@ export const appSchema = defineSchema({
   // projects by (runnerId, id). docs/protocol/projects.md, "Tasks".
   projectTasks: defineTable({ runnerId: v.string(), ...projectTaskFields })
     .index('by_runner_id', ['runnerId', 'id'])
-    .index('by_runner_project', ['runnerId', 'projectId']),
+    .index('by_runner_project_closedAt', ['runnerId', 'projectId', 'closedAt']),
 
   // One row: cross-device user preferences synced across Mac, iPhone and
   // Android (API 118): recent slash commands, last-used new-thread picker
@@ -1474,6 +1552,28 @@ export const appSchema = defineSchema({
     .index('by_runnerId', ['runnerId'])
     // sync:upsertAccounts (API 37) finds the one account it changes.
     .index('by_runner_id', ['runnerId', 'id']),
+
+  // A copy of each accounts row's usage reading and nothing else, which is
+  // all sync:sharedUsage needs. Reading accounts rows for it read their model
+  // lists too (48 of 58 KB on Mike's runners, about 44 MB a day). Kept in step
+  // by setAccounts and upsertAccounts; filled from accounts the first time
+  // either runs on a deployment (backendMarks `usage-readings-filled`).
+  usageReadings: defineTable({
+    runnerId: v.string(),
+    accountId: v.string(),
+    provider: v.string(),
+    email: v.string(),
+    usage: v.object({
+      windows: v.array(v.object({ kind: v.string(), title: v.string(), remainingPercent: v.number(), resetsAt: v.optional(v.string()), detail: v.optional(v.string()) })),
+      readAt: v.string(),
+      source: v.string(),
+      stale: v.optional(v.boolean()),
+      blocked: v.optional(v.boolean()),
+      notice: v.optional(v.string()),
+      resets: v.optional(usageResets),
+    }),
+  })
+    .index('by_runner_account', ['runnerId', 'accountId']),
 
   // APNs tokens for push (step 4), one row per phone install.
   devices: defineTable({

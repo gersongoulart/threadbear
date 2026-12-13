@@ -80,6 +80,16 @@ When('I click the share button', async function (this: ThreadbearWorld) {
   }
 });
 
+When('I click {string} in the share popover', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', title });
+  await this.until('the thread shared', (d) => d.header?.shared === true);
+});
+
+// A real click on the bar's ... button, by its tooltip.
+When('I click the ... button', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'More' });
+});
+
 Then('the share popover is open', async function (this: ThreadbearWorld) {
   assert.match(await this.app.do({ cmd: 'share' }), /popover shown/);
 });
@@ -125,6 +135,13 @@ Then('the Archived note names {string}', async function (this: ThreadbearWorld, 
   await this.until(`the Archived note naming "${title}"`, (d) => {
     const id = d.archivedNote;
     return id && (this.thread(d, title)?.id === id || d.selection?.id === id);
+  });
+});
+
+Then('the Hibernated note names {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`the Hibernated note naming "${title}"`, (d) => {
+    const id = d.archivedNote;
+    return d.archivedNoteHibernated === true && id && (this.thread(d, title)?.id === id || d.selection?.id === id);
   });
 });
 
