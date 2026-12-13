@@ -14,6 +14,13 @@ import { RACY_MS, setRacyMsForTests } from '../../src/look-record.ts';
 import { noFifoReads } from '../../src/no-fifo-reads.ts';
 import { trustedSettings, untrustedSettings } from '../../src/adapters/claude/adapter.ts';
 
+// Patch trust turns down a program found in a PATH folder another user owns
+// (Homebrew's can be), so keep the user's PATH out of these tests, as
+// patch-trust.test.ts does.
+if (process.platform !== 'win32') {
+  process.env.PATH = '/usr/bin:/bin';
+}
+
 // A repo's .claude/settings.json with a SessionStart hook that runs a
 // script of its own, as ~/code/lets-build-it's does.
 function hooked(folder: string, extra: Record<string, unknown> = {}): { settings: string; script: string } {
