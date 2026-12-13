@@ -714,7 +714,16 @@ test('F21 through the real normalizer: a Full access Edit of an untrusted patch 
   assert.deepEqual(t.actions?.map((a) => a.title), ['Ship it']);
 });
 
-test("F21 for Claude settings: an Edit of settings with untrusted hooks doesn't trust them; nor of a script they name that a pull changed", () => {
+test("F21 for Claude settings: an Edit of settings with untrusted hooks doesn't trust them; nor of a script they name that a pull changed", (ctx) => {
+  // Pin PATH on POSIX, as in F4: Homebrew's folder can be owned by another user.
+  if (process.platform !== 'win32') {
+    const savedPath = process.env.PATH;
+    process.env.PATH = ['/usr/bin', '/bin'].join(path.delimiter);
+    ctx.after(() => {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    });
+  }
   const root = tmpDir();
   const dir = path.join(root, 'app');
   const settings = path.join(dir, '.claude', 'settings.json');
