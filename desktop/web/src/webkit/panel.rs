@@ -461,7 +461,13 @@ impl PanelPage {
                 // This expression is supplied by GPUI's pin script or by explicit automation.
                 let task = format!("return await ({expression}\n);");
                 self.view
-                    .eval_in(false, &task, json!({}))
+                    .eval_in(
+                        false,
+                        params["userGesture"].as_bool().unwrap_or(false),
+                        &task,
+                        json!({}),
+                        Some(expression),
+                    )
                     .await
                     .map(|value| json!({"result":{"value":value}}))
             }

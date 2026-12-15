@@ -363,17 +363,36 @@ void tb_wk_size(void *handle, double width, double height, bool dark) {
     host.view.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
 }
 
-void tb_wk_eval(void *handle, bool isolated, const char *body, const char *args, void *context, TBResult result) {
+@interface WKWebView (ThreadbearScriptEvaluation)
+- (void)_callAsyncJavaScript:(NSString *)body arguments:(NSDictionary *)arguments
+    inFrame:(WKFrameInfo *)frame inContentWorld:(WKContentWorld *)world
+    withUserGesture:(BOOL)gesture completionHandler:(void (^)(id, NSError *))completion;
+- (void)_evaluateJavaScriptWithoutUserGesture:(NSString *)script
+    completionHandler:(void (^)(id, NSError *))completion;
+@end
+
+void tb_wk_eval(void *handle, bool isolated, bool gesture, const char *body, const char *args,
+                const char *expression, void *context, TBResult result) {
     TBWebHost *host = (__bridge TBWebHost *)handle;
     NSDictionary *arguments = args ? [NSJSONSerialization JSONObjectWithData:
         [TBString(args) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL] : @{};
-    [host.view callAsyncJavaScript:TBString(body) arguments:arguments inFrame:nil
-        inContentWorld:isolated ? host.world : WKContentWorld.pageWorld
-        completionHandler:^(id value, NSError *error) {
+    WKContentWorld *world = isolated ? host.world : WKContentWorld.pageWorld;
+    void (^completion)(id, NSError *) = ^(id value, NSError *error) {
         NSData *data = error ? nil : [NSJSONSerialization dataWithJSONObject:value ?: NSNull.null
             options:NSJSONWritingFragmentsAllowed error:&error];
         result(context, data.bytes, data.length, error.localizedDescription.UTF8String);
-    }];
+    };
+    if ([host.view respondsToSelector:@selector(_callAsyncJavaScript:arguments:inFrame:inContentWorld:withUserGesture:completionHandler:)]) {
+        [host.view _callAsyncJavaScript:TBString(body) arguments:arguments inFrame:nil
+            inContentWorld:world withUserGesture:gesture completionHandler:completion];
+    } else if (isolated || gesture) {
+        [host.view callAsyncJavaScript:TBString(body) arguments:arguments inFrame:nil
+            inContentWorld:world completionHandler:completion];
+    } else if (expression && [host.view respondsToSelector:@selector(_evaluateJavaScriptWithoutUserGesture:completionHandler:)]) {
+        [host.view _evaluateJavaScriptWithoutUserGesture:TBString(expression) completionHandler:completion];
+    } else {
+        result(context, NULL, 0, "This WebKit cannot evaluate the panel script without a user gesture");
+    }
 }
 
 void tb_wk_snapshot(void *handle, double width, double height, double pixels, void *context, TBResult result) {

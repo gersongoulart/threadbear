@@ -35,8 +35,10 @@ extern "C" {
     fn tb_wk_eval(
         host: *mut c_void,
         isolated: bool,
+        gesture: bool,
         body: *const c_char,
         args: *const c_char,
+        expression: *const c_char,
         context: *mut c_void,
         result: ResultCallback,
     );
@@ -194,10 +196,21 @@ impl View {
     }
 
     async fn eval(&self, body: &str, args: Value) -> Result<Value, String> {
-        self.eval_in(true, body, args).await
+        self.eval_in(true, false, body, args, None).await
     }
 
-    async fn eval_in(&self, isolated: bool, body: &str, args: Value) -> Result<Value, String> {
+    async fn eval_in(
+        &self,
+        isolated: bool,
+        gesture: bool,
+        body: &str,
+        args: Value,
+        expression: Option<&str>,
+    ) -> Result<Value, String> {
+        let expression = expression
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| "invalid script expression")?;
         let body = CString::new(body).map_err(|_| "the script contains a null character")?;
         let args = CString::new(args.to_string()).map_err(|_| "invalid script arguments")?;
         let (send, receive) = oneshot::channel::<Result<Vec<u8>, String>>();
@@ -206,8 +219,12 @@ impl View {
             tb_wk_eval(
                 self.native,
                 isolated,
+                gesture,
                 body.as_ptr(),
                 args.as_ptr(),
+                expression
+                    .as_ref()
+                    .map_or(ptr::null(), |value| value.as_ptr()),
                 Box::into_raw(Box::new(send)).cast(),
                 result,
             )
