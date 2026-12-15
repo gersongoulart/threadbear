@@ -220,16 +220,9 @@ reading column; double-click the handle to reset). A diagram that can't be
 drawn says why above its code. A page is only shown,
 never run: its scripts are off, it can't reach the internet or your files,
 and it can't open anything, so only its own styles, SVG and `data:`
-pictures appear. Your phone draws up to four rich blocks per message; further blocks show their source. The phone captures each preview into a static image and releases its browser within three seconds, with at most two drawing at once. Embedded raster pictures pass the phone’s size and frame checks and become still thumbnails; embedded fonts use the system font. The arrows open a preview full screen. The new desktop app draws
-them with Chromium, which it downloads the first time one needs it: the box
-asks "Show this diagram? It needs the web runtime, a 141 MB download, once."
-with Install web runtime and Not now, and shows the code until then (or
-after Not now, until the app restarts). Settings > Advanced > Web runtime
-says where it's got to and installs it too. If Chromium doesn't start, a
-web panel and that row say why, with Try again, or Restart Threadbear when
-only a new run of the app can try again (Chromium starts once per run);
-the window and what you've typed stay. Its own log is `web-runtime.log` in
-the `web-runtime` folder of Threadbear's data folder.
+pictures appear. Your phone draws up to four rich blocks per message; further blocks show their source. The phone captures each preview into a static image and releases its browser within three seconds, with at most two drawing at once. Embedded raster pictures pass the phone’s size and frame checks and become still thumbnails; embedded fonts use the system font. The arrows open a preview full screen. The Mac app draws them
+with the WebKit that comes with macOS. Settings > Advanced > Web runtime
+shows it as ready from the first launch.
 
 For something that moves or that you can turn around (a 3D model, an
 animation, a small simulation), an agent can show a **live page**: one
@@ -239,24 +232,9 @@ bar with its title and filename; clicking it opens (or focuses) the page in
 the side pane beside the thread, where you can widen it and open or share a
 web copy. On the iPhone the thread shows it as a card with Run (it goes up
 the way pictures in replies do, at most 10 MB; the Android app and the
-website don't run them yet). It stays sealed off: it can't reach the internet
-or read any file but its own, and it can't open anything. On the Mac its
-scripts run only once the web runtime is inside the app, where macOS seals
-Chromium off from your files too: the app puts it there at its next update
-after you install the runtime, and until then the side pane says so. A page
-an agent only pins stays on the Mac.
-
-The installed Mac runner checks the web runtime's CEF pin daily while a
-runtime is installed. Updates and
-`tb status` warn if it is two weeks behind stable, or the check has failed
-for three days, when an agent can update it. While it's only waiting on
-cef-rs, the Rust bindings Threadbear needs for the newer CEF, that's a quiet
-line in the Updates panel, with nothing flagged. Bringing in a Threadbear update carries a newer pin when
-one is available. When an update moves the pin, the app downloads the new
-build by itself if you'd installed the runtime before, rather than ask
-again. Chromium's sandbox is on once the
-runtime is inside the app's own bundle, which the app's updates do, but its
-browser process isn't sandboxed, so keep these updates current.
+website don't run them yet). It stays sealed off: it can't reach the internet, open other sites, or
+read outside the files the preview is allowed to show. On the Mac, the
+page runs in built-in WebKit. A page an agent only pins stays on the Mac.
 
 Text an agent writes for you to send somewhere else (a Slack message, an
 email) comes in a ```` ```slack ````, ```` ```email ```` or
@@ -546,13 +524,8 @@ pictures, fonts and media beside it that its markup names. Script files,
 SVGs and other pages beside it don't load, so a mockup made of several
 HTML or JS files shows only its main page. It's kept off the internet
 too, so a font or picture from the web is left out, and its links don't
-open. Inline scripts run straight away inside that same offline seal once
-the web runtime is inside the app itself, where macOS seals Chromium off
-from your files too: the app puts it there at its next update after you
-install it, and until then a page with scripts stays static with a bar
-saying "Can't run yet". Open the file in your browser to see it with
-everything. The GPUI app shows these pages with its web runtime: until
-that's installed, the pane asks for it where the page would be.
+open. On the Mac, inline scripts run inside that same offline preview in WebKit.
+Open the file in your browser to see it with everything.
 
 When your Threadbear deployment is connected, opening a local HTML preview
 uploads it automatically to your deployment's file storage (UTF-8, up
@@ -3112,10 +3085,8 @@ to open it in your browser instead. Closing a panel, or picking another thread,
 pauses anything it's playing. A panel's address can carry the thread
 it's beside, as `{threadId}` (docs/protocol/patches.md, "Patches"), and an agent
 that has changed a panel's page can have it load afresh as it shows you
-(`show_panel` with `reload`). The desktop app shows a panel's page, and the Convex dashboard, with the same
-Chromium it draws diagrams with: until that's installed the panel asks for
-it (Install web runtime, or Not now) and has Open in browser, and there a
-link to another site always opens in your browser.
+(`show_panel` with `reload`). The Mac app shows web panels and the Convex dashboard in built-in WebKit.
+Links to other sites that you click in the panel open in your browser.
 
 To tell the agent what to change on a panel's page, press the pin on the
 panel's bar and click anything on the page to pin a note to it (Return

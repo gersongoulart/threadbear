@@ -20,7 +20,7 @@ use crate::highlights::{icon, palette, tipped, tipped_as, Palette};
 use crate::push_button::PushButton;
 use crate::spinner::Spinner;
 use crate::style::{self, px};
-use crate::web_runtime::{self, Engine};
+use crate::web_runtime;
 use futures::StreamExt as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
@@ -37,7 +37,6 @@ use threadbear_client::runner::Client;
 use threadbear_core::convex_panel::{self as convex, Choice, Deployment, Key, Login};
 use threadbear_core::highlights::Panel;
 use threadbear_core::inbox::ThreadSummary;
-use threadbear_core::web_runtime::State;
 use threadbear_web::{PanelEvent, PanelKind, PanelPage};
 
 /// Pages kept loaded at once (WebPanelPool.capacity).
@@ -143,9 +142,6 @@ pub(crate) fn init(cx: &mut App) {
             let client = app.client.clone();
             entity.update(cx, |p, _| p.client = Some(client));
             cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-            if let Some(runtime) = web_runtime::runtime(cx) {
-                cx.observe(&runtime, |_, _, cx| cx.notify()).detach();
-            }
         },
     )
     .detach();
@@ -1043,8 +1039,8 @@ fn page_view(
 /// The window's view once Chromium's running here, or what to show until it
 /// is: the question, why not, or a note while it starts.
 fn running(
-    id: &str,
-    wants: &str,
+    _id: &str,
+    _wants: &str,
     main: bool,
     open: Option<Opener>,
     window: &mut Window,
@@ -1058,67 +1054,18 @@ fn running(
             cx,
         ));
     }
-    let Some(runtime) = web_runtime::runtime(cx) else {
-        return Err(away(
-            "There's no web runtime here, so this page opens in your browser.",
+    if web_runtime::available() {
+        native_view(window)
+            .ok_or_else(|| away("The window has no view to show the page in.", open, cx))
+    } else {
+        Err(away(
+            "There's no web runtime for this system yet, so this page opens in your browser.",
             open,
             cx,
-        ));
-    };
-    if runtime.read(cx).state == State::Ready {
-        if runtime.update(cx, |r, cx| r.ensure_engine(cx)) {
-            return native_view(window)
-                .ok_or_else(|| away("The window has no view to show the page in.", open, cx));
-        }
-        return Err(match &runtime.read(cx).engine {
-            Engine::Failed(why) => away_with(
-                &format!("The web runtime didn't start: {why}"),
-                web_runtime::try_again_button("web-panel-try-again", cx),
-                open,
-                cx,
-            ),
-            _ => starting(cx),
-        });
+        ))
     }
-    if let Some(prompt) = web_runtime::prompt(id, wants, cx) {
-        let p = palette(cx);
-        return Err(v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(px(14.))
-            .p(px(24.))
-            .child(div().max_w(px(320.)).child(prompt))
-            .children(open.map(|o| open_button(&o, p, cx)))
-            .into_any_element());
-    }
-    let why = match &runtime.read(cx).state {
-        State::Unavailable => {
-            "There's no web runtime for this system yet, so this page opens in your browser."
-        }
-        _ => "This page shows here once the web runtime is installed (Settings > Advanced).",
-    };
-    Err(away(why, open, cx))
 }
 
-fn starting(cx: &App) -> AnyElement {
-    let secondary = style::secondary_text(cx);
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap(px(10.))
-        .child(Spinner::new().color(secondary).with_size(px(14.)))
-        .child(
-            div()
-                .text_size(px(style::size::LABEL))
-                .text_color(secondary)
-                .child("Starting the web runtime…"),
-        )
-        .into_any_element()
-}
-
-/// A grey line in the middle of the pane (`PaneNote`).
 fn note(text: &str, cx: &App) -> AnyElement {
     crate::files::pane_note(text, palette(cx)).into_any_element()
 }
@@ -1196,7 +1143,7 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
         let key = page_key(kept_as.clone(), pinned);
         let page = panels.read(cx).page(&key).cloned();
         // A key and a reload only mean something with the dashboard here.
-        let here = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).engine == Engine::Running);
+        let here = web_runtime::available();
         // A local deployment's key is the Convex CLI's own: none to make.
         // Its Reload asks the runner again instead, which looks at whether
         // it's running and reads its key afresh.
@@ -2179,28 +2126,14 @@ pub(crate) fn fill_pane_dump(
     };
     let Some(panels) = panels(cx) else { return };
     let p = panels.read(cx);
-    let runtime = web_runtime::runtime(cx).map(|r| r.read(cx));
-    let ready = runtime.is_some_and(|r| r.state == State::Ready && r.engine == Engine::Running);
-    let blocked = match runtime {
-        _ if ready => None,
-        Some(r) if r.asks() => Some(("prompt", String::new())),
-        Some(r) if r.state == State::Ready => Some((
-            "starting",
-            match &r.engine {
-                Engine::Failed(why) => format!("The web runtime didn't start: {why}"),
-                _ => "Starting the web runtime…".into(),
-            },
-        )),
-        Some(r) if r.state == State::Unavailable => Some((
+    let ready = web_runtime::available();
+    let blocked = (!ready).then(|| {
+        (
             "note",
             "There's no web runtime for this system yet, so this page opens in your browser."
-                .into(),
-        )),
-        _ => Some((
-            "note",
-            "This page shows here once the web runtime is installed (Settings > Advanced).".into(),
-        )),
-    };
+                .to_owned(),
+        )
+    });
     let mut web = serde_json::Map::new();
     let page_key;
     let mut buttons: Vec<String> = Vec::new();

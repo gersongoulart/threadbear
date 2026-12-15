@@ -345,17 +345,6 @@ Feature: Web pages in a thread's panels
     And the panel shows the page "Panel home"
 
   # The Swift app has WebKit, so it never asks.
-  @panel.web @web-prompt
-  Scenario: Without the web runtime a url panel asks for it, and still opens in the browser
-    When I open the thread "Add dark mode to the dashboard"
-    And the thread's url panel shows the page server
-    And I show the "mock.page" section of the pane
-    Then the panel asks to install the web runtime
-    When I say Not now to the web runtime
-    Then the panel says "This page shows here once the web runtime is installed (Settings > Advanced)."
-    When I press the control "Open in browser"
-    Then the page server's page opened in the browser
-
   @panel.convex @web-runtime
   Scenario: The Convex panel says what the runner couldn't do
     Given the web runtime is installed

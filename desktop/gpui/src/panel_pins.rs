@@ -118,7 +118,11 @@ async fn run(
     composer: &WeakEntity<Composer>,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    evaluate(page, &format!("{SCRIPT}\n;window.__tbPins.start(); true")).await?;
+    evaluate(
+        page,
+        &format!("(() => {{ {SCRIPT}\n;window.__tbPins.start(); return true; }})()"),
+    )
+    .await?;
     let text = loop {
         cx.background_executor()
             .timer(Duration::from_millis(250))

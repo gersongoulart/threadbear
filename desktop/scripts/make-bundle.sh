@@ -1,12 +1,12 @@
 #!/bin/bash
-# Puts the desktop app's two binaries into a signed .app bundle, with the
+# Puts the desktop app's binary into a signed .app bundle, with the
 # build.json that its crash reports and its self-update go by (the Swift
 # app's build-app.sh writes the same file). install-app.sh uses it, so an
 # install by hand and an update come out the same.
 #
 #   desktop/scripts/make-bundle.sh <binaries dir> <bundle> [<checkout to follow>]
 #
-# <binaries dir> has threadbear-gpui and threadbear-web-helper, built from this
+# <binaries dir> has threadbear-gpui, built from this
 # script's own tree: its commit and its desktop/ tree go in build.json.
 # <checkout to follow> is the repo whose main the installed app follows
 # (default: this script's own), and whose origin says whether it's Mike's
@@ -22,7 +22,7 @@ bundle_id="com.mikerosoft.threadbear.desktop"
 # the rest are all under /usr/bin.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-[ -x "$bins/threadbear-gpui" ] && [ -x "$bins/threadbear-web-helper" ] || { echo "No threadbear-gpui and threadbear-web-helper in $bins." >&2; exit 2; }
+[ -x "$bins/threadbear-gpui" ] || { echo "No threadbear-gpui in $bins." >&2; exit 2; }
 
 # Every caller says where the binaries were built (THREADBEAR_BUILT_ON: a host,
 # or "" for this Mac) except an installed app's older stage-update.sh, which
@@ -34,7 +34,7 @@ export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 # installed again (install-app.sh), which says where it builds.
 if [ -z "${THREADBEAR_BUILT_ON+set}" ]; then
   built_here="$(dirname "$bins")/target/release"
-  for bin in threadbear-gpui threadbear-web-helper; do
+  for bin in threadbear-gpui; do
     cmp -s "$bins/$bin" "$built_here/$bin" || {
       echo "Not making a bundle of binaries that weren't built on this Mac by an updater that doesn't say where it built them: check hosts aren't trusted with what this Mac runs. Install the app again (desktop/scripts/install-app.sh) to get the updater that asks for updateBuildHosts." >&2
       exit 6
@@ -45,12 +45,6 @@ fi
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$bins/threadbear-gpui" "$bundle/Contents/MacOS/threadbear-gpui"
-# Beside the app, where it looks for it: the web runtime's helper processes
-# are copies of it, made in the data folder when Chromium first starts
-# (desktop/gpui/src/web_runtime.rs). Signed first, so the bundle's own
-# signature takes it in as signed code.
-cp "$bins/threadbear-web-helper" "$bundle/Contents/MacOS/threadbear-web-helper"
-codesign --force --sign - "$bundle/Contents/MacOS/threadbear-web-helper" 2>/dev/null
 bundle_version="${THREADBEAR_BUNDLE_VERSION:-0.1}"
 bundle_build="${THREADBEAR_BUNDLE_BUILD:-1}"
 [[ "$bundle_version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "Invalid THREADBEAR_BUNDLE_VERSION: $bundle_version" >&2; exit 2; }
@@ -158,24 +152,6 @@ if [ -z "$identity" ]; then
   identity="-"
   requirements=(--requirements "=designated => identifier \"$bundle_id\"")
 fi
-# The web runtime, if this Mac has it installed: into the bundle, where
-# Chromium's sandbox can reach it, so the app runs it sandboxed and runs
-# agents' live pages (desktop/core/src/web_runtime.rs, put_in_app). Clones on
-# APFS, so no extra disk. The app binary does it, as it knows the build it
-# pins. Its parts are signed first, inside out, so the bundle's own signature
-# takes them in. A public release (CI) has no runtime, and gets none.
-if [ "${THREADBEAR_PUBLIC_RELEASE:-}" != "1" ] && [ "$(uname -s)" = Darwin ]; then
-  THREADBEAR_MAKING_BUNDLE=1 "$bundle/Contents/MacOS/threadbear-gpui" --put-web-runtime-in "$bundle"
-  frameworks="$bundle/Contents/Frameworks"
-  if [ -d "$frameworks" ]; then
-    find "$frameworks" -name '*.dylib' -type f -print0 | while IFS= read -r -d '' lib; do
-      codesign --force --timestamp=none --sign "$identity" "$lib" >/dev/null
-    done
-    for part in "$frameworks"/*.framework "$frameworks"/*.app; do
-      [ -e "$part" ] || continue
-      codesign --force --timestamp=none --sign "$identity" "$part" >/dev/null
-    done
-  fi
-fi
+
 codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null
 echo "Made $bundle ($short, signed: $identity)"
