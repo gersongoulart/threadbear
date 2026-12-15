@@ -288,6 +288,14 @@ Then('only the first of them went to the browser', async function (this: Threadb
   assert.deepEqual(seen, [`${sites().other}/video?0`], `it opened ${JSON.stringify(seen)}`);
 });
 
+Then('only one of the delayed requests went to the browser', async function (this: ThreadbearWorld) {
+  const seen = await openedAfterAMoment(this, 4000);
+  // WebKit can reject the popup inside the deferred navigation's event.
+  // Either accepted request spends the only browser handoff for this click.
+  assert.equal(seen.length, 1, `it opened ${JSON.stringify(seen)}`);
+  assert.ok([`${sites().other}/video?0`, `${sites().other}/video?1`].includes(seen[0]), seen[0]);
+});
+
 for (const [times, count] of [['once', 1], ['twice', 2]] as const) {
   Then(`the link to the other site opened in the browser ${times}`, async function (this: ThreadbearWorld) {
     const seen = await openedAfterAMoment(this);

@@ -99,6 +99,14 @@ static bool TBSeal(WKWebViewConfiguration *config) {
 @property BOOL observesPanel;
 @end
 
+// WebKit reports a script's call to a.click() as LinkActivated and a
+// click's window.open() as Other. Reuse the former Mac app's gesture check.
+static BOOL TBUserInitiated(WKNavigationAction *action) {
+    SEL selector = NSSelectorFromString(@"_isUserInitiated");
+    return [action respondsToSelector:selector] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(action, selector);
+}
+
 static WKContentRuleList *offlineRules;
 static NSMutableArray *ruleWaiters;
 
@@ -187,15 +195,32 @@ static void TBOfflineRules(void (^done)(WKContentRuleList *)) {
         reply(WKNavigationActionPolicyCancel);
         return;
     }
-    if (self.policy && (!action.targetFrame || action.targetFrame.mainFrame)) {
-        BOOL gesture = action.navigationType == WKNavigationTypeLinkActivated ||
-                       action.navigationType == WKNavigationTypeFormSubmitted;
-        int decision = self.policy(self.context, address.UTF8String, gesture, !action.targetFrame);
-        if (!action.targetFrame && decision == 1) [view loadRequest:action.request];
-        reply(action.targetFrame && decision == 1 ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+    if (!action.targetFrame) {
+        // WebKit asks its UI delegate about popups. Let it reach that callback,
+        // which routes the request without creating a window.
+        reply(web ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        return;
+    }
+    if (self.policy && action.targetFrame.mainFrame) {
+        BOOL linkOrForm = action.navigationType == WKNavigationTypeLinkActivated ||
+                          action.navigationType == WKNavigationTypeFormSubmitted;
+        int decision = self.policy(self.context, address.UTF8String,
+                                   linkOrForm && TBUserInitiated(action), false);
+        reply(decision == 1 ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
         return;
     }
     reply(web ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+- (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)config
+    forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
+    NSURL *url = action.request.URL;
+    BOOL web = [url.scheme isEqualToString:@"https"] || [url.scheme isEqualToString:@"http"];
+    if (!self.offline && self.policy && web && TBUserInitiated(action)) {
+        if (self.policy(self.context, url.absoluteString.UTF8String, true, true) == 1) {
+            [view loadRequest:action.request];
+        }
+    }
+    return nil;
 }
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)response
     decisionHandler:(void (^)(WKNavigationResponsePolicy))reply {

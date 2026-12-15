@@ -222,7 +222,7 @@ never run: its scripts are off, it can't reach the internet or your files,
 and it can't open anything, so only its own styles, SVG and `data:`
 pictures appear. Your phone draws up to four rich blocks per message; further blocks show their source. The phone captures each preview into a static image and releases its browser within three seconds, with at most two drawing at once. Embedded raster pictures pass the phone’s size and frame checks and become still thumbnails; embedded fonts use the system font. The arrows open a preview full screen. The Mac app draws them
 with the WebKit that comes with macOS. Settings > Advanced > Web runtime
-shows it as ready from the first launch.
+shows it as ready from the first launch. Offline previews use the WebKit isolation controls available in macOS 14 and later.
 
 For something that moves or that you can turn around (a 3D model, an
 animation, a small simulation), an agent can show a **live page**: one

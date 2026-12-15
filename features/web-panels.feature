@@ -6,9 +6,7 @@ Feature: Web pages in a thread's panels
 
   # The pages are little sites the steps serve on this machine
   # (support/web-pages.ts). The
-  # GPUI app needs its web runtime for them: @web-runtime scenarios are
-  # skipped without TB_WEB_RUNTIME_ARCHIVE (support/web-runtime.ts), which
-  # GitHub's Mac has (desktop.yml).
+  # @web-runtime scenarios use the built-in WebKit on macOS.
 
   Background:
     Given the app is connected to a runner with the demo threads
@@ -206,7 +204,7 @@ Feature: Web pages in a thread's panels
     And I show the "mock.page" section of the pane
     Then the panel shows the page "Panel home"
     When I click the panel page's button "#late-link"
-    Then only the first of them went to the browser
+    Then only one of the delayed requests went to the browser
     And the panel shows the page "Panel home"
 
   # Only web addresses load in a panel: a file from this Mac or a page made
