@@ -790,6 +790,24 @@ test('a login with no settings.json yet: writing one is code, and a saved edit r
 // Threadbear runs the file as code, Threadbear's own patches being unhashed
 // and full of strings that aren't commands.
 const REPO = path.resolve(import.meta.dirname, '..', '..', '..');
+function ownPatchSources(): string[] {
+  // Use files that exist on disk in both a checkout and a source snapshot.
+  const sources = fs.globSync(['.threadbear/**/*', '.claude/**/*'], {
+    cwd: REPO,
+    exclude: ['.claude/settings.local.json', '.claude/worktrees', '**/.git'],
+    withFileTypes: true,
+  }).filter((entry) => entry.isFile()).map((entry) => path.relative(REPO, path.resolve(REPO, entry.parentPath, entry.name)));
+  if (!fs.existsSync(path.join(REPO, '.git'))) return sources;
+  // Match the files sent to a check host, including untracked files Git
+  // doesn't ignore. The glob leaves out tracked files deleted on disk.
+  const shipped = execFileSync('git', ['-C', REPO, '-c', 'core.fsmonitor=false', 'ls-files', '-co', '--exclude-standard', '-z', '--', '.threadbear', '.claude'], {
+    encoding: 'utf8',
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  });
+  const shippedPaths = new Set(shipped.split('\0').map((file) => path.normalize(file)));
+  return sources.filter((file) => shippedPaths.has(file));
+}
+
 function inProject(panelsRoot: string, cwd: string, folder: string, always: string[] = [folder], mode: PermissionMode = 'auto') {
   const home = tmpDir();
   // Only its folders matter here; anything else a thread asks a project is nothing.
@@ -803,18 +821,18 @@ test("Threadbear's own patches don't make every edit ask, from a project folder 
   // Keep the real patch, but scan it in a fixture checkout: trust scans
   // ancestor .claude folders too, which must never be this user's own.
   const main = path.join(root, 'repo');
-  fs.mkdirSync(main);
-  // A developer's ignored settings.local.json or Claude worktrees are
-  // private and must not become part of this committed fixture.
-  const tracked = execFileSync('git', ['-C', REPO, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '.threadbear', '.claude'], { encoding: 'utf8' });
-  for (const file of tracked.split('\0').filter(Boolean)) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
-  for (const file of ['worktree-setup.sh', 'check.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
-  const git = (...args: string[]) => execFileSync('git', ['-C', main, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { stdio: 'pipe' });
-  git('init', '-q', '-b', 'main');
-  git('add', '-A');
-  git('commit', '-qm', 'fixture');
   const repo = path.join(root, 'worktree');
-  git('worktree', 'add', '-qb', 'thread/fixture', repo);
+  for (const file of [...ownPatchSources(), 'worktree-setup.sh', 'check.sh']) {
+    const text = fs.readFileSync(path.join(REPO, file), 'utf8');
+    put(path.join(main, file), text);
+    put(path.join(repo, file), text);
+  }
+  // Trust follows the worktree's gitdir and its backlink to the main
+  // checkout. These files suffice even when the source is a Git-less copy.
+  const record = path.join(main, '.git', 'worktrees', 'fixture');
+  put(path.join(repo, '.git'), `gitdir: ${record}\n`);
+  put(path.join(record, 'gitdir'), `${path.join(repo, '.git')}\n`);
+  put(path.join(record, 'commondir'), '../..\n');
   const elsewhere = path.join(root, 'misc');
   fs.mkdirSync(elsewhere, { recursive: true });
   const { h, thread } = inProject(root, elsewhere, repo, [main]);

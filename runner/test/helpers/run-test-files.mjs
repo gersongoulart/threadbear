@@ -34,6 +34,7 @@
 // The files are paths from runner/, or globs, as node takes them. It
 // exits 1 when a test failed, as node does. Plain .mjs so node loads it
 // without a loader.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +42,85 @@ import { compose } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { run } from 'node:test';
 import * as builtin from 'node:test/reporters';
+
+function executable(file) {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return;
+    fs.accessSync(file, fs.constants.X_OK);
+    return stat;
+  } catch { /* Keep looking along PATH. */ }
+}
+
+async function appleGitPreload() {
+  if (process.platform !== 'darwin' || !process.env.PATH) return;
+  const launcher = '/usr/bin/git';
+  for (const dir of process.env.PATH.split(path.delimiter)) {
+    // The worker or a shell it starts may run in a different directory.
+    if (!path.isAbsolute(dir)) return;
+    const file = `${dir.replace(/\/+$/, '')}/git`;
+    const selected = executable(file);
+    if (!selected) continue;
+    if (file !== launcher) return;
+
+    // Resolve with the parent's HOME and selected DEVELOPER_DIR. Apple's
+    // /usr/bin/git launcher can check the Xcode license once per new HOME.
+    let bin;
+    try {
+      const options = {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
+      };
+      const git = execFileSync('/usr/bin/xcrun', ['--find', 'git'], options).trim();
+      if (!path.isAbsolute(git)) return;
+      const direct = executable(git);
+      if (!direct || (direct.dev === selected.dev && direct.ino === selected.ino)) return;
+
+      // Strict script trust rejects every PATH entry under a temporary
+      // directory or the checkout, even when resolving a different tool.
+      const { inspectPathEntry, resolveProgramOnPath } = await import('../../src/script-trust.ts');
+      const opts = { top: path.resolve(import.meta.dirname, '../../..'), strict: true };
+      const home = fs.realpathSync(os.homedir());
+      if (home.includes(path.delimiter) || !inspectPathEntry(home, opts).ok) return;
+      bin = fs.mkdtempSync(path.join(home, '.tb-test-git-'));
+      // Some Xcode installations are owned by a different account, so
+      // trust rejects a symlink to their Git. Keep a private copy and only
+      // use it if relocating it still finds the selected Git's helpers.
+      const copy = path.join(bin, 'git');
+      fs.copyFileSync(git, copy);
+      fs.chmodSync(copy, 0o500);
+      const checked = resolveProgramOnPath('git', [bin], opts);
+      const env = { ...process.env };
+      delete env.GIT_EXEC_PATH;
+      const probe = { ...options, env };
+      if (!checked.ok || !checked.resolved
+        || execFileSync(copy, ['--exec-path'], probe) !== execFileSync(git, ['--exec-path'], probe)) {
+        removeGitDirectory(bin);
+        return;
+      }
+    } catch {
+      if (bin) removeGitDirectory(bin);
+      return;
+    }
+    process.on('exit', () => removeGitDirectory(bin));
+
+    // node:test takes worker imports but has no worker env option. Insert
+    // the Git-only directory at the launcher's position in the worker's
+    // PATH, preserving earlier entries and leaving the driver's PATH alone.
+    const preload = `
+      const entries = (process.env.PATH ?? '').split(':');
+      const index = entries.indexOf(${JSON.stringify(dir)});
+      if (index !== -1) {
+        entries.splice(index, 0, ${JSON.stringify(bin)});
+        process.env.PATH = entries.join(':');
+      }
+    `;
+    return `data:text/javascript,${encodeURIComponent(preload)}`;
+  }
+}
+
+function removeGitDirectory(bin) {
+  try { fs.rmSync(bin, { recursive: true, force: true }); } catch { /* Best-effort temp cleanup. */ }
+}
 
 const reporters = [];
 const destinations = [];
@@ -180,6 +260,8 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     setTimeout(() => process.exit(code), 10_000).unref();
   });
 }
+const gitPreload = order.length > 0 && await appleGitPreload();
+if (gitPreload) imports.unshift(gitPreload);
 const stream = run({
   files: order.map(([f]) => f),
   concurrency: concurrency === true ? defaultConcurrency() : concurrency,

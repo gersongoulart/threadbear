@@ -24,14 +24,121 @@ import fs from 'node:fs';
 test(${JSON.stringify(name)}, () => { fs.appendFileSync(${JSON.stringify(path.join(dir, 'log'))}, ${JSON.stringify(`${name}\n`)}); ${body} });
 `);
   }
-  const run = (...args: string[]) => {
+  const runWithEnv = (env: NodeJS.ProcessEnv, ...args: string[]) => {
     fs.rmSync(path.join(dir, 'log'), { force: true });
-    const r = spawnSync(process.execPath, [DRIVER, '--test-concurrency=1', ...args], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    const r = spawnSync(process.execPath, [DRIVER, '--test-concurrency=1', ...args], { cwd: dir, encoding: 'utf8', timeout: 60_000, env });
     const log = fs.existsSync(path.join(dir, 'log')) ? fs.readFileSync(path.join(dir, 'log'), 'utf8').trim().split('\n') : [];
     return { status: r.status, out: r.stdout + r.stderr, log };
   };
-  return { dir, run };
+  return { dir, run: (...args: string[]) => runWithEnv(process.env, ...args), runWithEnv };
 }
+
+function gitWorkers(t: { after: (fn: () => void) => void }) {
+  // Give the nested driver a suite home outside the outer worker's temp
+  // tree. The workers it starts still run clean-env and get private homes.
+  const home = fs.mkdtempSync(path.join(os.userInfo().homedir, '.tb-test-driver-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const trustModule = pathToFileURL(path.join(helpers, '../../src/script-trust.ts')).href;
+  const worker = `return (async () => {
+    const { execFileSync } = process.getBuiltinModule('node:child_process');
+    const git = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const version = git === '/usr/bin/git' ? '' : execFileSync('/bin/sh', ['-c', 'git --version'], { encoding: 'utf8' }).trim();
+    if (version === 'direct-git') {
+      const { resolveProgramOnPath } = await import(${JSON.stringify(trustModule)});
+      for (const program of ['sh', 'git']) {
+        const trust = resolveProgramOnPath(program, process.env.PATH.split(':'), { top: process.cwd(), strict: true });
+        if (!trust.ok || !trust.resolved) throw new Error(program + ': ' + (trust.reason ?? 'unresolved'));
+      }
+    }
+    fs.appendFileSync(process.env.WORKER_LOG, JSON.stringify({ git, version, home: process.env.HOME }) + '\\n');
+  })();`;
+  const f = files(t, { a: worker, b: worker });
+  const discoveries = path.join(f.dir, 'discoveries');
+  const workers = path.join(f.dir, 'workers');
+  const preload = path.join(f.dir, 'mock-xcrun.mjs');
+  // Stand in for Xcode, whose selected tools and license vary by machine.
+  // Leave worker subprocesses and their PATH lookups real.
+  fs.writeFileSync(preload, `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    if (process.argv[1] === ${JSON.stringify(DRIVER)}) {
+      const exec = cp.execFileSync;
+      cp.execFileSync = (file, args, ...rest) => {
+        if (file !== '/usr/bin/xcrun') return exec(file, args, ...rest);
+        assert.deepEqual(args, ['--find', 'git']);
+        fs.appendFileSync(${JSON.stringify(discoveries)}, JSON.stringify({
+          home: process.env.HOME, developerDir: process.env.DEVELOPER_DIR
+        }) + '\\n');
+        if (!process.env.XCRUN_GIT) throw new Error('xcrun failed');
+        return process.env.XCRUN_GIT + '\\n';
+      };
+      syncBuiltinESMExports();
+    }
+  `);
+  const readRows = (file: string) => fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, string>)
+    : [];
+  const run = (git?: string, workerPath = '/usr/bin:/bin', parentHome = home) => {
+    fs.rmSync(discoveries, { force: true });
+    fs.rmSync(workers, { force: true });
+    const r = f.runWithEnv({
+      ...process.env, PATH: workerPath, WORKER_LOG: workers,
+      HOME: parentHome, USERPROFILE: parentHome,
+      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+      DEVELOPER_DIR: '/selected/Xcode/Contents/Developer',
+      XCRUN_GIT: git ?? '',
+    }, `--import=${pathToFileURL(path.join(helpers, 'clean-env.ts')).href}`, 'test/*.test.mjs');
+    assert.equal(r.status, 0, r.out);
+    return { discoveries: readRows(discoveries), workers: readRows(workers) };
+  };
+  return { dir: f.dir, home, run };
+}
+
+test('macOS resolves Apple Git once before isolating each worker and passes it to worker shells', { skip: process.platform !== 'darwin' }, (t) => {
+  const f = gitWorkers(t);
+  const tools = path.join(f.home, 'Xcode Tools');
+  fs.mkdirSync(tools);
+  const direct = path.join(tools, 'git');
+  fs.writeFileSync(direct, '#!/bin/sh\necho direct-git\n', { mode: 0o700 });
+  const { discoveries, workers } = f.run(direct);
+  assert.deepEqual(discoveries, [{ home: f.home, developerDir: '/selected/Xcode/Contents/Developer' }]);
+  assert.equal(workers.length, 2);
+  assert.notEqual(workers[0].home, workers[1].home);
+  for (const worker of workers) assert.match(path.basename(worker.home), /^tb-unit-home-/);
+  const git = workers[0].git;
+  assert.deepEqual(workers.map((worker) => worker.version), ['direct-git', 'direct-git']);
+  assert.equal(workers[1].git, git);
+  assert.notEqual(git, '/usr/bin/git');
+  assert.equal(path.basename(git), 'git');
+  assert.ok(!fs.existsSync(path.dirname(git)), 'the suite removed its Git directory');
+
+  const fallback = f.run(direct, '/usr/bin:/bin', f.dir);
+  assert.deepEqual(fallback.workers.map((worker) => worker.git), ['/usr/bin/git', '/usr/bin/git']);
+});
+
+test('macOS preserves a custom Git and falls back when Apple Git discovery is unusable', { skip: process.platform !== 'darwin' }, (t) => {
+  const f = gitWorkers(t);
+  const custom = path.join(f.dir, 'git');
+  fs.writeFileSync(custom, '#!/bin/sh\necho custom-git\n', { mode: 0o700 });
+  const inherited = f.run(undefined, `${f.dir}:/usr/bin:/bin`);
+  assert.deepEqual(inherited.discoveries, []);
+  assert.deepEqual(inherited.workers.map((worker) => worker.git), [custom, custom]);
+  assert.deepEqual(inherited.workers.map((worker) => worker.version), ['custom-git', 'custom-git']);
+
+  const launcher = path.join(f.dir, 'launcher');
+  fs.symlinkSync('/usr/bin/git', launcher);
+  const nonExecutable = path.join(f.dir, 'nonExecutable');
+  fs.writeFileSync(nonExecutable, '');
+  const relativeHelpers = path.join(f.dir, 'relative-helpers');
+  fs.writeFileSync(relativeHelpers, '#!/bin/sh\necho "$0"\n', { mode: 0o700 });
+  for (const candidate of [undefined, '/usr/bin/git', launcher, nonExecutable, relativeHelpers, path.join(f.dir, 'missing')]) {
+    const fallback = f.run(candidate);
+    assert.equal(fallback.discoveries.length, 1);
+    assert.deepEqual(fallback.workers.map((worker) => worker.git), ['/usr/bin/git', '/usr/bin/git']);
+  }
+});
 
 test('files run longest first by the times kept, new ones before them all, and each run writes its times', (t) => {
   const f = files(t, { a: '', b: '', c: '', d: '' });
