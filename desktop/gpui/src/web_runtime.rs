@@ -74,7 +74,8 @@ async fn smoke(save: Option<&str>) -> Result<Value, String> {
     .await?;
     let png = drawing.light;
     if let Some(path) = save {
-        std::fs::write(path, &png).map_err(|why| why.to_string())?;
+        threadbear_core::private_file::write(std::path::Path::new(path), &png)
+            .map_err(|why| why.to_string())?;
     }
     let (width, height) = threadbear_web::png_size(&png).ok_or("WebKit did not return a PNG")?;
     Ok(json!({ "ok": true, "width": width, "height": height, "bytes": png.len() }))
