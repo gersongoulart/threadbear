@@ -52,11 +52,6 @@ const ALLOWED_LINES: &[(&str, &str, usize)] = &[
         1,
     ),
     (
-        "gpui/src/web_runtime.rs",
-        "std::fs::write(path, &png).map_err(|e| format!(\"couldn't save the picture: {e}\"))?;",
-        1,
-    ),
-    (
         "gpui/src/automation_screenshot.rs",
         "std::fs::write(path, encoded.into_inner())?;",
         1,
