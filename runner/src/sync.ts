@@ -5862,7 +5862,9 @@ export class ConvexSync {
       post: (kind, fn, args) => this.post(kind, fn, args),
       ...(subscriber ? { subscribe: (fn: string, args: Record<string, unknown>, onUpdate: (v: unknown) => void, onError: (e: Error) => void) => subscriber.subscribe(fn, args, onUpdate, onError) } : {}),
       key: this.deps.key,
-      apiVersion: this.backendApiVersion ?? 0,
+      // Our December 13 backend also reported 138, but dropped Mike's new
+      // relay fields. Use their common relay capabilities until it updates.
+      apiVersion: this.backendApiVersion === 138 ? 137 : (this.backendApiVersion ?? 0),
       upload: (url: string, bytes: Uint8Array, mediaType: string) => this.upload(url, bytes, mediaType),
       // Pictures pasted into another runner's messages, for the app
       // (relay.ts readFile): from file storage, https or this Mac only, at

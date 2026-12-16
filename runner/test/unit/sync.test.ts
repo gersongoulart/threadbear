@@ -2215,6 +2215,21 @@ test('the backend API version from the heartbeat shows in status, and an old bac
   await old.sync.stop();
 });
 
+test('relay uses only shared capabilities when backend API 138 could be the older fork', async () => {
+  for (const version of [137, 138, 139, BACKEND_API_VERSION]) {
+    const { sync } = setup({ answer: fn => fn === 'sync:heartbeat' ? { apiVersion: version } : null });
+    sync.start();
+    try {
+      await sync.flushNow();
+      await tick();
+      assert.equal(sync.status().backend?.apiVersion, version);
+      assert.equal(sync.relaySource()?.apiVersion, version === 138 ? 137 : version);
+    } finally {
+      await sync.stop();
+    }
+  }
+});
+
 const PNG_A = makePng(8, 8);
 const PNG_B = makePng(16, 16);
 
