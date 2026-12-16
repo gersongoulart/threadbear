@@ -334,7 +334,7 @@ forks. Older replies whose baseline cannot be reconstructed reliably are
 refused rather than recharging copied spend.
 
 The GPUI thread menu and `/fork` open the same chooser. Clients show the action when
-`hello.experiments` advertises it. The fork's backend API 124 supports owner-key relay
+`hello.experiments` advertises it. The fork's backend API 138 supports owner-key relay
 calls for preview and creation. For a selected reply the relay calls `threads.forkInfoAt`
 and `threads.forkAt` on the owner, so older owners refuse the request. Virtual runners
 refuse forks because they host only their assigned thread. Phone and web mirror the

@@ -7,14 +7,12 @@
 // window shows the question and the block's source instead.
 use crate::rich_boxes::{self, Drawing};
 use crate::style::{self, px, size};
-use crate::web_runtime::{self, Engine};
 use gpui_kit::component::{v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 #[cfg(target_os = "macos")]
 use std::rc::Rc;
-use threadbear_core::rich_block::{RichBlock, RichKind};
-use threadbear_core::web_runtime::State;
+use threadbear_core::rich_block::RichBlock;
 
 /// Whether a script drives this app: its windows stay where they are, as the
 /// Swift app's tuck themselves behind.
@@ -92,18 +90,14 @@ struct RichWindow {
     #[cfg(target_os = "macos")]
     page: Option<Rc<threadbear_web::Page>>,
     failed: Option<String>,
+    #[cfg(target_os = "macos")]
+    loading: bool,
     _subs: Vec<Subscription>,
 }
 
 impl RichWindow {
     fn new(block: RichBlock, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subs = Vec::new();
-        // The runtime installed or started, or the diagram drawn: try again.
-        if let Some(runtime) = web_runtime::runtime(cx) {
-            subs.push(cx.observe_in(&runtime, window, |this, _, window, cx| {
-                this.make_page(window, cx)
-            }));
-        }
         if let Some(store) = rich_boxes::store(cx) {
             subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
                 this.make_page(window, cx)
@@ -125,6 +119,8 @@ impl RichWindow {
             #[cfg(target_os = "macos")]
             page: None,
             failed: None,
+            #[cfg(target_os = "macos")]
+            loading: false,
             _subs: subs,
         };
         this.make_page(window, cx);
@@ -134,19 +130,7 @@ impl RichWindow {
     /// The page, once the runtime's running and (for a diagram) it's drawn.
     #[cfg(target_os = "macos")]
     fn make_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page.is_some() || self.failed.is_some() {
-            return;
-        }
-        let Some(runtime) = web_runtime::runtime(cx) else {
-            return;
-        };
-        if runtime.read(cx).state != State::Ready
-            || !runtime.update(cx, |r, cx| r.ensure_engine(cx))
-        {
-            if let Engine::Failed(why) = &runtime.read(cx).engine {
-                self.failed = Some(why.clone());
-                cx.notify();
-            }
+        if self.page.is_some() || self.failed.is_some() || self.loading {
             return;
         }
         let Some(store) = rich_boxes::store(cx) else {
@@ -159,11 +143,28 @@ impl RichWindow {
             self.failed = Some("the window has no view to show it in".into());
             return;
         };
-        match threadbear_web::Page::sealed(parent, &html) {
-            Ok(page) => self.page = Some(Rc::new(page)),
-            Err(why) => self.failed = Some(why),
-        }
-        cx.notify();
+        // SAFETY: native_view gives the live window's AppKit view on the main thread.
+        let page = match unsafe { threadbear_web::Page::sealed(parent) } {
+            Ok(page) => Rc::new(page),
+            Err(why) => {
+                self.failed = Some(why);
+                cx.notify();
+                return;
+            }
+        };
+        self.loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = page.load(html).await;
+            let _ = this.update(cx, |window, cx| {
+                window.loading = false;
+                match result {
+                    Ok(()) => window.page = Some(page),
+                    Err(why) => window.failed = Some(why),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -177,6 +178,7 @@ impl RichWindow {
         Some(
             canvas(
                 move |bounds, _window, _cx| {
+                    page.set_hidden(false);
                     page.set_bounds(
                         f32::from(bounds.origin.x),
                         f32::from(bounds.origin.y),
@@ -233,19 +235,11 @@ impl Render for RichWindow {
                 .cloned()),
             Some(Drawing::Queued | Drawing::InProgress)
         );
-        let wants = match self.block.kind {
-            RichKind::Mermaid => "this diagram",
-            RichKind::Html => "this page",
-        };
-        let top = match (
-            &self.failed,
-            web_runtime::prompt(&format!("rich-window-{}", self.block.id), wants, cx),
-        ) {
-            (Some(why), _) => Some(note(format!("Couldn't show this: {why}")).into_any_element()),
-            (None, Some(prompt)) => Some(prompt),
-            (None, None) if drawing => Some(note("Drawing it…".into()).into_any_element()),
-            _ => None,
-        };
+        let top = self
+            .failed
+            .as_ref()
+            .map(|why| note(format!("Couldn't show this: {why}")))
+            .or_else(|| drawing.then(|| note("Drawing it…".into())));
         v_flex()
             .id("rich-window-source")
             .size_full()

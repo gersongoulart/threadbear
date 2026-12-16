@@ -378,9 +378,6 @@ fn initial_bounds(settings: &Settings, cx: &App) -> Bounds<Pixels> {
 static ALLOCATOR: svg_worker::Capped = svg_worker::Capped;
 
 fn main() {
-    // make-bundle.sh asking for the web runtime in a bundle: does that and
-    // exits (web_runtime.rs).
-    web_runtime::put_in_bundle_if_asked();
     // Started again to draw one picture's SVG: does that and exits, before
     // anything else (svg_worker.rs).
     svg_worker::serve_if_asked();
@@ -443,8 +440,6 @@ fn main() {
         composer_media::install(cx);
         // The main thread watched for freezes from here on (hang_watch.rs).
         hang_watch::start(cx);
-        // Whether the web runtime is installed; nothing starts until a page needs it.
-        web_runtime::init(cx);
         // The diagrams and pages in replies, drawn through it.
         rich_boxes::init(cx);
         // And the panels' pages, the Convex dashboard's among them.

@@ -14,7 +14,7 @@
 // A block plugin of the kit's, as the drafts are: draft_boxes.rs says why
 // that, rather than the reply split around the box.
 use crate::style::{self, px, size};
-use crate::web_runtime::{self, Engine};
+use crate::web_runtime;
 use futures::future::{select, Either};
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
@@ -30,7 +30,6 @@ use threadbear_core::rich_block::{
     self as rich, png_cost, FrameBudget, PictureBudget, RichBlock, RichKind, RichViewState,
     INLINE_PAD,
 };
-use threadbear_core::web_runtime::State;
 
 /// What the kit calls the box's nodes.
 const NODE: &str = "rich-box";
@@ -256,56 +255,29 @@ struct Shared(Entity<RichStore>);
 impl Global for Shared {}
 
 pub(crate) fn init(cx: &mut App) {
-    let store = cx.new(|cx| {
-        let mut subs = Vec::new();
-        // The runtime installed or started: draw what's waiting.
-        if let Some(runtime) = web_runtime::runtime(cx) {
-            subs.push(cx.observe(&runtime, |store: &mut RichStore, runtime, cx| {
-                let (ready, failed) = {
-                    let r = runtime.read(cx);
-                    (
-                        r.state == State::Ready,
-                        if let Engine::Failed(why) = &r.engine {
-                            Some(why.clone())
-                        } else {
-                            None
-                        },
-                    )
-                };
-                if ready && !store.asked.is_empty() {
-                    store.asked.clear();
-                    cx.notify();
-                }
-                if let Some(why) = failed {
-                    store.fail_queued(&why, cx);
-                }
-                store.pump(cx);
-            }));
-        }
-        RichStore {
-            states: HashMap::new(),
-            state_order: VecDeque::new(),
-            showing_source: HashSet::new(),
-            views: HashMap::new(),
-            viewport_bounds: HashMap::new(),
-            card_bounds: HashMap::new(),
-            hovered: None,
-            active: None,
-            drag: None,
-            pictures: PictureBudget::new(PictureBudget::<(Arc<Image>, Arc<Image>)>::BYTES),
-            let_go: Vec::new(),
-            textures: HashMap::new(),
-            in_frame: FrameBudget::default(),
-            frame_images: HashMap::new(),
-            frame_hooked: false,
-            queue: VecDeque::new(),
-            asked: HashSet::new(),
-            busy: false,
-            copied: HashMap::new(),
-            windows: HashMap::new(),
-            window_pages: HashMap::new(),
-            _subs: subs,
-        }
+    let store = cx.new(|_| RichStore {
+        states: HashMap::new(),
+        state_order: VecDeque::new(),
+        showing_source: HashSet::new(),
+        views: HashMap::new(),
+        viewport_bounds: HashMap::new(),
+        card_bounds: HashMap::new(),
+        hovered: None,
+        active: None,
+        drag: None,
+        pictures: PictureBudget::new(PictureBudget::<(Arc<Image>, Arc<Image>)>::BYTES),
+        let_go: Vec::new(),
+        textures: HashMap::new(),
+        in_frame: FrameBudget::default(),
+        frame_images: HashMap::new(),
+        frame_hooked: false,
+        queue: VecDeque::new(),
+        asked: HashSet::new(),
+        busy: false,
+        copied: HashMap::new(),
+        windows: HashMap::new(),
+        window_pages: HashMap::new(),
+        _subs: Vec::new(),
     });
     cx.set_global(Shared(store));
 }
@@ -382,7 +354,7 @@ impl RichStore {
             cx.notify();
             return;
         }
-        let ready = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).state == State::Ready);
+        let ready = web_runtime::available();
         if !ready {
             self.asked.insert(key);
             return;
@@ -403,28 +375,9 @@ impl RichStore {
         self.pump(cx);
     }
 
-    fn fail_queued(&mut self, why: &str, cx: &mut Context<Self>) {
-        for (key, _, _) in std::mem::take(&mut self.queue) {
-            self.remember(
-                key,
-                Drawing::Failed(format!("the web runtime didn't start: {why}")),
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    /// Draws the next block, if Chromium's up and nothing else is drawing:
-    /// one at a time, as the pages are shared.
+    /// Draws the next block, one at a time.
     fn pump(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.queue.is_empty() {
-            return;
-        }
-        let Some(runtime) = web_runtime::runtime(cx) else {
-            return;
-        };
-        if !runtime.update(cx, |r, cx| r.ensure_engine(cx)) {
-            // Starting: the runtime says when it's up (the observer above).
             return;
         }
         let Some((key, block, zoom)) = self.queue.pop_front() else {
@@ -967,10 +920,7 @@ async fn draw(
     let timer = cx.background_executor().timer(TIMEOUT);
     match select(Box::pin(drawing), Box::pin(timer)).await {
         Either::Left((result, _)) => result,
-        Either::Right(_) => {
-            threadbear_web::reset_rich();
-            Err("it took too long".into())
-        }
+        Either::Right(_) => Err("it took too long".into()),
     }
 }
 
@@ -1912,10 +1862,6 @@ fn resize_bar(
 /// The source, under why it couldn't be drawn or the question about the
 /// runtime, if there's one.
 fn source_body(block: &RichBlock, state: &Option<Drawing>, cx: &App) -> AnyElement {
-    let wants = match block.kind {
-        RichKind::Mermaid => "this diagram",
-        RichKind::Html => "this page",
-    };
     let failure = match state {
         Some(Drawing::Failed(why)) => Some(why.clone()),
         _ => None,
@@ -1941,10 +1887,6 @@ fn source_body(block: &RichBlock, state: &Option<Drawing>, cx: &App) -> AnyEleme
                     .child(format!("Couldn't draw this: {why}")),
             )
         })
-        .when_some(
-            web_runtime::prompt(&format!("rich-{}", block.id), wants, cx),
-            |d, prompt| d.child(prompt),
-        )
         .child(code)
         .into_any_element()
 }
@@ -1962,7 +1904,6 @@ pub(crate) fn dump(text: &str, cx: &App) -> Option<Value> {
     let store = store(cx)?;
     let s = store.read(cx);
     let zoom = style::zoom_percent();
-    let asks = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).asks());
     let out: Vec<Value> = blocks
         .iter()
         .map(|block| {
@@ -1978,7 +1919,7 @@ pub(crate) fn dump(text: &str, cx: &App) -> Option<Value> {
                     Some(Drawing::Failed(why)) => format!("failed: {why}"),
                     None => "waiting".to_owned(),
                 },
-                "asks": asks && !drawn,
+                "asks": false,
                 "copy": if s.just_copied(block) { "Copied" } else { "Copy" },
             });
             if let Some(Drawing::Drawn { width, height, .. }) = state {
@@ -2024,9 +1965,6 @@ pub(crate) fn watch(cx: &mut Context<crate::thread::ThreadPane>) -> Vec<Subscrip
     let mut subs = Vec::new();
     if let Some(store) = store(cx) {
         subs.push(cx.observe(&store, |pane, _, cx| pane.rich_changed(cx)));
-    }
-    if let Some(runtime) = web_runtime::runtime(cx) {
-        subs.push(cx.observe(&runtime, |pane, _, cx| pane.rich_changed(cx)));
     }
     subs
 }

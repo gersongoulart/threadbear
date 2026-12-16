@@ -108,7 +108,6 @@ unvouched-upgrade.test.ts
 update.test.ts
 updates.test.ts
 upstream-refs.test.ts
-web-runtime-update.test.ts
 worktrees-borrows.test.ts
 worktrees-cleanup.test.ts
 worktrees-landing.test.ts

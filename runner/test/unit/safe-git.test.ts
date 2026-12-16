@@ -247,6 +247,9 @@ test('untrustedGit runs no diff.external, and only the commands it has been look
   const destination = path.join(root, 'safe-worktree');
   assert.ok((await untrustedGit(repo, ['worktree', 'add', '--detach', destination, 'HEAD'], quiet)).ok);
   assert.equal(fs.existsSync(marker), false, 'worktree checkout does not execute a repo hook');
+  const refused = await untrustedGit(repo, ['worktree', 'remove', destination], quiet);
+  assert.equal(refused.ok, false);
+  assert.match(refused.stderr, /remove without --force/);
   assert.ok((await untrustedGit(repo, ['worktree', 'remove', '--force', destination], quiet)).ok);
   assert.equal(fs.existsSync(marker), false);
   assert.throws(() => untrustedGitSync(repo, ['diff']), /listings/);

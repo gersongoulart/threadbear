@@ -174,40 +174,13 @@ output cannot renew image work. Rejected oversized output imports no images.
   checks there's room for all that before it starts. Its
   output is in setup's terminal. Deleting
   `~/Library/Caches/Threadbear/rust` takes that Rust off again.
-- **The GPUI app's web runtime, only if you install it** (its Install web
-  runtime button, or Settings > Advanced > Web runtime; nothing is fetched
-  until you press one): Chromium, as CEF's official minimal build 158.0.7,
-  downloaded once from Spotify's CEF builds (141 MB, checked against the
-  size and hashes pinned in `desktop/core/src/web_runtime.rs` before
-  anything is unpacked), into
-  `~/Library/Application Support/Threadbear/web-runtime/` (about 330 MB):
-  the framework and five small "Threadbear Helper" apps beside it, copies
-  of the GPUI app's own `threadbear-web-helper`, in `Threadbear
-  Web.bundle` in a folder named for the build; `profile/`, Chromium's own
-  folder, where the web panels' sign-ins and site storage are kept between
-  launches (its cookies aren't locked with a Keychain key, as Chromium
-  would otherwise ask the Keychain for one: they're protected by your
-  account's file permissions); and
-  `web-runtime.log`, Chromium's warnings. The download goes through
-  `download/` and is deleted once it's unpacked. When an update to the
-  installed app moves the pinned build and an older one was installed
-  here, the app downloads the new build by itself (same checks), then
-  deletes the older one's folder. Chromium runs inside the
-  GPUI app's own process, started the first time something needs it, and
-  its helpers as child processes of the app (its renderers, GPU and network
-  processes), all stopping when the app quits. Each time the app is built
-  into its bundle (installed or updated) with the runtime installed,
-  `desktop/scripts/make-bundle.sh` puts a copy of the framework and the
-  helpers in the bundle's `Contents/Frameworks` too (APFS clones, so no
-  extra disk on a Mac's own drive) and signs them with it: Chromium's own
-  process sandbox reaches only a runtime inside the app's bundle, so the
-  app runs that copy with the sandbox on, and the data folder's copy, with
-  it off, only until then. An agent's live page runs only with it on
-  (`desktop/web/src/mac/host.rs`, `desktop/core/src/web_runtime.rs`
-  `InApp`). Removing the `web-runtime` folder uninstalls it; the bundle's
-  copy goes at the next update. The pictures it draws of ```` ```mermaid ```` and
-  ```` ```html ```` blocks go in `~/Library/Caches/Threadbear/rich` (below). Diagrams use the
-  Pele bundled with the app.
+- **WebKit:** the Mac app uses the web engine that comes with macOS.
+  Web panels can keep site data in WebKit’s normal app storage. Offline
+  views and the embedded Convex dashboard use separate nonpersistent data
+  stores. If an earlier release installed Chromium under
+  `~/Library/Application Support/Threadbear/web-runtime/`, the app leaves
+  those files in place for rollback. Its rendered diagrams and HTML reply
+  pictures go in `~/Library/Caches/Threadbear/rich` (below).
 - **A LaunchAgent:** `~/Library/LaunchAgents/com.mikerosoft.threadbear.runner.plist`,
   which keeps the runner going while you're logged in. A runner on a Linux
   server (INSTALL.md, section 6) has a systemd user service in its place,
@@ -1441,8 +1414,6 @@ output cannot renew image work. Rejected oversized output imports no images.
 | threadbear.mikecann.app | Mike (the What's new page) | Only in a fork, while one of Mike's releases is waiting: at each release check (every 6 hours) the runner reads `/changelog.json` (about 20 KB, 15-second timeout, nothing sent with it), and the GPUI app then downloads the pictures of the cards its Updates panel shows (at most 4 MB each, public addresses only), once each while it runs. Nothing from it is run or merged. |
 | GitHub | Mike's repo | Release tags fetched every 6 hours (15 minutes after a failed look); the fork at setup; from `tb land`, through your `gh`, a marked workflow's recent runs on main; after a thread pushes, runs `gh workflow run` or `gh run rerun`, or passes `waitForRuns` to `end_turn`, through your `gh`, the workflow runs it set off while any are queued or running (`runner/src/ci-runs.ts`); when you open a PR link or view Highlights' Pull requests in the desktop app, through your `gh`, that PR, its diff, its checks, its repo's merge settings, and the status/state of PRs a thread links to; while any PR's auto-fix wand is on, which it is from the start for a PR a thread opens in a repo of the login `gh` is signed in as (or one `prAutoFixAlso` names and `prAutoFixNever` doesn't) unless Settings > Code review > Pull requests is off (`"prAutoFix": false`) (`runner/src/pr-watch.ts`, state in `pr-watch.json`, optional rules in `~/.threadbear/pr-auto-fix.md`), a GraphQL look at the watched PRs that are due one, 40 to a call: each a minute apart in its first quiet hour, then every 5 minutes for a day, 15 for a week and hourly after, and a PR watched by itself is dropped after 30 quiet days; a check-up comment on Mike's check-ups Discussion, through your `gh`, only after you say Send on its card (`runner/src/checkup.ts`); and only when you press its button, a merge, close, reopen, review or the comment you typed (`runner/src/github-pr.ts`). A runner that publishes releases (`releases.publish`) also pushes a settled main and each release tag to your origin, reads that commit's Actions runs from api.github.com (no token), and starts each new release's Mac build through your `gh` (`runner/src/upstream.ts`) |
 | github.com/mikecann/threadbear releases | Mike | Only with the `runnerScreens` experiment on and a Mac's Screen switched on (`runner/src/screen.ts`): that Mac downloads the pinned Voxl tarball (`voxl/<version>` release, which GitHub redirects to its own file storage) once per Voxl version, and checks its SHA-256 before using it |
-| index.crates.io | crates.io (Rust's package registry) | With the daily CEF check above, the installed Mac runner reads `/3/c/cef`, the list of published releases of cef-rs (CEF's Rust bindings), so the warning can say whether a newer CEF can be moved to yet. It sends nothing else and keeps only the newest version in `<home>/runner/web-runtime-check.json`. |
-| cef-builds.spotifycdn.com | Spotify (CEF's official builds) | The installed Mac runner, only while a web runtime is installed, reads `/index.json` once a day, a minute after starting if due, to warn when this release's CEF pin is over 14 days behind stable (or checks fail for 3 days). Dev runners/tests do not poll; `THREADBEAR_CLI_UPDATES=off` disables it too. It sends no user content and stores the check in `<home>/runner/web-runtime-check.json`. From the GPUI app, only when you press Install web runtime: one download of the pinned build (141 MB), which nothing is sent with. Threadbear will publish its own signed copy later. Chromium itself then goes online only for the pages the GPUI app's web panels show; its own background requests are off (`--disable-background-networking`), and an agent's html and diagrams reach nothing (`desktop/web/src/mac/sealed.rs`). |
 | downloads.claude.ai, registry.npmjs.org, github.com/openai/codex | Anthropic, npm, OpenAI | CLI version checks and installs (Codex's archives come from its GitHub releases, checked against pins in the runner first); `npm ci` |
 | Anthropic, OpenAI | yours | Your threads, through the official CLIs on your own logins, and small jobs' text (titles, summaries, the librarian and fuzzy Wake when…) on whichever pool and provider order you pick in Settings > Models (Claude first, then Codex by default, using isolated `codex exec` with tools disabled). An approval card in a thread on Auto, with the thread's first and latest messages, goes to Opus through the same CLI so it can decide in your place. With Settings > Notifications > Quiet inbox (`"quietInbox": true`, off by default) on, when one of your own threads finishes with nothing for you, your last message to it and the agent's reply go to Opus (or Codex when the pool's Claude logins are out of room) through the same CLI to guess whether you needed to see it (not for a thread in a private folder). Unless you turn off Settings > Code review (`"labReview": false`), a thread's code change, with your message and the agent's reply, goes to your other provider's CLI as a review thread, as if you'd started one (or a fresh session of the same provider, with no other login). After a turn fails because the API couldn't be reached (or an ACP turn stalls while offline or after laptop sleep), the runner itself opens (and straight away closes) a verified TLS connection to that provider's API on port 443 (api.anthropic.com, chatgpt.com, api2.cursor.sh, cli-chat-proxy.grok.com, cloudcode-pa.googleapis.com, or for OpenCode the selected model vendor's API host — generativelanguage.googleapis.com, api.anthropic.com, api.openai.com, api.x.ai, openrouter.ai — falling back to opencode.ai): 5 seconds after, then twice as long each time up to once a minute (resetting to 5 seconds when the Mac wakes from sleep), for at most 24 hours, until one succeeds and the thread carries on. No application data is sent over it; through a proxy (`HTTPS_PROXY`), the proxy is asked to connect to that host (`runner/src/net-probe.ts`). |
 | OpenCode's Zen (opencode.ai), models.dev, and whichever providers you've logged it into | theirs | Only with a thread on OpenCode: that thread's prompts and tool output, through the official CLI, and small jobs' text when a pool with OpenCode logins is picked for them in Settings (according to your provider order, or when earlier providers in the pool are out of room) |
@@ -1533,7 +1504,7 @@ sealed review pane.
 
 An HTML file opened in the side pane (a mockup or report an agent made,
 a page in a project) talks to nothing. The app shows the page in its web runtime, from an
-address of its own (`https://<token>.preview.threadbear.invalid/`) that
+address of its own (`tb-preview://<token>.preview.threadbear.invalid/`) that
 never resolves, serving the same files; every other request is cancelled
 before it starts, its proxy goes nowhere, clipboard/drag/print/file-picker
 are blocked, and inline scripts run automatically once Chromium is running

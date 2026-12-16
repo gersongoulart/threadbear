@@ -598,9 +598,6 @@
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-// 124 in this fork: owner-key relay calls check and create conversation
-//    forks on the owning runner, with an optional inclusive throughTurnId.
-// (Mike's 134 below includes it: a backend at or above 124 serves those calls.)
 // Note: since 7 Dec 2026 (Daybreak 240, 241), with no bump as no client asks
 // for anything new: phone:cancel refuses another token's send, and
 // phone:registerDevice, setNotifications and setViewing another token's phone
@@ -639,4 +636,6 @@
 //    and the hash of its file's path, for the runner's Live pages list
 //    (artifacts.list). A backend before it has no such function, so a
 //    runner lists only the pages it has seen opened itself.
-export const API_VERSION = 137;
+// 138 in this fork: owner-key relay calls check and create conversation
+//    forks on the owning runner, with an optional inclusive throughTurnId.
+export const API_VERSION = 138;

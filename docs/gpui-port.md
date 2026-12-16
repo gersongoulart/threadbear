@@ -472,7 +472,7 @@ option, published the same way with a signature checked before it's unpacked.
 
 ## Choice 1: the web view
 
-Decided: **A, CEF downloaded on first use.**
+The Mac app now uses the system WKWebView. The options below record the original decision to download CEF on first use.
 
 Threadbear shows web pages in patch panels, the Convex dashboard, sealed HTML
 and mermaid blocks and the options window. Whichever we pick, GPUI's own
@@ -492,7 +492,7 @@ would use native Wayland otherwise.
 A variant of A is to use the system web view for simple previews and CEF only
 for real browsing. I'd skip it: two engines means two sandboxes to prove.
 
-### Keeping Chromium current
+### How the former Chromium runtime was kept current
 
 Checked on 7 Dec 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
 [cef-rs releases](https://crates.io/crates/cef) and

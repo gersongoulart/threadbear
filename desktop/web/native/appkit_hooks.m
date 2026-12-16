@@ -1,4 +1,4 @@
-// The AppKit glue for running CEF inside the GPUI app on a Mac. Adapted from
+// The AppKit glue for placing and interacting with web views. Adapted from
 // Ghostex's apps/desktop/native/macos/GpuiCefAppKitHooks.m by way of the
 // gpui-web-spike branch (desktop/web-spike/native/appkit_hooks.m there), MIT
 // licensed:
@@ -27,169 +27,6 @@
 #import <objc/runtime.h>
 #include <stdbool.h>
 
-// CEF's message pump traps unless NSApp conforms to CefAppProtocol
-// (cef_application_mac.h). GPUI owns the NSApplication subclass, so the
-// protocol and the isHandlingSendEvent state are added at run time instead.
-@protocol CrAppProtocol
-- (BOOL)isHandlingSendEvent;
-@end
-@protocol CrAppControlProtocol <CrAppProtocol>
-- (void)setHandlingSendEvent:(BOOL)handlingSendEvent;
-@end
-@protocol CefAppProtocol <CrAppControlProtocol>
-@end
-
-static BOOL g_handlingSendEvent = NO;
-
-@interface NSApplication (ThreadbearCEF) <CefAppProtocol>
-- (BOOL)isHandlingSendEvent;
-- (void)setHandlingSendEvent:(BOOL)handlingSendEvent;
-- (void)threadbearCefSendEvent:(NSEvent *)event;
-@end
-
-@implementation NSApplication (ThreadbearCEF)
-- (BOOL)isHandlingSendEvent {
-  return g_handlingSendEvent;
-}
-- (void)setHandlingSendEvent:(BOOL)handlingSendEvent {
-  g_handlingSendEvent = handlingSendEvent;
-}
-- (void)threadbearCefSendEvent:(NSEvent *)event {
-  BOOL was = g_handlingSendEvent;
-  g_handlingSendEvent = YES;
-  // Swizzled: this calls the original -sendEvent:.
-  [self threadbearCefSendEvent:event];
-  g_handlingSendEvent = was;
-}
-@end
-
-void tb_cef_install_app_hooks(void) {
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    Class baseClass = [NSApplication class];
-    Method original = class_getInstanceMethod(baseClass, @selector(sendEvent:));
-    Method swapped = class_getInstanceMethod(baseClass, @selector(threadbearCefSendEvent:));
-    if (original && swapped) {
-      method_exchangeImplementations(original, swapped);
-    }
-    class_addProtocol(baseClass, @protocol(CrAppProtocol));
-    class_addProtocol(baseClass, @protocol(CrAppControlProtocol));
-    class_addProtocol(baseClass, @protocol(CefAppProtocol));
-  });
-  // NSApp is GPUI's subclass; Chromium checks the concrete class.
-  if (NSApp) {
-    Class appClass = object_getClass(NSApp);
-    class_addProtocol(appClass, @protocol(CrAppProtocol));
-    class_addProtocol(appClass, @protocol(CrAppControlProtocol));
-    class_addProtocol(appClass, @protocol(CefAppProtocol));
-  }
-}
-
-// Implemented in Rust (host.rs): starts CEF, then runs Chromium's message
-// loop for the rest of the process.
-extern void tb_cef_run_message_loop(void);
-
-static BOOL g_startPending = NO;
-static BOOL g_loopRunning = NO;
-
-static void tb_cef_schedule_start(CFTimeInterval delay) {
-  CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(
-      kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + delay, 0, 0, 0,
-      ^(CFRunLoopTimerRef firedTimer) {
-        (void)firedTimer;
-        if (!g_startPending) {
-          return;
-        }
-        // Not inside a modal session (an alert, a save panel): Chromium's
-        // loop would end up nested in it.
-        if (NSApp.modalWindow != nil) {
-          tb_cef_schedule_start(0.25);
-          return;
-        }
-        g_startPending = NO;
-        g_loopRunning = YES;
-        tb_cef_run_message_loop();
-        g_loopRunning = NO;
-      });
-  CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
-  CFRelease(timer);
-}
-
-// Why a CFRunLoopTimer and never a main-queue block: Chromium's loop then
-// runs inside this one callout for the rest of the process, and it has to be
-// entered from a run-loop pass rather than a GCD block, or GPUI's main-queue
-// work (every foreground task) would stop being serviced (Ghostex's note on
-// this, 2026-10-17; the spike found the same).
-void tb_cef_start_message_loop(void) {
-  if (g_startPending || g_loopRunning) {
-    return;
-  }
-  g_startPending = YES;
-  tb_cef_schedule_start(0);
-  CFRunLoopWakeUp(CFRunLoopGetMain());
-}
-
-// Chromium sizes the layer it shows a page's picture in by Core Animation's
-// autoresizing alone (display_ca_layer_tree.mm: the flipped layer is width and
-// height sizable, and on the Mac nothing ever sets its bounds). Autoresizing
-// only adds each change of its parent's size to what it has, so an error
-// stays, and GPUI's slots come in half points: every move or resize of a
-// panel's page could leave a little behind. After a morning of panels moving
-// it was 12 points or more, and as the layer hangs from the bottom of a
-// clipping one, the page was drawn that much too high while Chromium read
-// clicks where the view really is: each press landed above the pointer, the
-// top of a button did nothing, and a drag selected from the line above (Mike,
-// 16 Nov). So each time the view is placed, every such layer is put back to
-// its parent's exact size.
-static void tb_pin_flipped_layers(CALayer *layer, int depth) {
-  for (CALayer *sub in layer.sublayers) {
-    CAAutoresizingMask sizable = kCALayerWidthSizable | kCALayerHeightSizable;
-    if (sub.geometryFlipped && (sub.autoresizingMask & sizable) == sizable && !CGRectEqualToRect(sub.frame, layer.bounds)) {
-      sub.frame = layer.bounds;
-    }
-    if (depth < 6) {
-      tb_pin_flipped_layers(sub, depth + 1);
-    }
-  }
-}
-
-static void tb_pin_page_layers(NSView *view) {
-  if (!view.layer) {
-    return;
-  }
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  tb_pin_flipped_layers(view.layer, 0);
-  [CATransaction commit];
-}
-
-static CALayer *tb_find_picture(CALayer *layer, int depth) {
-  for (CALayer *sub in layer.sublayers) {
-    if (sub.geometryFlipped) {
-      return sub;
-    }
-    CALayer *found = depth < 6 ? tb_find_picture(sub, depth + 1) : nil;
-    if (found) {
-      return found;
-    }
-  }
-  return nil;
-}
-
-// The size of the layer Chromium shows the page's picture in, for the dump:
-// the scripted app's check that it stays the size of the view (false when
-// there's none yet).
-bool tb_view_picture_size(void *nativeView, double *width, double *height) {
-  NSView *view = (__bridge NSView *)nativeView;
-  CALayer *picture = view.layer ? tb_find_picture(view.layer, 0) : nil;
-  if (!picture) {
-    return false;
-  }
-  *width = picture.bounds.size.width;
-  *height = picture.bounds.size.height;
-  return true;
-}
-
 // A page's native view placed in a GPUI layout slot. GPUI's coordinates are
 // the window's, from the top left, in points; the parent view may not be
 // flipped, so the y is turned over.
@@ -206,19 +43,7 @@ void tb_view_set_frame(void *nativeView, double x, double y, double width, doubl
     nativeY = NSHeight(parent.bounds) - y - height;
   }
   view.frame = NSMakeRect(x, nativeY, MAX(0.0, width), MAX(0.0, height));
-  // Its layers take the new size now, so the pin sees it; and once more on
-  // the next turn of the loop, in case AppKit moves them again after this.
-  [view layoutSubtreeIfNeeded];
-  [view.layer layoutIfNeeded];
-  tb_pin_page_layers(view);
-  // Weak: a page closed meanwhile goes now, not after this.
-  __weak NSView *weakView = view;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    NSView *later = weakView;
-    if (later) {
-      tb_pin_page_layers(later);
-    }
-  });
+
 }
 
 void tb_view_set_hidden(void *nativeView, bool hidden) {
@@ -343,7 +168,7 @@ static void tb_page_focus_changed(NSWindow *window) {
 @end
 @implementation NSWindow (ThreadbearPageFocus)
 - (BOOL)threadbearPageFirstResponder:(NSResponder *)responder {
-  // Swizzled, as NSApplication's CEF sendEvent hook above is: preserve
+  // Swizzled: preserve
   // AppKit's result, then notify only the watched preview views in this app.
   BOOL accepted = [self threadbearPageFirstResponder:responder];
   if (accepted) { tb_page_focus_changed(self); }

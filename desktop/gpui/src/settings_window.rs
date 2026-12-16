@@ -548,10 +548,6 @@ impl SettingsWindow {
                 cx.notify();
             }));
         }
-        // The web runtime's row follows its download.
-        if let Some(runtime) = crate::web_runtime::runtime(cx) {
-            subs.push(cx.observe(&runtime, |_, _, cx| cx.notify()));
-        }
         // In front, the app is: threads in the main window still read as
         // Mike looks at them (`Threadbear::looking_changed`).
         let looking_app = app.clone();

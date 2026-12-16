@@ -76,15 +76,6 @@ Feature: Diagrams and pages in a reply
     And a reply with an unfinished mermaid diagram streams in
     Then the reply shows no rich blocks
 
-  # The Swift app has WebKit built in, so it never asks.
-  @rich.mermaid @foundation.webruntime @web-prompt
-  Scenario: Without the web runtime a diagram shows its source and asks to install it
-    When I open the thread "Morning brief"
-    And a reply with a mermaid diagram streams in
-    Then the reply shows its mermaid block's source, asking about the web runtime
-    When I choose Not now on the box
-    Then the reply shows its mermaid block's source without asking
-
   @rich.html
   Scenario: A reply draws at most four rich blocks and keeps the rest as source
     When I open the thread "Morning brief"
