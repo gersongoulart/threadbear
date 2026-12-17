@@ -184,7 +184,12 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 // /usr/bin/git checks the Xcode licence again for each worker's private
 // HOME. Resolve Apple's Git once here. Its git-core directory has a link
 // to that same binary, without putting all of Xcode's tools ahead of ours.
-function useAppleGit() {
+// Only when the runner's own strict PATH check (script-trust.ts) takes that
+// folder and the Git in it. An Xcode another account installed is owned by
+// that account: with its folder on PATH every strict trust test that reads
+// PATH failed (47 in a self-update on 16 Dec 2026, passed again by its
+// rerun, which runs node --test, not this).
+async function useAppleGit() {
   const dirs = (process.env.PATH ?? '').split(':');
   const index = dirs.findIndex((dir) => path.join(dir, 'git') === '/usr/bin/git');
   if (index < 0) return;
@@ -197,13 +202,16 @@ function useAppleGit() {
     const link = path.join(core, 'git');
     if (fs.realpathSync(link) !== fs.realpathSync(git)) return;
     fs.accessSync(link, fs.constants.X_OK);
+    const { resolveProgramOnPath } = await import('../../src/script-trust.ts');
+    const taken = resolveProgramOnPath('git', [core], { top: path.resolve(import.meta.dirname, '../../..'), strict: true });
+    if (!taken.ok || !taken.resolved) return;
     dirs.splice(index, 0, core);
     process.env.PATH = dirs.join(':');
   } catch {
     // No developer tools or a different layout: leave the usual lookup alone.
   }
 }
-if (process.platform === 'darwin') useAppleGit();
+if (process.platform === 'darwin') await useAppleGit();
 
 const stream = run({
   files: order.map(([f]) => f),

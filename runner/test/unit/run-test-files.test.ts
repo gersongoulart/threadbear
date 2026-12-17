@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { NO_SIGNALS_ON_WINDOWS } from '../helpers/platform.ts';
+import { resolveProgramOnPath } from '../../src/script-trust.ts';
 import { test } from 'node:test';
 
 const helpers = path.resolve(import.meta.dirname, '../helpers');
@@ -34,22 +35,32 @@ test(${JSON.stringify(name)}, () => { fs.appendFileSync(${JSON.stringify(path.jo
 }
 
 test('Mac workers use the selected Apple Git directly and leave custom Git first', { skip: process.platform !== 'darwin' }, (t) => {
-  const f = files(t, { probe: `return import('node:child_process').then(({ execFileSync }) => fs.writeFileSync('found', execFileSync('/usr/bin/which', ['git'])))` });
+  // The probe also names each PATH folder the runner's strict PATH check
+  // (script-trust.ts) refuses: the driver must never add one.
+  const trust = pathToFileURL(path.resolve(import.meta.dirname, '../../src/script-trust.ts')).href;
+  const f = files(t, { probe: `return Promise.all([import('node:child_process'), import(${JSON.stringify(trust)})]).then(([{ execFileSync }, { inspectPathEntry }]) => fs.writeFileSync('found', JSON.stringify({ git: execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim(), refused: process.env.PATH.split(':').filter((dir) => !inspectPathEntry(dir, { top: process.cwd(), strict: true }).ok) })))` });
   const lookup = (search: string, env = {}) => {
     const result = spawnSync(process.execPath, [DRIVER, '--import=' + path.join(helpers, 'clean-env.ts'), 'test/probe.test.mjs'], {
       cwd: f.dir, env: { ...process.env, ...env, PATH: search }, encoding: 'utf8', timeout: 30_000,
     });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    return fs.realpathSync(fs.readFileSync(path.join(f.dir, 'found'), 'utf8').trim());
+    const found = JSON.parse(fs.readFileSync(path.join(f.dir, 'found'), 'utf8')) as { git: string; refused: string[] };
+    return { git: fs.realpathSync(found.git), refused: found.refused };
   };
-  assert.equal(lookup('/usr/bin:/bin', { DEVELOPER_DIR: path.join(f.dir, 'absent') }), '/usr/bin/git');
+  assert.equal(lookup('/usr/bin:/bin', { DEVELOPER_DIR: path.join(f.dir, 'absent') }).git, '/usr/bin/git');
   fs.writeFileSync(path.join(f.dir, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  assert.equal(lookup(f.dir + ':/usr/bin:/bin'), fs.realpathSync(path.join(f.dir, 'git')));
+  assert.equal(lookup(f.dir + ':/usr/bin:/bin').git, fs.realpathSync(path.join(f.dir, 'git')));
   const selected = spawnSync('/usr/bin/xcrun', ['--find', 'git'], { encoding: 'utf8' }).stdout?.trim();
   if (!selected) return t.skip('no developer tools');
   const core = path.resolve(path.dirname(selected), '../libexec/git-core/git');
   if (!fs.existsSync(core) || fs.realpathSync(core) !== fs.realpathSync(selected)) return t.skip('no matching git-core link');
-  assert.equal(lookup('/usr/bin/:/bin'), fs.realpathSync(selected));
+  // An Xcode another account installed is owned by that account, and strict
+  // PATH trust refuses its folders: the workers keep /usr/bin/git then (47
+  // failures in a self-update on a Mac like that, 16 Dec 2026).
+  const taken = resolveProgramOnPath('git', [path.dirname(core)], { top: path.resolve(import.meta.dirname, '../../..'), strict: true });
+  const apple = lookup('/usr/bin/:/bin');
+  assert.deepEqual(apple.refused, [], 'the driver added a PATH folder strict trust refuses');
+  assert.equal(apple.git, taken.ok && taken.resolved ? fs.realpathSync(selected) : '/usr/bin/git');
 });
 
 test('files run longest first by the times kept, new ones before them all, and each run writes its times', (t) => {
