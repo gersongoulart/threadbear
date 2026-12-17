@@ -1106,7 +1106,8 @@ final class AppModel {
 
     private func rememberTargets() {
         guard let apiVersion, receivedTargets else { return }
-        do { try startStore?.remember(runners, supported: apiVersion >= 142) }
+        // This fork also used 142 before phone:create supported retry keys.
+        do { try startStore?.remember(runners, supported: apiVersion >= 143) }
         catch { report(error) }
     }
 

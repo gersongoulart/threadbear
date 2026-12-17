@@ -13,7 +13,7 @@ If there's no matching command it accepts keys up to 20 hours old
 (with 5 minutes of clock skew ahead), shorter than retention after
 completion. This prevents a delayed retry recreating a pruned command.
 After acceptance the phone follows `phone:command` by id. Losing that
-receipt never triggers a fresh create. A phone without a known API 142
+receipt never triggers a fresh create. This fork used API 142 before retry keys were available, so its phone requires API 143 or later. A phone without a known compatible
 backend keeps the original online flow.
 
 ## Pictures in a message
@@ -370,7 +370,7 @@ forks. Older replies whose baseline cannot be reconstructed reliably are
 refused rather than recharging copied spend.
 
 The GPUI thread menu and `/fork` open the same chooser. Clients show the action when
-`hello.experiments` advertises it. The fork's backend API 142 supports owner-key relay
+`hello.experiments` advertises it. The fork's backend API 145 supports owner-key relay
 calls for preview and creation. For a selected reply the relay calls `threads.forkInfoAt`
 and `threads.forkAt` on the owner, so older owners refuse the request. Virtual runners
 refuse forks because they host only their assigned thread. Phone and web mirror the
