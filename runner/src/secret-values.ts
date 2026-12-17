@@ -353,9 +353,11 @@ export class KnownValues {
       if (e.isDirectory()) {
         if (depth < 3) await this.lookInSecrets(file, depth + 1);
       } else if (e.isFile() && !e.name.endsWith('.host') && !e.name.endsWith('.askpass') && !e.name.endsWith('.pub')) {
-        // SQLite's transient WAL index stores page mappings. Reading it as text
-        // can produce a pattern too big for the regular expression engine.
-        if (e.name === 'connectors.sqlite-shm' && this.secretsDir && dir === path.join(this.secretsDir, 'shared-connectors', 'state')) continue;
+        // The connector's SQLite state and sidecars are binary, while its OAuth
+        // credentials live in secrets files. Reading database pages as text
+        // can make the combined pattern too large for the regex engine.
+        if (this.secretsDir && dir === path.join(this.secretsDir, 'shared-connectors', 'state') &&
+            ['connectors.sqlite', 'connectors.sqlite-shm', 'connectors.sqlite-wal'].includes(e.name)) continue;
         // Answers to ask_secret outlive their file.
         const sticky = path.basename(dir) === 'asked';
         await this.readSource(file, (text) => valuesOfSecretFile(file, text), sticky);

@@ -111,7 +111,7 @@ test('known values come from secrets/ and thread folders, and mask however they 
   assert.ok(!known.mask(`line ${runnerKey.slice(0, 4)}`).includes('[REDACTED]'), 'part of a value is not the value');
 });
 
-test('the Slack connector SQLite index does not enter the known secret pattern', async () => {
+test('the connector SQLite database and sidecars do not enter the known secret pattern', async () => {
   const secretsDir = tmpDir();
   const root = path.join(secretsDir, 'shared-connectors');
   const indexDir = path.join(root, 'state');
@@ -119,12 +119,15 @@ test('the Slack connector SQLite index does not enter the known secret pattern',
   const clientSecret = rand();
   fs.mkdirSync(indexDir, { recursive: true });
   fs.mkdirSync(clientDir, { recursive: true });
-  fs.writeFileSync(path.join(indexDir, 'connectors.sqlite-shm'), Buffer.alloc(32768));
+  for (const [name, size] of [['connectors.sqlite', 61440], ['connectors.sqlite-shm', 32768], ['connectors.sqlite-wal', 8272]] as const) {
+    fs.writeFileSync(path.join(indexDir, name), Buffer.alloc(size));
+  }
   fs.writeFileSync(path.join(clientDir, 'slack.json'), JSON.stringify({ client_secret: clientSecret }));
   const known = new KnownValues({ secretsDir, env: {}, folders: false });
   await known.refresh();
   assert.equal(known.count, 1);
-  assert.equal(known.mask(`client: ${clientSecret}`), 'client: [REDACTED]');
+  const instruction = 'Read Slack for new deployment failures. '.repeat(120);
+  assert.equal(known.mask(`${instruction} client: ${clientSecret}`), `${instruction} client: [REDACTED]`);
 });
 
 test('an answer to ask_secret stays masked once its file is swept; a deleted .env value goes', async () => {
