@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { readYearToken } from '../../year-token.ts';
-import { denySecrets } from '../../secrets-guard.ts';
+import { denySecrets, denyTreeWrite } from '../../secrets-guard.ts';
 import { autoModeRules, type AutoModeRules } from '../../auto-mode-rules.ts';
 import { FOLLOW_CHECKOUT_REFUSED, inProtectedFollowTarget } from '../../main-vouch.ts';
 import { defaultHome } from '../../config.ts';
@@ -30,7 +30,7 @@ import { RUNNER_VERSION } from '../../config.ts';
 import { stripModelSuffix } from '../../accounts.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, missingLinksNudge, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
 import { missingFileLinks } from '../../highlights.ts';
-import { shareClaudeHome } from '../../claude-home-share.ts';
+import { newlyLeftOut, pluginStorePaths, sharedPlugins, shareClaudeHome, type SharedPlugins } from '../../claude-home-share.ts';
 
 // Variables a parent Claude Code session sets for its own children. If the
 // runner was started from inside one (tests, a terminal in T3), they would
@@ -167,8 +167,9 @@ export type ClaudeAdapterDeps = {
   // how often auto mode's rules are compared and a send may hang (refreshRules).
   platform?: NodeJS.Platform;
   rulesTiming?: { everyMs: number; timeoutMs: number };
-  // ~/.claude: an extra local Claude login shares CLAUDE.md, skills/ and
-  // projects/<slug>/memory/ from here before starting a session (claude-home-share.ts).
+  // ~/.claude: an extra local Claude login shares CLAUDE.md, each skill and
+  // projects/<slug>/memory/ from here before starting a session, and runs on
+  // its plugins (claude-home-share.ts).
   claudeMainDir?: string;
   // The memory vault is the one memory store (experiments/memoryVault.md, "One
   // store"): true once Claude's memory folders are reconciled into it, read
@@ -316,11 +317,13 @@ export class ClaudeAdapter implements AgentAdapter {
     const { deps } = this;
     const never = { async *[Symbol.asyncIterator]() { await new Promise<never>(() => {}); } } as AsyncIterable<SDKUserMessage>;
     const abort = new AbortController();
+    const { plugins } = shareLogin(deps, account, cwd, untrusted);
     const options: Options = {
       cwd,
       pathToClaudeCodeExecutable: deps.claudePath,
-      env: { ...cliEnv(account), ...(untrusted || isHome(cwd) ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {}) },
+      env: { ...cliEnv(account), ...pluginEnv(plugins), ...(untrusted || isHome(cwd) ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {}) },
       ...(untrusted ? untrustedSettings(cwd, untrusted) : trustedSettings(cwd)),
+      ...pluginSettings(plugins, untrusted),
       tools: [],
       abortController: abort,
       spawnClaudeCodeProcess: groupSpawner(deps.registry, deps.log, () => {}, `commands:${account.id}`),
@@ -395,6 +398,42 @@ export class ClaudeAdapter implements AgentAdapter {
       abort.abort();
     }
   }
+}
+
+// Said once a run: a login's links that can't be made, and what it keeps of
+// its own.
+const toldShare = new Set<string>();
+
+// Before a CLI starts on an extra login: gives it the main login's skills,
+// instructions and plugins (claude-home-share.ts). `notes` are for the user:
+// only what the login will be missing.
+function shareLogin(deps: Pick<ClaudeAdapterDeps, 'claudeMainDir' | 'log'>, account: Account, cwd: string, untrusted?: Record<string, unknown>): { plugins?: SharedPlugins; notes: string[] } {
+  const main = deps.claudeMainDir;
+  const notes: string[] = [];
+  if (!main || account.provider !== 'claude') return { notes };
+  try {
+    const report = shareClaudeHome(main, account.configDir, { cwd });
+    if (report.changes.length) deps.log.info('claude login shared with ~/.claude', { account: account.id, changes: report.changes });
+    const once = (said: string[]) => said.filter((t) => !toldShare.has(t) && toldShare.add(t));
+    const failed = once(report.failed);
+    const skipped = once(report.skipped);
+    if (skipped.length) deps.log.info('claude login: left as it was', { account: account.id, skipped });
+    if (failed.length) notes.push(`Some of your Claude skills or instructions couldn't be shared with ${account.id}, so this thread runs without them: ${failed.join('; ')}`);
+    return { plugins: sharedPlugins(main, account.configDir, { cwd, untrusted }), notes };
+  } catch (e) {
+    deps.log.warn('claude login setup failed', { account: account.id, error: String(e) });
+    return { notes };
+  }
+}
+
+// Only a path and which plugins are on: these reach the CLI's arguments, which
+// anything on the machine can list, and a marketplace's URL can hold a token.
+function pluginEnv(plugins: SharedPlugins | undefined): Record<string, string> {
+  return plugins ? { CLAUDE_CODE_PLUGIN_CACHE_DIR: plugins.store } : {};
+}
+
+function pluginSettings(plugins: SharedPlugins | undefined, untrusted: Record<string, unknown> | undefined): Pick<Options, 'settings'> {
+  return plugins ? { settings: { ...untrusted, enabledPlugins: plugins.enabled } as Options['settings'] } : {};
 }
 
 // How a session starts in a folder whose Claude Code settings run commands
@@ -809,14 +848,18 @@ class ClaudeSession implements AgentSession {
 
   start(): void {
     const { opts, deps } = this;
-    if (deps.claudeMainDir) {
-      const report = shareClaudeHome(deps.claudeMainDir, opts.account.configDir, { cwd: opts.cwd });
-      if (report.changes.length) deps.log.info('claude login shared with ~/.claude', { account: opts.account.id, changes: report.changes });
-      if (report.skipped.length) deps.log.debug('claude login: left as it was', { account: opts.account.id, skipped: report.skipped });
-    }
     const env = cliEnv(opts.account);
     this.oneReply = deps.oneReply?.() === true;
     const untrusted = opts.untrustedProjectSettings;
+    const { plugins, notes } = shareLogin(deps, opts.account, opts.cwd, untrusted);
+    if (plugins && deps.claudeMainDir) {
+      const ids = newlyLeftOut(deps.claudeMainDir, opts.account.configDir);
+      if (ids.length) notes.push(`${ids.join(', ')} ${ids.length === 1 ? 'is a plugin' : 'are plugins'} you turned on only in ${opts.account.id}, so ${ids.length === 1 ? "it's" : "they're"} off in Threadbear. Install ${ids.length === 1 ? 'it' : 'them'} in your main Claude login to have ${ids.length === 1 ? 'it' : 'them'} on every login.`);
+    }
+    // Once the runner has this session to put them in.
+    queueMicrotask(() => {
+      for (const text of notes) this.sink.output({ kind: 'event', event: { type: 'system.note', text } });
+    });
     // Threadbear sends Claude no sandbox settings on any platform (Mike, 17
     // Dec 2026): a user's own, in their Claude settings, apply as they are.
     // Auto mode's classifier is told Threadbear's rules instead, in every
@@ -838,11 +881,12 @@ class ClaudeSession implements AgentSession {
         CLAUDE_CODE_TERMINAL_MCP_TOOLS: terminalMcpTools(env.CLAUDE_CODE_TERMINAL_MCP_TOOLS, this.oneReply),
         ...(deps.autoMemoryOff?.() ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } : {}),
         ...opts.env,
+        ...pluginEnv(plugins),
         ...(untrusted || isHome(opts.cwd) ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {}),
       },
       ...(untrusted ? untrustedSettings(opts.cwd, untrusted) : trustedSettings(opts.cwd)),
       // Flag settings: Claude reads autoMode from these, not from a repo's.
-      settings: { ...(untrusted ?? {}), autoMode: rules } as Options['settings'],
+      settings: { ...(untrusted ?? {}), ...(plugins ? { enabledPlugins: plugins.enabled } : {}), autoMode: rules } as Options['settings'],
       systemPrompt: { type: 'preset', preset: 'claude_code', ...(opts.instructions ? { append: opts.instructions } : {}) },
       includePartialMessages: true,
       thinking: { type: 'adaptive', display: 'summarized' },
@@ -1164,7 +1208,12 @@ class ClaudeSession implements AgentSession {
   // runs (an account added, the owner changing the email watcher's command).
   private rulesSent: string | undefined;
   private rulesNow(): AutoModeRules {
-    return autoModeRules(this.home(), { followCheckout: this.opts.followCheckout });
+    return autoModeRules(this.home(), { followCheckout: this.opts.followCheckout, plugins: this.pluginPaths() });
+  }
+  // The plugins every login runs, whose hooks run in each session
+  // (claude-home-share.ts).
+  private pluginPaths(): string[] {
+    return this.deps.claudeMainDir ? pluginStorePaths(this.deps.claudeMainDir) : [];
   }
   // Best effort, and nothing waits for it: not a tool call, not a mode
   // switch, so it's unordered against either. Kicked by a call below Full
@@ -1276,7 +1325,8 @@ class ClaudeSession implements AgentSession {
     const call = input as { tool_name?: string; tool_input?: unknown; cwd?: string };
     if (typeof call.tool_name !== 'string' || !call.tool_input || typeof call.tool_input !== 'object') return undefined;
     this.refreshRules();
-    const why = denySecrets(call.tool_name, call.tool_input as Record<string, unknown>, this.home(), typeof call.cwd === 'string' ? call.cwd : undefined);
+    const cwd = typeof call.cwd === 'string' ? call.cwd : undefined;
+    const why = denySecrets(call.tool_name, call.tool_input as Record<string, unknown>, this.home(), cwd) ?? denyTreeWrite(call.tool_name, call.tool_input as Record<string, unknown>, this.pluginPaths(), cwd);
     return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : undefined;
   }
 

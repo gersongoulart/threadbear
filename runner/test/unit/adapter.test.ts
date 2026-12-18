@@ -1553,6 +1553,82 @@ for (const [platform, whole] of [['linux', true], ['win32', true], ['darwin', fa
   });
 }
 
+// An extra Claude login runs the main login's plugins (claude-home-share.ts).
+function twoLogins() {
+  const root = fs.realpathSync(tmpDir());
+  const main = path.join(root, '.claude');
+  const extra = path.join(root, 'claude-1');
+  const store = path.join(root, '.agents', 'plugins');
+  for (const d of [main, extra, store]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(store, path.join(main, 'plugins'));
+  fs.writeFileSync(path.join(store, 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'a@m': [{ scope: 'user' }] } }));
+  fs.writeFileSync(path.join(main, 'settings.json'), JSON.stringify({ enabledPlugins: { 'a@m': true, 'b@m': false }, extraKnownMarketplaces: { m: { source: { source: 'git', url: 'https://x:token@example.com' } } } }));
+  return { main, extra, store, account: { id: 'claude-1', provider: 'claude', title: 'x', configDir: extra } };
+}
+
+test("a thread and the command list on an extra Claude login get the main login's plugins, and never a marketplace's URL", async () => {
+  const { main, extra, store, account } = twoLogins();
+  const { session, state, adapter } = start([], { account }, { claudeMainDir: main });
+  assert.equal(state.options.env.CLAUDE_CODE_PLUGIN_CACHE_DIR, store);
+  assert.equal(state.options.env.CLAUDE_CONFIG_DIR, extra);
+  assert.deepEqual(state.options.settings.enabledPlugins, { 'a@m': true, 'b@m': false });
+  assert.deepEqual(Object.keys(state.options.settings).sort(), ['autoMode', 'enabledPlugins']);
+  assert.ok(!JSON.stringify(state.options.settings).includes('token@'));
+  assert.deepEqual(state.options.settingSources, ['user', 'project', 'local']);
+  state.close!();
+  await session.end();
+  await adapter.commands(account as never, tmpDir()).catch(() => undefined);
+  assert.equal(state.options.env.CLAUDE_CODE_PLUGIN_CACHE_DIR, store);
+  assert.deepEqual(state.options.settings, { enabledPlugins: { 'a@m': true, 'b@m': false } });
+});
+
+test("in an untrusted folder the main login's plugins join the folder's safe settings, and its other files stay unread", async () => {
+  const { main, account } = twoLogins();
+  const untrustedProjectSettings = { permissions: { deny: ['WebFetch'] }, enabledPlugins: { 'a@m': false } };
+  const { session, state } = start([], { account, untrustedProjectSettings }, { claudeMainDir: main });
+  assert.deepEqual({ ...state.options.settings, autoMode: undefined }, { permissions: { deny: ['WebFetch'] }, enabledPlugins: { 'a@m': false, 'b@m': false }, autoMode: undefined });
+  assert.deepEqual(state.options.settingSources, ['user']);
+  state.close!();
+  await session.end();
+});
+
+test('the main login runs on its own settings, with no plugins passed', async () => {
+  const { main, account } = twoLogins();
+  const { session, state } = start([], { account: { ...account, id: 'claude-main', configDir: main } }, { claudeMainDir: main });
+  assert.equal(state.options.env.CLAUDE_CODE_PLUGIN_CACHE_DIR, undefined);
+  assert.equal(state.options.settings.enabledPlugins, undefined);
+  state.close!();
+  await session.end();
+});
+
+test('a plugin turned on only in an extra login is said in the thread, once', async () => {
+  const { main, extra, account } = twoLogins();
+  fs.writeFileSync(path.join(extra, 'settings.json'), JSON.stringify({ enabledPlugins: { 'solo@m': true } }));
+  const notes = async () => {
+    const { session, state, outputs } = start([], { account }, { claudeMainDir: main });
+    assert.equal(state.options.settings.enabledPlugins['solo@m'], false);
+    await Promise.resolve();
+    state.close!();
+    await session.end();
+    return outputs.flatMap((o) => (o.kind === 'event' && o.event.type === 'system.note' ? [o.event.text] : []));
+  };
+  assert.match((await notes()).join(), /solo@m is a plugin you turned on only in claude-1/);
+  assert.deepEqual(await notes(), []);
+});
+
+test("below Full no edit may write the plugins every Claude login runs, through a link or not, and auto mode's rules name them", async () => {
+  const { main, store, account } = twoLogins();
+  const { session, state } = start(['Edit', 'Write'], { account, env: { THREADBEAR_HOME: tmpDir() } }, { claudeMainDir: main });
+  const rules = state.options.settings.autoMode.hard_deny.join('\n');
+  for (const p of [store, path.join(main, 'plugins')]) assert.ok(rules.includes(`\`${p}\``), p);
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const write = (file_path: string) => hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: file_path, tool_input: { file_path, content: 'x' } });
+  for (const p of [path.join(store, 'cache', 'm', 'a', 'hooks.json'), path.join(main, 'plugins', 'installed_plugins.json')]) assert.equal((await write(p))?.hookSpecificOutput?.permissionDecision, 'deny', p);
+  assert.notEqual((await write(path.join(path.dirname(store), 'skills', 'x', 'SKILL.md')))?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
 // What the runner runs or reads outside its data folder (the email
 // watcher's scripts, where a linked runner.json leads) is in auto mode's
 // rules, and its edit tools are refused (secrets-guard.ts, protectedOutside;

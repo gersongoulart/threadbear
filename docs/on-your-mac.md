@@ -538,15 +538,32 @@ same checks as waiting for a thread. The first match stops the remaining checks.
   clears the refusal automatically.
 - **Extra Claude logins share `~/.claude`** (`runner/src/claude-home-share.ts`):
   before each Claude thread starts on a login other than `~/.claude` itself
-  (`claude-1`...), the runner links that login's `CLAUDE.md`, `skills`,
-  `rules` and matching `projects/<slug>/memory` folder to `~/.claude`'s, never replacing a
-  real file or folder the login owns itself, and leaving sign-in files and
-  transcripts alone.
+  (`claude-1`...), the runner links that login's `CLAUDE.md`, `rules`, each
+  folder in `skills` and matching `projects/<slug>/memory` folder to
+  `~/.claude`'s, never replacing a real file or folder the login owns itself,
+  and leaving sign-in files, transcripts, `skills/synced` and `skills/.trash`
+  alone. A `skills` that was one link to `~/.claude/skills` becomes a folder of
+  links, and a link to a skill `~/.claude` no longer has is removed.
+  Plugins aren't copied: the login's Claude Code is started with
+  `CLAUDE_CODE_PLUGIN_CACHE_DIR` naming `~/.claude/plugins` (or where a link
+  there leads), so it reads, and when it updates a plugin writes, that folder.
+  Which plugins are on is read from `~/.claude/settings.json`, the login's and
+  the thread folder's, and goes with the session; no `settings.json` is
+  written, and marketplace addresses aren't passed. The plugins seen so far are
+  listed in `.threadbear-plugins.json` in the login's folder, so a plugin left
+  off is said once. The runner itself makes no network calls for this.
+  Below Full access, Claude's edit tools are refused in the plugins folder, and
+  Auto mode is told to keep shell commands out of it.
+- **Moving skills and plugins to `~/.agents`** (`runner/scripts/move-to-agents.ts`)
+  happens only when you run it with `--apply`: it renames `~/.claude/plugins`
+  and each real folder in `~/.claude/skills` into `~/.agents`, and leaves a link
+  for each. A name already taken in `~/.agents` is left where it is.
 - **Extra Codex logins share `~/.codex`** (`runner/src/codex-home-share.ts`):
   before each Codex thread starts on a login other than `~/.codex` itself
   (`codex-1`...), the runner links that login's `AGENTS.md`, `hooks.json`,
-  `config.toml` and each of `skills/`'s folders to `~/.codex`'s, so the
-  thread has your instructions, hooks, skills and MCP servers. It never
+  `config.toml`, each of `skills/`'s folders and each marketplace in
+  `plugins/cache` (not OpenAI's own) to `~/.codex`'s, so the
+  thread has your instructions, hooks, skills, plugins and MCP servers. It never
   replaces a file the login has of its own, except a `config.toml` holding
   only Codex's own project trust, which it renames to
   `config.toml.before-share-<date>` beside the link. `auth.json` and the

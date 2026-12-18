@@ -261,6 +261,25 @@ function shareSkills(mainDir: string, loginDir: string, report: ShareReport): vo
   }
 }
 
+// The files of the main login's plugins, a link per marketplace. Which are on is
+// in config.toml, shared above: without the files a plugin was on but missing
+// (tried on Codex 0.177.4). OpenAI's own marketplaces Codex fills in per login.
+function sharePlugins(mainDir: string, loginDir: string, report: ShareReport): void {
+  const from = path.join(mainDir, 'plugins', 'cache');
+  const to = path.join(loginDir, 'plugins', 'cache');
+  if (!exists(from) || isLink(to) || isLink(path.dirname(to))) return;
+  const names = fs.readdirSync(from).filter((n) => !n.startsWith('.') && !n.startsWith('openai-'));
+  if (names.length) fs.mkdirSync(to, { recursive: true });
+  for (const name of names.sort()) linkTo(path.join(from, name), path.join(to, name), report);
+  if (!exists(to)) return;
+  for (const name of fs.readdirSync(to)) {
+    const p = path.join(to, name);
+    if (!isLink(p) || exists(p) || !linkTargetInside(p, fs.readlinkSync(p), from)) continue;
+    fs.unlinkSync(p);
+    report.changes.push(`removed ${p} (its marketplace was removed)`);
+  }
+}
+
 // Links what the login is missing. Safe to run before every session: once
 // shared, it only looks. `store` is where the main home keeps its sign-in
 // (cli_auth_credentials_store as Codex's config/read has it, "file" when
@@ -276,6 +295,7 @@ export function shareCodexHome(mainDir: string, loginDir: string, store: string 
     ...FILES.map((name) => () => linkTo(path.join(mainDir, name), path.join(loginDir, name), report)),
     () => shareConfig(mainDir, loginDir, report, stamp, store),
     () => shareSkills(mainDir, loginDir, report),
+    () => sharePlugins(mainDir, loginDir, report),
   ];
   for (const step of steps) {
     try {
