@@ -251,9 +251,11 @@ const LOCAL_KEYS = [
 // and CodeRabbit's sections are exceptions: git itself never reads gitbutler.*
 // or coderabbit.*, GitButler keeps its project target metadata there, and
 // CodeRabbit's CLI stores its base branch in each repo it reviews. Nor
+// worktrunk.*: Worktrunk's Claude Code plugin writes each branch's agent
+// status there (worktrunk.state.<branch>.marker) on every prompt. Nor
 // threadbear.*: this repo's pre-push hook reads threadbear.pushMainByHand,
 // a fork's switch for pushing main by hand (scripts/git-hooks/pre-push).
-const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|coderabbit|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|threadbear|transfer|user|worktree)\./;
+const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|coderabbit|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|threadbear|transfer|user|worktree|worktrunk)\./;
 const NAMES_A_PROGRAM = /(command|cmd|program|helper|hook|proxy|exec|vcs|bundleuri|filter)$/;
 function localKeyOk(key: string): boolean {
   // A merge driver's recursive one picks another way to merge (binary,

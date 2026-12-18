@@ -348,6 +348,16 @@ test("CodeRabbit's passive settings go through, unless one names a program", () 
   assert.throws(() => repoProofConfig([local('coderabbit.review.command')]), /must move/);
 });
 
+// Worktrunk's Claude Code plugin marks each branch's agent state in the
+// repo's config on every prompt (wt config state marker set).
+test("Worktrunk's status markers go through, unless one names a program", () => {
+  const local = (key: string, value = 'x') => ({ scope: 'local', key, value });
+  for (const key of ['worktrunk.state.thread/f77fc84e.marker', 'worktrunk.state.feature.x.marker', 'worktrunk.default-branch']) {
+    assert.doesNotThrow(() => repoProofConfig([local(key, '{"marker":"🤖","set_at":1797549660}')]), key);
+  }
+  assert.throws(() => repoProofConfig([local('worktrunk.hook.command')]), /must move/);
+});
+
 // A fork that pushes main by hand says so in its own repo's config
 // (scripts/git-hooks/pre-push), and the runner must still run git there.
 test("Threadbear's own switch goes through, unless a setting there names a program", () => {
