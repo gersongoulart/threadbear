@@ -55,6 +55,8 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # scrolled half out of a pane is over its neighbour (13 Nov). And a table
 # column holding a picture is sized for it, not for its header's text alone
 # (`TABLE_PICTURE_PX`; the PR panel's screenshot tables, 18 Dec 2026).
+# And copying a selection keeps spaces outside emphasis and backticks inside
+# code when a selection cuts through a formatted run (text/node.rs).
 # And links in a SelectableText (`links`), drawn in a colour and followed on a
 # click that isn't a drag, for the web addresses in Mike's bubble (16 Nov),
 # plus styled highlight runs (`highlights`) for syntax-highlighted diff lines

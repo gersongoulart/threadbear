@@ -1195,18 +1195,43 @@ pub(crate) fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
         return String::new();
     }
 
-    let mut out = text.to_string();
-    if mark.code {
-        out = format!("`{}`", out);
+    // A drag can end on the space between two bold words. Spaces inside
+    // the delimiters would leave literal asterisks when pasted.
+    fn emphasis(text: &str, marker: &str) -> String {
+        let inner = text.trim();
+        if inner.is_empty() {
+            return text.to_owned();
+        }
+        let leading = &text[..text.len() - text.trim_start().len()];
+        let trailing = &text[text.trim_end().len()..];
+        format!("{leading}{marker}{inner}{marker}{trailing}")
     }
+
+    let mut out = if mark.code {
+        // The fence must be longer than any run the selection contains.
+        // A space separates a selected backtick from the fence. Markdown
+        // also removes a space at both ends when both ends have one.
+        let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(longest + 1);
+        let pad = text.starts_with('`')
+            || text.ends_with('`')
+            || (text.starts_with(' ') && text.ends_with(' ') && !text.chars().all(|c| c == ' '));
+        if pad {
+            format!("{fence} {text} {fence}")
+        } else {
+            format!("{fence}{text}{fence}")
+        }
+    } else {
+        text.to_owned()
+    };
     if mark.italic {
-        out = format!("*{}*", out);
+        out = emphasis(&out, "*");
     }
     if mark.bold {
-        out = format!("**{}**", out);
+        out = emphasis(&out, "**");
     }
     if mark.strikethrough {
-        out = format!("~~{}~~", out);
+        out = emphasis(&out, "~~");
     }
     if mark.underline {
         // Markdown has no underline syntax, and `__` reads as bold to most
@@ -5516,6 +5541,18 @@ mod tests {
         assert_eq!(reconstruct_markdown("bold", &marks, 0..4), "**bold**");
         // Partial selection inside the bold run still wraps the slice.
         assert_eq!(reconstruct_markdown("bold", &marks, 1..3), "**ol**");
+    }
+
+    #[test]
+    fn reconstruct_markdown_at_spaces_and_backticks_inside_a_mark() {
+        let bold = [(0..10, TextMark::default().bold())];
+        assert_eq!(reconstruct_markdown("Ship today", &bold, 0..5), "**Ship** ");
+        assert_eq!(reconstruct_markdown("Ship today", &bold, 4..10), " **today**");
+        assert_eq!(reconstruct_markdown("Ship today", &bold, 4..5), " ");
+
+        let code = [(0..3, TextMark::default().code())];
+        assert_eq!(reconstruct_markdown("a`b", &code, 0..3), "``a`b``");
+        assert_eq!(reconstruct_markdown("a`b", &code, 1..3), "`` `b ``");
     }
 
     #[test]

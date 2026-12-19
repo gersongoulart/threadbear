@@ -228,7 +228,7 @@ It comes from reading code, not from running anything, so "(unverified)" means n
 | `rich.cmdclick` | ⌘-click | Opens in the associated app instead | Modifier check on link runs, with Ctrl on Windows and Linux. | build | S | `TextKit` |
 | `rich.selection` | Selection inside a row | Native selection in one text view | `TextView` selection, and `MessageScroller` handles selection across virtualised content (unverified with custom inline runs). | kit | L | `TextKit` |
 | `rich.selectionbar` | Selection bar | Explain, Quote, Copy above the selection | Drawn bar anchored to the selection, in-window. | build | S | `SelectionBar`, `TextKit` |
-| `rich.copy` | Rich copy | Plain and HTML with links, cards as titles | Plain text through GPUI's clipboard, with the HTML flavour needing code on macOS, Windows and Linux (unverified). | shim | S | `SelectionHTML`, `TextKit` |
+| `rich.copy` | Rich copy | Plain and HTML with links, cards as titles | Copy on the selection bar, the context menu and the keyboard copies the selected Markdown. | shim | S | `SelectionHTML`, `TextKit` |
 | `rich.explain` | Explain pane | Selected words explained beside the thread, follow-ups, kept out of the thread | Drawn pane with `TextView` and `Input`. | build | M | `ExplainPane`, `ExplainModel`, `Explain` |
 
 ## 7. Composer

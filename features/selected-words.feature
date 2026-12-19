@@ -6,16 +6,71 @@ Feature: Words selected in a reply
   Background:
     Given the app is connected to a runner with the demo threads
 
-  # Only the Mac's clipboard gets the HTML so far (selection_bar.rs).
-  @rich.selectionbar @rich.copy @windows-pending @linux-pending
+  @rich.copy
+  Scenario: ⌘C copies only the two highlighted bullets
+    When I open the thread "Morning brief"
+    And the following reply streams in
+      """
+      - Skip this one
+      - **Alice** read [notes](https://example.com/a) in **`README.md`**
+      - **Bob** read [more](https://example.com/b?id=2)
+      - Skip this too
+      """
+    And I drag across the reply lines from "Alice read notes" through "Bob read more"
+    And I press ⌘C
+    Then the clipboard text is exactly
+      """
+      - **Alice** read [notes](https://example.com/a) in **`README.md`**
+      - **Bob** read [more](https://example.com/b?id=2)
+      """
+
+  @rich.copy
+  Scenario: Copy keeps paragraph breaks in the middle of a reply
+    When I open the thread "Morning brief"
+    And the following reply streams in
+      """
+      Introduction
+
+      Read the [guide](https://example.com/guide) for ``a`b``.
+
+      See [PR 12](https://github.com/o/r/pull/12) and [tests pass](work:npm test).
+
+      Ship **today**.
+
+      Conclusion
+      """
+    And I drag across the reply lines from "Read the guide" through "Ship today." and right-click
+    Then exactly one context menu offers "Copy | Copy message"
+    When I press "Copy"
+    Then the clipboard text is exactly
+      """
+      Read the [guide](https://example.com/guide) for ``a`b``.
+
+      See [PR 12](https://github.com/o/r/pull/12) and [tests pass](work:npm%20test).
+
+      Ship **today**.
+      """
+
+  @rich.copy
+  Scenario: Copy closes the formatting around a single selected word
+    When I open the thread "Morning brief"
+    And a reply saying "**Ship today** after review." streams in
+    And I double-click the first word of the reply and right-click it
+    Then exactly one context menu offers "Copy | Copy message"
+    When I press "Copy"
+    Then the clipboard text is exactly
+      """
+      **Ship**
+      """
+
+  @rich.selectionbar @rich.copy
   Scenario: Copy on the bar over selected words copies them with their links
     When I open the thread "Morning brief"
     And a reply saying "Ship the [release notes](https://example.com/notes) **today**." streams in
     And I select "Ship the release notes today." in the reply
     Then the bar shows over the words
     When I press "copy" on the bar over "Ship the release notes today."
-    Then the clipboard holds "Ship the release notes today."
-    And the clipboard's HTML has '<a href="https://example.com/notes">release notes</a> <b>today</b>'
+    Then the clipboard holds "Ship the [release notes](https://example.com/notes) **today**."
 
   @rich.selectionbar
   Scenario: Quote on the bar puts the words in my reply as a quote
@@ -44,15 +99,10 @@ Feature: Words selected in a reply
     When I ask the follow-up "Why today?" in the pane
     Then the pane explains "Ship the release notes today." with "Why today? That's the mock runner's answer to a follow-up."
 
-  # A scripted Swift app's ⌘C goes to the Mac's own clipboard, not the
-  # instance's own that `clipboard` reads (Automation.pasteboard), so it
-  # can't be read back there; its Copy on the bar is checked above. And as
-  # above, only the Mac's clipboard gets the HTML so far.
-  @rich.copy @windows-pending @linux-pending
+  @rich.copy
   Scenario: ⌘C on selected words copies them with their links
     When I open the thread "Morning brief"
     And a reply saying "Ship the [release notes](https://example.com/notes) **today**." streams in
     And I select "Ship the release notes today." in the reply
     And I press ⌘C
-    Then the clipboard holds "Ship the release notes today."
-    And the clipboard's HTML has '<a href="https://example.com/notes">release notes</a> <b>today</b>'
+    Then the clipboard holds "Ship the [release notes](https://example.com/notes) **today**."
