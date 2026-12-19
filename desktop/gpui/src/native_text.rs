@@ -877,24 +877,23 @@ pub(crate) fn context_items(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::component::menu::PopupMenu {
+    use gpui_kit::component::menu::PopupMenuItem;
+    let Some(words) = crate::text_services::reply_menu_selection(window, cx) else {
+        return menu;
+    };
+    // Capture the source before clicking Copy clears the selection.
+    let markdown = pane
+        .upgrade()
+        .and_then(|pane| crate::selection_bar::selection_now(&pane, window, cx))
+        .filter(|s| s.raw == words.trim())
+        .map(|s| s.markdown)
+        .unwrap_or_else(|| words.clone());
+    let menu = menu.item(
+        PopupMenuItem::new("Copy")
+            .on_click(move |_, _, cx| crate::selection_bar::put_on_clipboard(&markdown, cx)),
+    );
     #[cfg(target_os = "macos")]
     {
-        use gpui_kit::component::menu::PopupMenuItem;
-        let Some(words) = crate::text_services::reply_menu_selection(window, cx) else {
-            return menu;
-        };
-        let (copied_words, html) = pane
-            .upgrade()
-            .and_then(|pane| crate::selection_bar::selection_now(&pane, window, cx))
-            .filter(|copied| copied.raw == words)
-            .map(|copied| (copied.words, copied.html))
-            .unwrap_or_else(|| {
-                (
-                    words.clone(),
-                    threadbear_core::selection_copy::selection_html(&words),
-                )
-            });
-        let copied: std::sync::Arc<str> = copied_words.into();
         let words: std::sync::Arc<str> = words.into();
         let searched = words.clone();
         let looked = words.clone();
@@ -904,9 +903,6 @@ pub(crate) fn context_items(
         let translated = words.clone();
         let written = words;
         let menu = menu
-            .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                crate::selection_bar::put_on_clipboard(&copied, &html, cx)
-            }))
             .item(
                 PopupMenuItem::new("Look Up")
                     .on_click(move |_, window, cx| after_menu(window, cx, looked.clone(), lookup)),
@@ -968,8 +964,7 @@ pub(crate) fn context_items(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pane, window, cx);
-        menu
+        menu.separator()
     }
 }
 

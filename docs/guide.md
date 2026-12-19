@@ -449,6 +449,11 @@ from `trustedOpeners` in `desktop-links.json` in the data folder and restart the
 Another Mac's program never opens here, and its replies never show
 pictures from this Mac.
 
+In the desktop app, select part of a reply and press ⌘C (Ctrl+C on Windows
+and Linux), or choose **Copy** on the selection bar or right-click menu.
+All three copy just the selected excerpt as Markdown, including link
+destinations, bold, inline code, list markers and paragraph breaks.
+
 On a Mac, selected words offer Look Up, Translate, Services and, where the
 Mac supports it, Writing Tools. The app menu's Services uses the selection
 in the focused text box, or the selected words in a reply. Passwords and

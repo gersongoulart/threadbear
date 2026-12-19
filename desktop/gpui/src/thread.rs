@@ -2930,9 +2930,7 @@ impl Render for ThreadPane {
                 .absolute()
                 .inset_0(),
             )
-            // ⌘C on words selected in a reply: HTML with their links beside
-            // the words (selection_bar.rs). Ahead of the kit's own copy, which
-            // has the words alone.
+            // Copy selected reply Markdown before the kit handles plain text.
             .capture_action({
                 // Not a listener: the copy reads this pane, which a listener
                 // would hold for its own update.

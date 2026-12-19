@@ -329,7 +329,9 @@ pub(crate) fn dead_file_links(text: &str, local: bool) -> std::borrow::Cow<'_, s
             return known.clone().map_or(Cow::Borrowed(text), Cow::Owned);
         }
     }
-    let found = unlink_dead_files(text);
+    let found = rewrite_links(text, |url, label, _| {
+        dead_file_url(url).then(|| label.to_owned())
+    });
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() > 500 {
         seen.clear();
@@ -338,11 +340,36 @@ pub(crate) fn dead_file_links(text: &str, local: bool) -> std::borrow::Cow<'_, s
     found.map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
-/// `dead_file_links`'s work: the text with those links as their words, or
-/// None when it has none.
-fn unlink_dead_files(text: &str) -> Option<String> {
+/// Undo display-only links in both reconstructed runs and whole blocks
+/// copied from the decorated source. Leave literal examples in code alone.
+pub(crate) fn for_copy(text: &str) -> String {
+    if !text.contains("](tb") && !text.contains("](work:") {
+        return text.to_owned();
+    }
+    rewrite_links(text, |url, label, source| {
+        let (scheme, target) = url.split_once(':')?;
+        match scheme {
+            "tbpr" | "tbmark" if label == "\u{2060}" => Some(String::new()),
+            "tbchip" if target.ends_with("?code") => Some(format!("`{label}`")),
+            "tbchip" | "tbtask" => Some(label.to_owned()),
+            // The renderer can put emphasis inside the generated link.
+            "tbpath" if target.starts_with("?p=") && label.contains('`') => Some(label.to_owned()),
+            "work" if label.ends_with("\u{2009}↑") => {
+                Some(source.replacen("\u{2009}↑](work:", "](work:", 1))
+            }
+            _ => None,
+        }
+    })
+    .unwrap_or_else(|| text.to_owned())
+}
+
+/// Rewrite only parsed links, retaining the label's original Markdown.
+fn rewrite_links(
+    text: &str,
+    replace: impl Fn(&str, &str, &str) -> Option<String>,
+) -> Option<String> {
     let tree = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?;
-    let mut swaps: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut swaps = Vec::new();
     collect_links(&tree, &mut |link| {
         let (Some(at), Some(first), Some(last)) = (
             &link.position,
@@ -351,34 +378,30 @@ fn unlink_dead_files(text: &str) -> Option<String> {
         ) else {
             return;
         };
-        if dead_file_url(&link.url) {
-            swaps.push((
-                at.start.offset,
-                at.end.offset,
-                first.start.offset,
-                last.end.offset,
-            ));
+        let range = at.start.offset..at.end.offset;
+        let (Some(label), Some(source)) = (
+            text.get(first.start.offset..last.end.offset),
+            text.get(range.clone()),
+        ) else {
+            return;
+        };
+        if let Some(replacement) = replace(&link.url, label, source) {
+            swaps.push((range, replacement));
         }
     });
     if swaps.is_empty() {
         return None;
     }
-    swaps.sort_by_key(|s| s.0);
+    swaps.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    for (start, end, words_start, words_end) in swaps {
-        let bounds = [start, end, words_start, words_end];
-        if start < at
-            || end > text.len()
-            || words_start < start
-            || words_end > end
-            || bounds.iter().any(|&b| !text.is_char_boundary(b))
-        {
+    for (range, replacement) in swaps {
+        if range.start < at {
             continue;
         }
-        out.push_str(&text[at..start]);
-        out.push_str(&text[words_start..words_end]);
-        at = end;
+        out.push_str(&text[at..range.start]);
+        out.push_str(&replacement);
+        at = range.end;
     }
     out.push_str(&text[at..]);
     Some(out)
@@ -948,6 +971,16 @@ const DOCUMENTS_KEPT: usize = 600;
 #[cfg(test)]
 mod tests {
     use super::{dead_file_links, live_pages, looks_like_path, pictures, prepare};
+
+    #[test]
+    fn copy_removes_viewer_marks_but_keeps_real_links_and_literal_examples() {
+        let marked = "[\u{2060}](tbmark:id)[Plan](thread:id) [#67](tbtask:67) [abc](tbchip:id) [def](tbchip:id?code)";
+        assert_eq!(super::for_copy(marked), "[Plan](thread:id) #67 abc `def`");
+        let paths = "[*`a.rs`*](tbpath:?p=a.rs) [~~`b.rs`~~](tbpath:?p=b.rs)";
+        assert_eq!(super::for_copy(paths), "*`a.rs`* ~~`b.rs`~~");
+        let explicit = "[`a.rs`](https://example.com/a) `[#67](tbtask:67)` [↑](work:test)";
+        assert_eq!(super::for_copy(explicit), explicit);
+    }
 
     #[test]
     fn windows_pictures_name_a_drive_file_before_any_file_access() {

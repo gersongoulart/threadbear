@@ -53,6 +53,8 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # snapshot's `visible_bounds`, what's drawn of an element inside its clips,
 # so scripted clicks land on it rather than its whole middle, which for one
 # scrolled half out of a pane is over its neighbour (13 Nov).
+# And copying a selection keeps spaces outside emphasis and backticks inside
+# code when a selection cuts through a formatted run (text/node.rs).
 # And links in a SelectableText (`links`), drawn in a colour and followed on a
 # click that isn't a drag, for the web addresses in Mike's bubble (16 Nov),
 # plus styled highlight runs (`highlights`) for syntax-highlighted diff lines

@@ -1573,6 +1573,26 @@ fn step(
             click_at(window, at, button, count, cx);
             Ok(json!(clicked("click-at ok", &before, window, cx)))
         }
+        // A drag between two points from `text-lines`, entirely in this window.
+        "drag-at" => {
+            let position = |name: &str| {
+                let p = &cmd[name];
+                let (Some(x), Some(y)) = (p["x"].as_f64(), p["y"].as_f64()) else {
+                    return Err(format!("{name} needs x and y"));
+                };
+                Ok(point(px(x as f32), px(y as f32)))
+            };
+            let (from, to) = (position("from")?, position("to")?);
+            window.render_frame(cx);
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, MouseButton::Left, cx);
+            window.render_frame(cx);
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+            window.pointer_up(to, MouseButton::Left, cx);
+            window.render_frame(cx);
+            Ok(json!("ok"))
+        }
         // The pointer moves to (x, y) with no click, as a person's would
         // (hovers and tooltips follow it): for clips, so a click's tooltip
         // goes when the pointer moves on.

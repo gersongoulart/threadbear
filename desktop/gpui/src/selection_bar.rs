@@ -1,9 +1,7 @@
 // The little bar over words selected in a message (rich.selectionbar,
 // rich.explain, rich.copy): Explain, which opens the pane beside the thread
-// (explain_pane.rs), Quote, into the composer, and Copy, as SelectionBar.swift
-// and TextKit's selection handling have them; and ⌘C on a selection, which
-// puts HTML beside the words so a paste into Slack or Mail keeps its links
-// (SelectionHTML, threadbear_core::selection_copy).
+// (explain_pane.rs), Quote into the composer, and Copy. Copy and ⌘C
+// use Markdown, while Quote and Explain use the rendered words.
 //
 // The kit's window-wide selection says what's selected, not where, so the bar
 // goes by where the press and the release were: over the selection's first
@@ -37,9 +35,9 @@ struct Bar {
     thread: String,
     /// The whole message the words are in, for Explain.
     message: Option<String>,
-    /// What's selected, as plain words and as HTML, read when it showed.
+    /// What's selected, as plain words and Markdown, read when it showed.
     words: String,
-    html: String,
+    markdown: String,
     /// Where the selection starts and ends, as the press and release were.
     first: Point<Pixels>,
     last: Point<Pixels>,
@@ -234,7 +232,7 @@ fn selection_ended(
     let Some(copied) = selection_now(&entity, window, cx) else {
         return;
     };
-    let (words, html) = (copied.words, copied.html);
+    let (words, markdown) = (copied.words, copied.markdown);
     // The selection runs from whichever end is first in reading order.
     let same_line =
         (press.at.y - release.y).abs() < gpui_kit::px(style::zoomed(size::BODY_LINE) / 2.);
@@ -253,7 +251,7 @@ fn selection_ended(
             thread: press.thread,
             message,
             words,
-            html,
+            markdown,
             first,
             last,
             drawn: None,
@@ -263,15 +261,12 @@ fn selection_ended(
     entity.update(cx, |_, cx| cx.notify());
 }
 
-/// What's selected now: the raw rendered text (for matching against menu
-/// selections), the plain text for the clipboard (keeping bullets and blank
-/// lines from the Markdown source), and the HTML with its links, bold, code
-/// and lists. None when nothing is.
+/// The same selection as plain text and Markdown. Keep the source
+/// until the menu closes, since pressing a menu item can clear the selection.
 pub(crate) struct SelectionCopy {
-    #[cfg(target_os = "macos")]
     pub(crate) raw: String,
-    pub(crate) words: String,
-    pub(crate) html: String,
+    words: String,
+    pub(crate) markdown: String,
 }
 
 pub(crate) fn selection_now(
@@ -299,13 +294,14 @@ pub(crate) fn selection_now(
             d.set_selection_format(SelectionFormat::Plain, cx)
         });
     }
-    let source = source.trim();
-    let words = plain_for_copy(&raw, source);
     Some(SelectionCopy {
-        #[cfg(target_os = "macos")]
+        words: plain_for_copy(&raw, source.trim()),
+        markdown: if source.trim().is_empty() {
+            raw.clone()
+        } else {
+            source
+        },
         raw,
-        words,
-        html: selection_copy::selection_html(source),
     })
 }
 
@@ -321,9 +317,7 @@ fn plain_for_copy(raw: &str, source: &str) -> String {
     }
 }
 
-/// ⌘C (Control-C elsewhere) with words selected in this thread: the words,
-/// and HTML beside them. False with nothing selected, so the key goes on to
-/// whatever else copies.
+/// Let the shortcut propagate when there is no selection in this thread.
 pub(crate) fn copy(pane: &Entity<ThreadPane>, window: &mut Window, cx: &mut App) -> bool {
     if !TextSelection::has_selection(window, cx) {
         return false;
@@ -331,28 +325,13 @@ pub(crate) fn copy(pane: &Entity<ThreadPane>, window: &mut Window, cx: &mut App)
     let Some(copied) = selection_now(pane, window, cx) else {
         return false;
     };
-    put_on_clipboard(&copied.words, &copied.html, cx);
+    put_on_clipboard(&copied.markdown, cx);
     true
 }
 
-/// The plain words and the HTML together, as one copy (`SelectionHTML`).
-#[cfg(target_os = "macos")]
-pub(crate) fn put_on_clipboard(words: &str, html: &str, _cx: &mut App) {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    // SAFETY: AppKit's own constants, there for as long as the app runs.
-    let (html_type, string_type) = unsafe { (NSPasteboardTypeHTML, NSPasteboardTypeString) };
-    let _ = board.setString_forType(&NSString::from_str(html), html_type);
-    let _ = board.setString_forType(&NSString::from_str(words), string_type);
-}
-
-/// Elsewhere the plain words for now: GPUI's clipboard has no HTML flavour,
-/// and Windows' and Linux's need code of their own (features.md, rich.copy).
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn put_on_clipboard(words: &str, _html: &str, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(words.to_owned()));
+pub(crate) fn put_on_clipboard(markdown: &str, cx: &mut App) {
+    let source = crate::rows::markdown::for_copy(markdown.trim());
+    cx.write_to_clipboard(ClipboardItem::new_string(source));
 }
 
 /// A bar's button pressed, or a script's `select-text` action.
@@ -363,7 +342,7 @@ fn act(pane: &WeakEntity<ThreadPane>, action: Action, window: &mut Window, cx: &
     let Some(entity) = pane.upgrade() else { return };
     entity.update(cx, |_, cx| cx.notify());
     match action {
-        Action::Copy => put_on_clipboard(&bar.words, &bar.html, cx),
+        Action::Copy => put_on_clipboard(&bar.markdown, cx),
         Action::Quote => quote_in_composer(&entity, &bar.words, window, cx),
         Action::Explain => {
             let thread = entity.read(cx).summary.clone();
@@ -621,13 +600,13 @@ pub(crate) fn select_command(
             ));
         }
         let copied = selection_now(&pane, window, cx).ok_or("nothing got selected")?;
-        let (words, html) = (copied.words, copied.html);
+        let (words, markdown) = (copied.words, copied.markdown);
         BAR.with(|b| {
             *b.borrow_mut() = Some(Bar {
                 thread: pane.read(cx).summary.id.clone(),
                 message: Some(message),
                 words,
-                html,
+                markdown,
                 first,
                 last,
                 drawn: None,
@@ -668,7 +647,7 @@ pub(crate) fn select_command(
         ));
     }
     let copied = selection_now(&pane, window, cx).ok_or("nothing got selected")?;
-    let (words, html) = (copied.words, copied.html);
+    let (words, markdown) = (copied.words, copied.markdown);
     // Where the bar goes: over the reply's first line, as after a drag
     // across it.
     let mine = ElementId::NamedInteger("reply-links".into(), ix as u64);
@@ -700,7 +679,7 @@ pub(crate) fn select_command(
             thread: pane.read(cx).summary.id.clone(),
             message: Some(message),
             words,
-            html,
+            markdown,
             first,
             last,
             drawn: None,
