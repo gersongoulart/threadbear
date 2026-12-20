@@ -2458,6 +2458,26 @@ impl ThreadPane {
         })
         .detach();
     }
+
+    /// Redraws once a minute while a reply's footer is on screen, so its
+    /// "5 min ago" keeps up without the row changing.
+    pub(crate) fn ensure_age_ticking(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active || self.rows.age_tick_scheduled {
+            return;
+        }
+        self.rows.age_tick_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            this.update(cx, |this, cx| {
+                this.rows.age_tick_scheduled = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
 
 impl ThreadPane {
@@ -2527,6 +2547,16 @@ impl ThreadPane {
                 if matches!(row.content, RowContent::Group(_) | RowContent::Tool(_) | RowContent::Reasoning(_)) || row.kind() == threadbear_core::reducer::RowKind::Diff {
                     out["expanded"] = json!(self.row_open(row));
                 }
+                // A system note's pill and, opened, its box (rows/note.rs).
+                if let RowContent::Note(note) = &row.content {
+                    if !row.in_group {
+                        let view = threadbear_core::reducer::note_view(note);
+                        out["note"] = json!({ "kind": format!("{:?}", view.kind), "warning": view.tone == threadbear_core::reducer::NoteTone::Warning, "pill": view.pill_text(), "facts": view.facts.iter().map(|f| json!([f.label, f.value])).collect::<Vec<_>>() });
+                        if view.opens() {
+                            out["expanded"] = json!(self.row_open(row));
+                        }
+                    }
+                }
                 // A review folds only with findings to tuck away.
                 if let RowContent::LabReview(review) = &row.content {
                     if review.folds() {
@@ -2539,6 +2569,11 @@ impl ThreadPane {
                     if message.folds() && self.feed.model().opening_message() != Some(row.id.as_str()) {
                         out["expanded"] = json!(self.row_open(row));
                         out["gist"] = json!(message.gist());
+                        // A schedule's is a pill (rows/note.rs, schedule_message_row).
+                        if let Some(h) = message.scheduled_header() {
+                            let v = threadbear_core::reducer::schedule_view(&h.title, &h.when_text, message.check_found().as_deref());
+                            out["note"] = json!({ "kind": "Message", "warning": false, "pill": v.pill_text(), "facts": v.facts.iter().map(|f| json!([f.label, f.value])).collect::<Vec<_>>() });
+                        }
                     }
                 }
                 // My message's changed drafts, drawn as chips under its words

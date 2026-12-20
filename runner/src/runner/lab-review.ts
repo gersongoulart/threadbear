@@ -101,7 +101,9 @@ export const labReviewPart = {
     const { rec } = st;
     const effectiveOutside = rec.outside ?? (turnOutside ? { source: turnOutside, since: rec.outsideAt ?? '' } : undefined);
     const effectiveRec = effectiveOutside && !rec.outside ? { ...rec, outside: effectiveOutside } : rec;
-    if (rec.reviewOf || rec.archivedAt || this.hasPendingReview(rec)) return undefined;
+    // Nor a council's seat or chair (runner/council.ts): a seat's edits are
+    // in a throwaway copy, and nobody's change.
+    if (rec.reviewOf || rec.councilOf || rec.archivedAt || this.hasPendingReview(rec)) return undefined;
     if (!this.cfg.labReview) return undefined;
     if ((rec.labReviews ?? 0) >= LAB_REVIEW_ROUNDS) return undefined;
     const change = this.turnChange(st, turnId, upTo);
@@ -513,7 +515,7 @@ export const labReviewPart = {
 // The login with room a review of `rec` can run on, for a provider: in the
 // pool its folder is kept for, if it is, else in the open pools or outside
 // any.
-function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = []): (provider: Provider) => Account | undefined {
+export function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = []): (provider: Provider) => Account | undefined {
   const accounts = runner.usableAccounts().filter((a) => !exclude.includes(a.id));
   const pools = runner.pools();
   // Kept for its folder, or for the folder it came from: a thread's
@@ -540,6 +542,14 @@ function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = [])
   };
 }
 
+// Whether a thread's folder is kept for one pool's logins (as a Convex
+// folder is for the Convex logins): what is in it then stays on them
+// (council.ts's fresh-eyes call, which would go to another pool's login).
+export function keptForPool(runner: Runner, rec: ThreadRecord): boolean {
+  const pools = runner.pools();
+  return Boolean(poolForFolder(pools, rec.cwd) ?? (rec.poolId ? pools.find((p) => p.id === rec.poolId && p.folders?.length) : undefined));
+}
+
 // A reviewer billed for every token it reads (OpenCode: Mike's Zen balance,
 // or the Gemini API key Convex pays for) rather than a subscription's week.
 // An agent sends all it has read again on every step, so a review that
@@ -547,7 +557,7 @@ function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[] = [])
 // Nov 2026 Gemini reviews that roamed used half the key's US$90 monthly cap
 // in two hours, and the same review with this budget cost a third as much
 // and found the same main bugs (the delegate skill's gemini_seat).
-function paidPerToken(login: ReviewLogin): boolean {
+export function paidPerToken(login: { account: Pick<Account, 'provider'> }): boolean {
   return login.account.provider === 'opencode';
 }
 
@@ -594,7 +604,7 @@ function relativeTo(cwd: string, file: string): string {
   return rel && !rel.startsWith('..') ? rel : file;
 }
 
-function reviewMode(mode: PermissionMode | undefined): PermissionMode {
+export function reviewMode(mode: PermissionMode | undefined): PermissionMode {
   return mode === 'full' || mode === 'auto' ? mode : 'ask';
 }
 

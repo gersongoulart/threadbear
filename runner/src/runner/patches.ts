@@ -504,6 +504,9 @@ export const patchesPart = {
       // the email watcher's scripts, which run by themselves as a
       // schedule's check does (secrets-guard.ts, protectedOutside).
       if (inProtectedOutside(file, this.cfg.home, cwd)) return true;
+      // ask_secret's answers beside the data folder: an answer's .askpass
+      // helper is a script sudo, ssh and git run (config.ts paths.answers).
+      if (isInside(real, offDataVolume(canonicalPath(paths.answers(this.cfg.home))).toLowerCase())) return true;
       // An added agent plugin's folder: its skills are instructions later
       // sessions follow and its servers run, once the owner trusts the
       // folder as it is (Daybreak 249).
@@ -562,7 +565,7 @@ export const patchesPart = {
       // silently edit its hook helpers.
       const cwdCanon = canonicalPath(cwd).toLowerCase();
       const liveTrustedClaude = Boolean(found?.silent) && [...this.threads.values()].some((t) => {
-        if (!runningSession(t.rt) || t.rec.provider !== 'claude' || t.rt.claudeSkipped || t.rt.claudeHeld) return false;
+        if (!runningSession(t.rt) || t.rec.provider !== 'claude' || t.rt.claudeSkipped) return false;
         const tCwd = canonicalPath(t.rec.cwd).toLowerCase();
         return tCwd === cwdCanon || (isInside(tCwd, cwdCanon) && isInside(real, tCwd));
       });
@@ -698,16 +701,6 @@ export const patchesPart = {
     }
     const why = v.reason === 'changed' ? 'they changed since you trusted them' : "you haven't trusted them yet";
     this.emit(st, { type: 'system.note', text: `Skipped this folder's Claude Code hooks, commands, permissions and environment settings (${what}): ${why}. Its other settings and CLAUDE.md still apply. Trust them in Patches to run them from your next message.` }, rt.turn?.turnId);
-  },
-
-  // Says in the thread, once per session that holds them, that the folder's
-  // trusted Claude Code settings that run something are off below Full
-  // access (claudeHeld, Daybreak 253).
-  noteClaudeHeld(this: Runner, st: ThreadState): void {
-    const { rt } = st;
-    if (rt.claudeNoted === 'held') return;
-    rt.claudeNoted = 'held';
-    this.emit(st, { type: 'system.note', text: "This folder's Claude Code hooks, commands and environment settings run only on Full access, so this thread started without them. Its other settings and CLAUDE.md still apply. Switch to Full access to have them from your next message." }, rt.turn?.turnId);
   },
 
   // Every thread whose patches have been read reads them again now: a

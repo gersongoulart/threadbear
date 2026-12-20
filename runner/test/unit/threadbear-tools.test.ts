@@ -280,7 +280,12 @@ test('update renames and snoozes others, but will not stop its own turn', async 
   const archived = await t.call('update_thread', { threadId: other.id, archived: true });
   assert.match(archived.text, /archived: \S+ by an agent/);
   assert.equal(h.runner.get(other.id).archivedBy, 'agent');
-  h.runner.update({ threadId: other.id, archived: false });
+  // Its note names the thread that did it (19 Dec 2026: a check-in brought
+  // back a thread Mike had archived, and its note named nobody).
+  const said = () => h.events(other.id).filter((e) => e.type === 'system.note').at(-1)!.text;
+  assert.match(said(), /^Archived by an agent on .+: from "Renamed me"\.$/);
+  await t.call('update_thread', { threadId: other.id, archived: false, why: ' Its brief said to keep it in the Inbox. ' });
+  assert.match(said(), /^Brought back from the archive by an agent on .+: from "Renamed me": Its brief said to keep it in the Inbox\.$/);
   h.runner.update({ threadId: other.id, archived: true, verdict: 'didntWork' });
   assert.match((await t.call('list_threads', { include: ['archived'] })).text, /archived by the user: it didn't work/);
   h.runner.update({ threadId: other.id, archived: false });
@@ -2254,33 +2259,6 @@ test('end_turn asks once for done-card next rows to be read as the user will, in
   }
 });
 
-// A task offer ticked on an earlier Done card was answered there, with no
-// message for unansweredItems to see (17 Dec 2026: two offers Mike had
-// added as tasks came back as "no answer to them came back").
-test('end_turn: the Done-in-a-project note leaves out an earlier task offer the user ticked', async () => {
-  const h = makeHarness();
-  const { thread, s } = start(h);
-  const proj = { id: 'p1', title: 'Tasks', state: 'Next: the phone', archived: false };
-  const earlier = { seq: 0, ts: '', threadId: thread.id, type: 'turn.completed', turnId: 'x', outcome: 'completed', durationMs: 1, needs: 'nothing', next: ['Track: Tidy the rail', 'Track: Add a shortcut'] };
-  const control = Object.assign(Object.create(h.runner), {
-    get: (id: string) => ({ ...h.runner.get(id), projects: id === thread.id ? [{ id: proj.id, title: proj.title }] : [] }),
-    events: async (id: string, o: Parameters<typeof h.runner.events>[1]) => {
-      const page = await h.runner.events(id, o);
-      return { ...page, events: [earlier, ...page.events] };
-    },
-  });
-  const projects = { list: () => [proj], get: () => ({ project: proj, threads: [], notes: [] }), find: () => ({ ...proj, folders: [], goals: '', notes: '' }), create: () => proj, update: () => proj } as unknown as Parameters<typeof buildThreadbearTools>[4];
-  const tasks = { on: () => true, offerSaved: (threadId: string, text: string) => threadId === thread.id && text === 'Track: Tidy the rail' } as unknown as NonNullable<ReturnType<NonNullable<NonNullable<Parameters<typeof buildThreadbearTools>[6]>['tasks']>>>;
-  const t = buildThreadbearTools(control, thread.id, Date.now, undefined, projects, undefined, { oneReply: () => true, sleep: async () => undefined, tasks: () => tasks }).find((x) => x.name === 'end_turn')!;
-  const args = { headline: 'Done', needs: 'nothing' };
-  toolCall(s, 'e1', END_TURN, args);
-  const r = (await t.handler(args as never, {})) as { content: { text: string }[]; isError?: boolean };
-  const text = r.content.map((c) => c.text).join('\n');
-  assert.equal(r.isError, true, text);
-  assert.match(text, /no answer to them came back: "Track: Add a shortcut"\./);
-  assert.doesNotMatch(text, /Tidy the rail/);
-});
-
 test('end_turn runs projectStepNote before plainCard on done-card next rows so switching to an option card still gets checked', async () => {
   const h = makeHarness();
   const { thread, s } = start(h);
@@ -3150,7 +3128,7 @@ test("another runner's thread can be archived, snoozed and stopped, and says it 
   const archived = await call('update_thread', { threadId: 'ba5bb5ec', archived: true });
   assert.equal(archived.error, false, archived.text);
   assert.match(archived.text, /"Rust port for Linux and Windows" on Cloud is archived/);
-  assert.deepEqual(updates().at(-1), { kind: 'update', args: { archive: true, by: 'agent' } });
+  assert.deepEqual(updates().at(-1), { kind: 'update', args: { archive: true, by: 'agent', why: 'from "Tidier"' } });
 
   const snoozed = await call('update_thread', { threadId: 'ba5bb5ec', snooze: '2h' });
   assert.equal(snoozed.error, false, snoozed.text);

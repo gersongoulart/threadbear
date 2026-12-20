@@ -29,6 +29,9 @@ pub struct Row {
     pub in_group: bool,
     /// Provenance is visible and its source link remains usable.
     pub fork_note: bool,
+    /// When the event that made it happened (its `ts`), kept for the rows that
+    /// show a time: a system note's pill says it.
+    pub at: Option<String>,
 }
 
 impl Row {
@@ -41,6 +44,7 @@ impl Row {
             content,
             in_group: false,
             fork_note: false,
+            at: None,
         }
     }
 
@@ -256,15 +260,17 @@ impl UserMessage {
             (None, Some(h)) => h.body,
             (None, None) => self.text.clone(),
         };
-        const FOUND: &str = "Its check found this:";
         if let Some(at) = body.rfind(FOUND) {
-            let found = crate::thread_find::markdown_words(&body[at + FOUND.len()..]);
-            if let Some(line) = found.lines().map(str::trim).find(|l| !l.is_empty()) {
-                return clip(line);
-            }
-            return first_sentence(&body[..at]);
+            return check_found(&body[at..]).unwrap_or_else(|| first_sentence(&body[..at]));
         }
         first_sentence(&body)
+    }
+
+    /// What a schedule's check found, when it found something: the first
+    /// line after "Its check found this:", clipped as the gist is.
+    pub fn check_found(&self) -> Option<String> {
+        let body = self.scheduled_header()?.body;
+        check_found(&body[body.rfind(FOUND)?..])
     }
 
     /// Sent by another thread's agent, or by this thread's own agent as the
@@ -351,6 +357,15 @@ impl ScheduledHeader {
     }
 }
 
+const FOUND: &str = "Its check found this:";
+
+/// The first line of words after `FOUND`, which `from` starts with.
+fn check_found(from: &str) -> Option<String> {
+    let found = crate::thread_find::markdown_words(&from[FOUND.len()..]);
+    let line = found.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(clip(&found_words(line)))
+}
+
 /// A folded message's first sentence: its first line of words, up to the
 /// first full stop, question or exclamation mark followed by a space.
 fn first_sentence(markdown: &str) -> String {
@@ -364,6 +379,19 @@ fn first_sentence(markdown: &str) -> String {
         .min()
         .map_or(line.len(), |at| at + 1);
     clip(&line[..end])
+}
+
+/// A check's line as words: a check that prints tab-separated fields after
+/// its words ("PR #65178 changed: OPEN\t2\t2\t893d05f92c81…") keeps only
+/// the words, as the fields drew as wide gaps and a commit's whole hash on
+/// the folded line (Mike, 18 Dec 2026); the whole output is in the opened
+/// message. Runs of spaces close up too.
+fn found_words(line: &str) -> String {
+    let words = match line.split_once('\t') {
+        Some((before, _)) if !before.trim().is_empty() => before,
+        _ => line,
+    };
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// At most 300 characters: the line truncates long before that, and a

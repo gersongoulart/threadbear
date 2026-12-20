@@ -18,6 +18,7 @@ import type { AgentAdapter } from '../../src/adapters/types.ts';
 // steady as a unit test.
 import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from './fakes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
+import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { ConvexSync } from '../../src/sync.ts';
 import { Relay } from '../../src/relay.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -64,10 +65,12 @@ export type Play = {
   read(): void;
   /** The agent writes text. */
   say(text: string): void;
+  output(item: AdapterOutput): void;
   watchEmail(): void;
   /** The agent proposes a standing rule (propose_rule), which the runner
    * puts on the card the turn ends with as an Add or Skip ask (rule-cards.ts). */
-  proposeRule(line: string): void;
+  // A rule proposed for the global rules; with `replaces`, in place of those lines.
+  proposeRule(line: string, replaces?: string[]): void;
   /** The agent calls end_turn with these args, and the turn ends. */
   endTurn(input: Record<string, unknown>, answerAll?: true): void;
   /** Alex sends a message, with pictures (paths of real files) if any. */
@@ -109,6 +112,8 @@ export type Play = {
   quietlyArchived(why: string): void;
   /** Alex brings it back with "Should have shown me" (threads.update's unarchive verdict). */
   shouldHaveShown(): void;
+  /** A council the thread asked for (/council, runner/council.ts) ends with this as its chair's pick, and the runner writes its answer into the idle thread. */
+  councilAnswered(verdict: string): void;
 };
 
 export async function threeWays(play: (p: Play) => void | Promise<void>) {
@@ -222,7 +227,7 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
   const sync = new ConvexSync({ config: { enabled: true, url: 'https://x.convex.cloud', name: runner.name, runnerId: runner.runnerId }, key: runner.key, home: h.cfg.home, runner: h.runner, version: '0.1.0+test', release: 'rel1', startedAt: '2026-10-27T00:00:00.000Z', clock: h.clock, log: nullLogger, post, upload, subscriber: NO_SUBSCRIBER, ...extra?.(h) } as never);
   const ids: string[] = [];
   // Proposals in global/RULES.md, as the vault would list them (proposeRule).
-  const rules = new Map<string, string>();
+  const rules = new Map<string, { line: string; replaces?: string[] }>();
   // Running before the threads play, as on a real runner: a message's
   // pasted pictures go up only as it's sent, never from the log afterwards
   // (share-images.ts pastedImagesInEvent), and only once the backend has
@@ -251,16 +256,20 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         });
       },
       read: () => { h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq); },
-      proposeRule: (line) => {
+      proposeRule: (line, replaces) => {
         const id = `${String(rules.size + 1).padStart(12, '0')}-global__RULES.md.append`;
-        rules.set(id, line);
+        rules.set(id, { line, ...(replaces ? { replaces } : {}) });
         h.runner.ruleProposals ??= {
-          change: (pid) => (rules.has(pid) ? { id: pid, targetPath: 'global/RULES.md', lines: [rules.get(pid)!], waiting: [rules.get(pid)!] } : undefined),
+          change: (pid) => {
+            const rule = rules.get(pid);
+            return rule ? { id: pid, targetPath: 'global/RULES.md', lines: [rule.line], ...(rule.replaces ? { replaces: rule.replaces } : {}), waiting: [rule.line], pending: true } : undefined;
+          },
           settle: () => ({ ok: true }),
           read: () => undefined,
         };
         h.runner.noteRuleProposal(thread.id, { id });
       },
+      output: (item) => s.out(item),
       say: (text) => s.text(`m${++n}`, text),
       proposePlan: (text) => {
         lastPlan = `p${++n}`;
@@ -327,6 +336,16 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
       },
       shouldHaveShown: () => {
         h.runner.update({ threadId: thread.id, archived: false, verdict: 'shouldHaveShown' });
+      },
+      councilAnswered: (verdict) => {
+        const st = h.runner.threads.get(thread.id)!;
+        const at = new Date(h.clock.now()).toISOString();
+        // The seats' and the chair's threads stand in as this one: the card's
+        // buttons are offered only when every thread of the council had at
+        // least this thread's access (one that isn't here counts as none).
+        const seat = (letter: string, lab: string) => ({ letter, who: lab, lab, threadId: thread.id, state: 'answered' as const, answer: `## Design\nFrom ${lab}.` });
+        st.rec.council = { id: 'c1', question: 'Where should the index live?', startedAt: at, endedAt: at, deadline: at, phase: 'answered', seats: [seat('A', 'Codex'), seat('B', 'Grok')], chair: { who: 'Claude', threadId: thread.id, state: 'answered', answer: verdict } };
+        h.runner.deliverCouncil(st);
       },
       queuedReminder: (text, scheduleId) => {
         h.runner.send(thread.id, text, [], { origin: 'schedule', scheduleId, queue: true });

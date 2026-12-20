@@ -201,6 +201,15 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a rule the agent proposed in place of an old one, as a Replace or Skip ask with the change in parts',
+    shows: ['I proposed the new Slack rule.', 'Replace this rule in your global rules: "- Run slack-read for Slack." with: "- For Slack, use the connector first."', 'Replace', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- For Slack, use the connector first.', ['- Run slack-read for Slack.']);
+      p.say('I proposed the new Slack rule.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     name: 'two asks, one with a link to look at',
     shows: ['Deploy the fix?', 'See the diff', 'Plug in the phone and say when.'],
     play: (p) => {
@@ -363,6 +372,19 @@ export const SCENARIOS: Scenario[] = [
       p.send("Send it\n\nI edited your draft. Use my version below exactly as it is, not yours:\n\n```email\nHi Geoff,\n\nI don't think it came through. Can you send it again please?\n```");
       p.say('Sent your version.');
       p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // /council (experiment `council`): the runner writes the answer into
+    // the thread as a reply, in a turn of its own with no CLI, and ends
+    // that turn with a card of its own: what the thread's agent does with
+    // the answer is the user's pick.
+    name: "a council's answer arrives as a reply the runner wrote, with a card under it",
+    shows: ["Council's answer", 'Answer A is the base.', 'Write the plan', 'Test the disputed point'],
+    play: (p) => {
+      p.say('Two ways to do it.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilAnswered('### Decision\nAnswer A is the base.\n\n### Dissent\nB would keep the index on the phone.');
     },
   },
   {

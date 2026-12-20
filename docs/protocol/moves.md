@@ -448,7 +448,23 @@ the mirror back as state. The Mac app doesn't use it.
   `notes: true` (one from before API 78 would draw a note as a tool call),
   which plays them as `system.note` again. `phone:messages` gives them to an
   app that asks the same way (API 79: the iPhone app and the website draw
-  them as the Mac does; one built before can't read the role). `phone:thread`,
+  them as the Mac does; one built before can't read the role). From backend
+  API 149 a note row also carries `noteCard`, what its pill shows: `{ kind,
+  warning?, headline, detail?, facts? }`, `kind` one of `hibernate`, `wake`,
+  `archive`, `inbox`, `schedule`, `login`, `folder`, `outside`, `saved` or
+  `other` (its icon and colour), `warning: true` for the amber pill,
+  `headline` the bold words, `detail` the quieter ones after them (already
+  cut at 56 characters and "…"), and `facts` (`{ label, value }`) what the
+  box it opens into lists, label over value. The runner works it out from
+  the scrubbed words (runner/src/note-card.ts) as the desktop does from the
+  sentence (note_view.rs), case for case (shared/cases/note-cards.json), and
+  again from the text as it's scrubbed on the way up; the desktop goes on
+  reading the words. Only a note has one, the backend keeps a kind it
+  doesn't know as `other` and cuts the words to fit, and `phone:messages`
+  and the relay's pages return it. A runner sends it only to a backend of
+  149 or later, and a note from before, another runner's from before, or one
+  that had no room for it has none: an app draws that as a plain pill of its
+  words. `phone:thread`,
   the phone's search and the shared page leave them out: a note names logins or folders. A note a
   backend from before 78 couldn't take waits on the runner and goes up once
   it can. No other note goes up. The mirror keeps every one, and each
@@ -595,7 +611,11 @@ the mirror back as state. The Mac app doesn't use it.
   pictures no marker places gets a `[1 picture]` line, as the pictures
   themselves stay on the Mac; the ones a marker places show as chips. `update` takes one
   of `{ snooze: { until?, untilRestart? } }`, `{ wake }`, `{ archive, verdict? }` (`verdict` from API 42),
-  `{ unarchive }`, `{ markSeen }`, `{ title }` or `{ star: boolean }` (API 27); `respond` is
+  `{ unarchive, verdict? }` (`verdict` from API 156, only `"shouldHaveShown"`: Quiet
+  inbox's "Should've shown me" from an archive note's button on the website or a
+  phone, which the runner takes as `threads.update`'s `archived: false` with that
+  verdict, as the Mac's; an app sends it only to a backend of 156 or later, and a
+  runner from before brings the thread back without it), `{ markSeen }`, `{ title }` or `{ star: boolean }` (API 27); `respond` is
   `approvals.respond`'s decision, message and answers; `page` is
   `{ beforeSeq }` (above). `interrupt` (API 44)
   stops the thread's turn, and `call` (API 44) runs one allow-listed method

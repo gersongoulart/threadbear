@@ -14,6 +14,18 @@ Feature: Links in a reply
     When I choose "Copy Link" from the menu of the link "the release notes"
     Then the clipboard holds "https://example.com/notes"
 
+  # Chrome's windows come from the stand-in BrowserBear: a scripted app
+  # never asks the real one. Each row is named for scripts by the window's
+  # profile and what it's showing; a profile's windows sit together.
+  @rich.webmenu @browserbear @chrome-windows @windows-pending
+  Scenario: With several Chrome windows open, a web link opens in the one I pick
+    When I open the thread "Morning brief"
+    And a reply linking "the release notes" to "https://example.com/notes" streams in
+    Then the menu of the link "the release notes" offers "Open in Chrome | Open in Panel | Copy Link | Default"
+    And "Open in Chrome" in the menu of the link "the release notes" lists "Alex: Inbox | Alex: Notes | Work: Studio"
+    When I pick "Work: Studio" under "Open in Chrome" in the menu of the link "the release notes"
+    Then BrowserBear was asked to open "https://example.com/notes" in window 202 of "work-2"
+
   @rich.filemenu
   Scenario: A file link's right-click menu opens it in the pane and copies its path
     Given a file "plan.md" saying "# The plan\n\nShip it." in a folder of its own

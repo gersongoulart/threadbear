@@ -1,4 +1,5 @@
 import type { SpareWeek } from './spare-week.ts';
+import { sameOwnerSaid } from './owner-said.ts';
 import type { SharedPools } from './shared-pools.ts';
 import { HELD_EXTRA } from './schedule-check.ts';
 // The thread manager: owns threads, turns, the event log, approvals, idle
@@ -184,10 +185,11 @@ import { describeWatch, type EventWatch } from './event-watch.ts';
 import { eventWatchesPart, type EventWatchesPart } from './runner/event-watches.ts';
 import { hibernationPart, leastAuthority, type HibernationPart } from './runner/hibernation.ts';
 import { NEW_WATCH, type InboxWatch } from './inbox-empty.ts';
-import { experimentOn } from './experiments.ts';
 import { newThreadsPart, type NewThreadsPart } from './runner/new-threads.ts';
 import { forkIdentityText, forksPart, type ForksPart } from './runner/forks.ts';
 import { warmStartPart, type WarmStartPart, type Spare } from './runner/warm-start.ts';
+import { councilPart, type CouncilPart, type CouncilRun } from './runner/council.ts';
+import { COUNCIL_PATCH } from './council.ts';
 import { LAB_REVIEW_ROUNDS, isReviewReminder, applyAnswers, fixedSinceLastRound, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
 import { looseEndsPart, WAITING_TO_LAND_RECHECK_MS, type LooseEndsPart } from './runner/loose-ends.ts';
 import { quietInboxPart, type QuietInboxPart } from './runner/quiet-inbox.ts';
@@ -204,8 +206,8 @@ import { placeBucket, placeOf, type PlaceEvent } from './place.ts';
 import { reachedApi } from './net-wait.ts';
 import { allowed as waitMoveAllowed, waitStateOf, type WaitState } from './wait-state.ts';
 import { archivedNote, hibernatedNote, scheduledNote, unarchivedNote, unscheduledNote, wokenNote } from './place-notes.ts';
-import { VAULT_VIEW_ACTIVE_MS, type RuleProposalNote, type VaultBrief } from './memory-vault.ts';
-import { partialNote, ruleAsks, ruleAskSettled, ruleBinding, ruleBindingHolds, ruleCarded, ruleNewsLine, rulePick, sameAsk, settleRuleAsk, unclearNote, type AskViews, type RuleAsk, type RuleProposalHost } from './rule-cards.ts';
+import { mainCheckoutPath, VAULT_VIEW_ACTIVE_MS, type RuleProposalNote, type VaultBrief } from './memory-vault.ts';
+import { unliteral, partialNote, pickButton, ruleAsks, ruleAskSettled, ruleBinding, ruleBindingHolds, ruleCarded, ruleNewsLine, rulePick, sameAsk, settleRuleAsk, unclearNote, type AskViews, type RuleAsk, type RuleProposalHost } from './rule-cards.ts';
 
 export type Notification =
   | { method: 'thread.updated'; params: { thread: ThreadSummary } }
@@ -372,6 +374,10 @@ export type Turn = {
   // A slash command the runner answered itself (runner/commands.ts): no
   // CLI turn, and settings it changed apply from the next one.
   local?: boolean;
+  // The card such a turn ends with, when the runner has one of its own to
+  // give (a council's answer, runner/council.ts): with no agent in the
+  // turn there is no end_turn to read it from.
+  localCard?: Needs;
   // Started by a slash command the CLI runs. Its output (/cost's table,
   // /model's usage line) isn't a reply asking anything: without an
   // end_turn the turn leaves no card.
@@ -692,14 +698,6 @@ export type Runtime = {
   claudeSkipped?: string;
   // True when `claudeSkipped` was a silent container skip (no note emitted).
   claudeSkippedSilent?: boolean;
-  // The live Claude session started without the folder's own settings,
-  // trusted as they are, as they run something by themselves and the
-  // thread isn't on Full access (Daybreak 253: a shell below Full could
-  // rewrite what a hook runs before the next message's look). Full access
-  // at a later message starts a CLI with them.
-  claudeHeld?: boolean;
-  // The live Claude session started on Full with them (projectCommandsLive).
-  claudeLive?: boolean;
   // A look at the folder's Claude Code settings on the trust worker for the
   // message at the front of the queue, before it starts a turn on the live
   // CLI (kickQueue). Taken before the turn exists, so the CLI's own turns
@@ -964,9 +962,9 @@ export type RunnerDeps = {
   // Projects (projects.ts): their folders' patches, the brief a session
   // starts with, and the summary's `projects`. Started by start().
   projects?: Projects;
-  taskNews?: (threadId: string) => string | undefined;
-  /** Why a finished thread waits for Mike over a task: one offered in its follow-ups, or one that closes when he archives it (project-tasks-store.ts, waitingWhy). */
-  taskWaitWhy?: (threadId: string, next: readonly string[]) => string | undefined;
+  taskNews?: (threadId: string, text?: string) => string | undefined;
+  /** Why a finished thread waits for Mike over a task: one of his that closes when he archives it (project-tasks-store.ts, waitingWhy). */
+  taskWaitWhy?: (threadId: string) => string | undefined;
   /** Mike archived the thread: closes his tasks that were waiting on that, and names them (project-tasks-store.ts, closeWith). */
   closeTasksWith?: (threadId: string) => string[];
   /** Mike's standing instructions for every session (instructions.ts); '' for none. */
@@ -1056,7 +1054,7 @@ const ACCOUNTS_THROTTLE_MS = 5_000;
 class MissingLoginError extends Error {}
 
 // Parts of the Runner that live in runner/ (see each file's top).
-export interface Runner extends EventWatchesPart, LooseEndsPart, QuietInboxPart, InboxGuessPart, NestedPart, CeilingPart, MailPart, OutsidePart, ColdCompactPart, LabReviewPart, ForksPart, NewThreadsPart, HibernationPart, TitlesPart, HighlightsPart, CiRunsPart, PrWatchPart, PatchesPart, EditingPart, ClisPart, ReviewsPart, ButtonsPart, ApprovalsPart, ProjectsHostPart, StoppedWorkPart, HandoversPart, PoolsPart, NetworkPart, WorktreesPart, CommandsPart, ContextUsagePart, MovesPart, WarmStartPart {}
+export interface Runner extends EventWatchesPart, LooseEndsPart, QuietInboxPart, InboxGuessPart, NestedPart, CeilingPart, MailPart, OutsidePart, ColdCompactPart, LabReviewPart, ForksPart, NewThreadsPart, HibernationPart, TitlesPart, HighlightsPart, CiRunsPart, PrWatchPart, PatchesPart, EditingPart, ClisPart, ReviewsPart, ButtonsPart, ApprovalsPart, ProjectsHostPart, StoppedWorkPart, HandoversPart, PoolsPart, NetworkPart, WorktreesPart, CommandsPart, ContextUsagePart, MovesPart, WarmStartPart, CouncilPart {}
 export class Runner {
   // While main.ts is still starting up: waking a thread for its waits
   // (reconcileWaits) would start a CLI whose tools aren't ready, so they
@@ -1083,6 +1081,8 @@ export class Runner {
   private tokenMaker?: RunnerDeps['tokenMaker'];
   // Each login and folder's slash commands, for the picker (runner/commands.ts).
   commandCache = new Map<string, { at: number; commands: SlashCommand[] }>();
+  // Councils going on here, by the thread that asked (runner/council.ts).
+  councilRuns = new Map<string, CouncilRun>();
   // threads.contextUsage asks in flight, by thread, so two at once share one.
   contextAsks = new Map<string, Promise<ContextUsageAnswer>>();
   // PR auto-fix's watch (runner/pr-watch.ts): its state once read, the next
@@ -1123,9 +1123,9 @@ export class Runner {
   models?: Pick<Models, 'generate'> & { isPrivateFolder?(cwd: string): boolean };
   crossThreadOn?: () => boolean;
   projects?: Projects;
-  taskNews?: (threadId: string) => string | undefined;
-  /** Why a finished thread waits for Mike over a task: one offered in its follow-ups, or one that closes when he archives it (project-tasks-store.ts, waitingWhy). */
-  taskWaitWhy?: (threadId: string, next: readonly string[]) => string | undefined;
+  taskNews?: (threadId: string, text?: string) => string | undefined;
+  /** Why a finished thread waits for Mike over a task: one of his that closes when he archives it (project-tasks-store.ts, waitingWhy). */
+  taskWaitWhy?: (threadId: string) => string | undefined;
   /** Mike archived the thread: closes his tasks that were waiting on that, and names them (project-tasks-store.ts, closeWith). */
   closeTasksWith?: (threadId: string) => string[];
   standingInstructions?: () => string;
@@ -1292,7 +1292,7 @@ export class Runner {
       undefined,
       deps.convexKeyOptions,
     );
-    this.secrets = new SecretStore(paths.secrets(deps.config.home), () => this.clock.now());
+    this.secrets = new SecretStore(paths.secrets(deps.config.home), () => this.clock.now(), paths.answers(deps.config.home));
     this.models = deps.models;
     this.crossThreadOn = deps.crossThreadOn;
     this.projects = deps.projects;
@@ -2359,6 +2359,12 @@ export class Runner {
   sayScheduled(st: ThreadState, into: boolean): void {
     if (st.rt.deleted || this.stopping || this.refusing || this.draining) return;
     if ((st.rt.waitState === 'scheduled') !== into) return;
+    // Its schedule's own message already woke it: the state above was worked
+    // out just before that turn began, and the line came out under the
+    // message saying a schedule would bring it back that same minute (Mike,
+    // 18 Dec 2026: "Hibernating until", the check, then "Moved to
+    // Hibernating").
+    if (into && (st.rt.turn || st.rec.queue.length > 0)) return;
     const now = this.clock.now();
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (!into) {
@@ -3092,6 +3098,10 @@ export class Runner {
       delete rec.labReviews;
       delete rec.labReview;
       this.abandonPendingReview(st, 'the thread it was reviewing moved on');
+      // A council carries on, unlike a review (runner/council.ts). The
+      // user has had their say, so its agent may ask one on its own again.
+      delete rec.councilOwn;
+      this.councilHeardUser(st);
     } else {
       // Preserve legacy waitingOn review entries before park() clears SLEEP_FIELDS.
       this.promoteLegacyReview(st);
@@ -3131,7 +3141,8 @@ export class Runner {
     if (opts.scheduleId) msg.scheduleId = opts.scheduleId;
     if (opts.preserveSchedule !== undefined) msg.preserveSchedule = opts.preserveSchedule;
     if (opts.scheduledSince !== undefined) msg.scheduledSince = opts.scheduledSince;
-    if (opts.answers?.length) msg.answers = opts.answers;
+    // Without the parts an app says it drew (`rule`): those were for the check above.
+    if (opts.answers?.length) msg.answers = opts.answers.map((a) => ({ action: a.action, answer: a.answer }));
     if (opts.editOf) msg.editOf = opts.editOf;
     // Every message this release queues says its ceiling ('full' for none),
     // so one with none at all is from an older release (legacyCeiling).
@@ -3704,14 +3715,7 @@ export class Runner {
     else if (runningSession(rt) && rec.provider === 'claude') {
       const v = this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(live && !('failed' in live) ? live : undefined, rec.cwd, claudeOptions(rec)));
       const silentNow = !v.trusted && v.reason === 'unchecked' && Boolean(v.silent);
-      // Or the thread moved into or out of Full access with settings that
-      // run something: they load only on Full (claudeHeld).
-      const loadNow = v.trusted && !(v.runs && claudeOptions(rec).grants);
-      // Or ones that run something came since a CLI started on Full without
-      // any (a pull, the agent's own edit): a fresh one holds its tools if
-      // the thread leaves Full mid-turn.
-      const unheld = loadNow && v.runs && !rt.claudeLive;
-      if (!(rt.claudeSkipped || rt.claudeHeld) !== loadNow || unheld || (rt.claudeSkippedSilent && !silentNow)) this.releaseSession(st);
+      if (Boolean(rt.claudeSkipped) === v.trusted || (rt.claudeSkippedSilent && !silentNow)) this.releaseSession(st);
     }
     // Never two live CLIs on one session: wait for a releasing one to exit.
     while (rt.closing) await rt.closing;
@@ -3882,7 +3886,7 @@ export class Runner {
     // Projects the session hasn't been told about: one it was put in while
     // live, or since it last ran. A fresh session got them as instructions.
     // Kept for the next message when this one is a command.
-    const tasks = !command && !rec.outside ? this.taskNews?.(rec.id) : undefined;
+    const tasks = !command && !rec.outside ? this.taskNews?.(rec.id, text) : undefined;
     if (tasks) text = tasks + '\n\n' + text;
     const news = command ? undefined : this.projectNews(rec);
     if (news) text = `${news}\n\n${text}`;
@@ -3899,10 +3903,10 @@ export class Runner {
       // Mike's words reached the agent (Gemini's sixth review): not before.
       if (rt.turn?.freshWork) rt.turn.clearsCarry = true;
       // Recheck after pool selection and setup. A different provider has
-      // different billing, and a queued message can outlive the experiment.
+      // different billing, and the model may have changed while it queued.
       if (msg.fastOnce) {
         const login = this.accounts.get(rec.accountId);
-        if (login?.provider === msg.fastOnce && rec.provider === msg.fastOnce && experimentOn(this.cfg.home, 'sendFastOnce') &&
+        if (login?.provider === msg.fastOnce && rec.provider === msg.fastOnce &&
             modelRow(login, rec.model ?? login.defaultModel)?.supportsFastMode) {
           input.fastOnce = true;
         } else {
@@ -3984,7 +3988,7 @@ export class Runner {
   // What a thread's CLI starts with, for startSession and for a CLI started
   // ahead of a new thread (runner/warm-start.ts), which only fits it while
   // these come out the same.
-  sessionOptions(st: ThreadState, account: Account, looks: ClaudeLook[] | undefined, resume: boolean): { opts: StartSessionOptions; claude?: ClaudeVerdict; claudeSkipped?: string; claudeHeld: boolean; heldGrants: boolean } {
+  sessionOptions(st: ThreadState, account: Account, looks: ClaudeLook[] | undefined, resume: boolean): { opts: StartSessionOptions; claude?: ClaudeVerdict; claudeSkipped?: string; heldGrants: boolean } {
     const { rec } = st;
     // Read now, not from the patch list's cache: a pull just before this
     // message may have brought hooks.
@@ -3993,11 +3997,6 @@ export class Runner {
     if (retired) throw new Error(retired);
     const claude = rec.provider === 'claude' ? this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(looks, rec.cwd, claudeOptions(rec))) : undefined;
     const claudeSkipped = claude && !claude.trusted ? claude.hash : undefined;
-    // Trusted settings that run something by themselves load only on Full
-    // access: below it the shell could change what a hook runs, and the
-    // hook would run that in this same session, before the next message's
-    // look (Daybreak 253). Started as an untrusted folder's are.
-    const claudeHeld = Boolean(claude?.trusted && claude.runs && claudeOptions(rec).grants);
     const heldGrants = Boolean(claude?.trusted && this.modeOf(rec) === 'full' && !this.patchTrust.checkClaude(rec.cwd, { grants: true }, lookFor(looks, rec.cwd, { grants: true })).trusted);
     const id = rec.id;
     const opts: StartSessionOptions = {
@@ -4018,10 +4017,7 @@ export class Runner {
       allowRules: rec.allowRules ?? [],
       env: threadEnv(rec.id, this.cfg.home, undefined, this.threadKey?.(rec.id)),
       ...this.briefFor(rec, resume, st.rt),
-      ...(claudeSkipped || claudeHeld ? { untrustedProjectSettings: claudeSettingsWithoutCommands(rec.cwd) } : {}),
-      // Loaded on Full: a mid-turn switch below it holds the tools that
-      // change things until the next message starts a CLI without them.
-      ...(claude?.trusted && claude.runs && !claudeHeld ? { projectCommandsLive: true } : {}),
+      ...(claudeSkipped ? { untrustedProjectSettings: claudeSettingsWithoutCommands(rec.cwd) } : {}),
       ...(this.followCheckout ? { followCheckout: this.followCheckout } : {}),
       // Read at each call, from the thread's folder then (the thread's own
       // record once there is one: a CLI started ahead of it was started
@@ -4029,7 +4025,7 @@ export class Runner {
       runsAsCode: (file) => this.writeRunsAsCode(this.threads.get(id)?.rec ?? rec, file),
       ...(heldGrants ? { heldGrants: true } : {}),
     };
-    return { opts, claude, claudeSkipped, claudeHeld, heldGrants };
+    return { opts, claude, claudeSkipped, heldGrants };
   }
 
   // Tracks when any thread's CLI is active below Full access so RunnerUpdater
@@ -4091,10 +4087,8 @@ export class Runner {
     rt.sessionAccountId = account.id;
     rt.sessionModel = undefined;
     rt.startVersion = this.cliList()?.find((c) => c.provider === rec.provider)?.installedVersion;
-    const { opts, claude, claudeSkipped, claudeHeld, heldGrants } = this.sessionOptions(st, account, looks, resume);
+    const { opts, claude, claudeSkipped, heldGrants } = this.sessionOptions(st, account, looks, resume);
     rt.claudeSkipped = claudeSkipped;
-    rt.claudeHeld = claudeHeld;
-    rt.claudeLive = Boolean(opts.projectCommandsLive);
     rt.claudeSkippedSilent = Boolean(claude && !claude.trusted && claude.reason === 'unchecked' && claude.silent);
     rt.claudeHeldGrants = heldGrants;
     // A CLI started ahead of this thread with these same options takes the
@@ -4108,7 +4102,6 @@ export class Runner {
     const send = session.send.bind(session);
     session.send = (input) => send(this.ownInput(st, input));
     if (claude && !claude.trusted && !(claude.reason === 'unchecked' && claude.silent)) this.noteClaudeSkipped(st, claude);
-    else if (claudeHeld) this.noteClaudeHeld(st);
     this.log.info('session started', { threadId: rec.id, resume, accountId: account.id, ...(rec.resumeAt ? { resumeAt: rec.resumeAt } : {}) });
     this.markDirty(st);
   }
@@ -4790,7 +4783,7 @@ export class Runner {
       rec.needs?.needs === 'nothing' && rec.needs.seq === rec.lastTurnCompletedSeq && rec.needs.next?.length
         ? { next: rec.needs.next, ...(rec.needs.nextPick ? { nextPick: rec.needs.nextPick } : {}), ...(rec.needs.nextSuggested !== undefined ? { nextSuggested: rec.needs.nextSuggested } : {}) }
         : undefined;
-    const agentSaid = outcome === 'completed' ? turnNeeds(turn) : undefined;
+    const agentSaid = outcome === 'completed' ? (turn.local && turn.localCard ? { ...turn.localCard, from: 'tool' as const } : turnNeeds(turn)) : undefined;
     // The rules it proposed this turn, as asks the runner writes (rule-cards.ts).
     const rules = outcome === 'completed' && !turn.local ? this.withRuleAsks(st, turn, agentSaid) : undefined;
     const said = rules?.said ?? agentSaid;
@@ -5042,6 +5035,8 @@ export class Runner {
     if (!wasAwaitedReview && !turn.local && !rt.turn && !rec.queue.length && !this.stopping && outcome !== 'interrupted' && !limitHit && !netHeld && !movedOff && this.reviewUntouched(st) && !this.awaitedReview(rec)) {
       this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', why: 'the thread it was reviewing moved on' });
     }
+    // A council it asked for or sits on looks again (runner/council.ts).
+    if (rec.council || rec.councilOf) this.councilTurnEnded(st, outcome, turn.lastText, Boolean(turn.local));
     // However the turn ended: a look that read the thread while it ran, and
     // came back after what it said next, marked it looked at past that, and
     // the sweep passes over it, so a stopped or failed turn needs a look as
@@ -5091,10 +5086,9 @@ export class Runner {
       const stillRunningWork = rt.tasks.some((t) => rt.awaitedShells?.includes(t.id)) || Boolean(rec.subagents?.some((a) => a.status === 'running'));
       const goingOn = !!limitHit || netHeld || movedOff || nudgedSilentWake || (outcome === 'completed' && (said?.needs === 'nothing' || (!said && stillRunningWork)));
       const keepForVisual = outcome === 'completed' && Boolean(turnVisualOrPinWhy(this, st, ev.seq, turn.lastText ?? ''));
-      // A task it offers him, or one of his it finished, is a decision, so
-      // that run stays out too.
-      const keepForOffer = outcome === 'completed' && Boolean(this.taskWaitWhy?.(rec.id, said?.next ?? []));
-      if (!goingOn || keepForVisual || keepForOffer || rec.archivedAt) this.park(st, { kind: 'scheduleRunEnded' });
+      // A task of his it finished is a decision, so that run stays out too.
+      const keepForTask = outcome === 'completed' && Boolean(this.taskWaitWhy?.(rec.id));
+      if (!goingOn || keepForVisual || keepForTask || rec.archivedAt) this.park(st, { kind: 'scheduleRunEnded' });
       else if (!nextQueued && !nudgedSilentWake && finished && !review && !this.hasPendingReview(rec) && !rec.labReviewOwed && !this.stopping) {
         this.park(st, { kind: 'scheduleRunEnded' });
         this.emit(st, { type: 'system.note', text: 'Back in the archive: the scheduled run ended with nothing for you.' });
@@ -5233,7 +5227,7 @@ export class Runner {
     if (rec.unarchivedBySchedule) {
       const by = rec.unarchivedBySchedule.by;
       this.park(st, { kind: 'scheduleRunEnded' });
-      if (!turnVisualOrPinWhy(this, st, p.seq, p.lastText ?? '') && !this.taskWaitWhy?.(rec.id, p.next)) {
+      if (!turnVisualOrPinWhy(this, st, p.seq, p.lastText ?? '') && !this.taskWaitWhy?.(rec.id)) {
         this.emit(st, { type: 'system.note', text: 'Back in the archive: the scheduled run ended with nothing for you.' });
         this.update({ threadId: rec.id, archived: true, archivedBy: by ?? 'threadbear', noted: true });
       }
@@ -5685,6 +5679,8 @@ export class Runner {
     const { rec, rt } = st;
     const turn = rt.turn;
     const closing = { stopped: opts.byMike === true };
+    // Stop ends a council the thread is waiting on, as it would a turn.
+    if (opts.byMike === true && !turn) this.stopCouncil(st, 'you stopped it');
     if (opts.byMike === true && rec.reviewOf && !rec.reviewHeldForMike) {
       rec.reviewHeldForMike = true;
       rec.queue = rec.queue.filter(q => !isReviewReminder(q));
@@ -5864,6 +5860,8 @@ export class Runner {
     } else if (pool) rec.poolId = pool.id;
     const cwdChanged = newCwd !== undefined && newCwd !== rec.cwd;
     const fromCwd = rec.cwd;
+    // The repo it was a worktree of, even once the worktree's gone.
+    const fromMain = rec.worktree?.mainCheckout;
     const accountChanged = toAccountId !== undefined && toAccountId !== rec.accountId;
     const providerChanged = accountChanged && newAccount!.provider !== rec.provider;
     const adapter = this.adapters[rec.provider];
@@ -5909,7 +5907,9 @@ export class Runner {
       release = true;
     }
     if (cwdChanged) {
-      if (isFolderPrivate(fromCwd, (c) => Boolean(this.models?.isPrivateFolder?.(c)))) rec.wasPrivate = true;
+      // From a private folder, or a worktree of one: private for good.
+      const isPrivate = (c: string) => Boolean(this.models?.isPrivateFolder?.(c));
+      if (isFolderPrivate(fromCwd, isPrivate) || isFolderPrivate(fromMain, isPrivate) || isFolderPrivate(mainCheckoutPath(fromCwd), isPrivate)) rec.wasPrivate = true;
       this.tellActivity({ kind: 'moved', threadId: rec.id, from: fromCwd, to: rec.cwd });
       // A notice of a move still waiting for the agent (a gone folder's, a
       // worktree's) says where it was moved to, which is no longer where it
@@ -6035,10 +6035,6 @@ export class Runner {
         rt.session.askBeforeEveryTool?.();
         this.cli(st, { kind: 'leave' });
       }
-      // Out of Full with the folder's settings that run something loaded:
-      // its tools are held (onLiveProjectCommands), and nothing more goes
-      // to that CLI, a steered message included (Daybreak 253).
-      if (rt.session && rt.claudeLive && held !== 'full') this.cli(st, { kind: 'leave' });
       // A session on its way out (another login or folder in the same
       // call) still hears it: its turn runs on till the next message, and
       // on Full a Codex one answers its own approvals.
@@ -6269,6 +6265,7 @@ export class Runner {
     const trashed = this.worktreeOp(st, { kind: 'trash' }).out.trashAction!;
     this.threads.delete(threadId);
     this.abandonPendingReview(st, 'the thread it was reviewing was deleted', { parentAccess });
+    this.councilThreadDeleted(st);
     this.waitedOnDeleted(threadId);
     this.settleHeldSoon(rec.startedBy?.threadId);
     this.dirty.delete(threadId);
@@ -6373,7 +6370,25 @@ export class Runner {
     const theirs = said?.needs === 'you' ? (said.asks ?? []) : [];
     const all = ruleAsks(turn.ruleProposals, this.ruleProposals, 0);
     const own = theirs.filter((a) => !all.held.some((h) => sameAsk(h, a.action)));
-    const { asks, held, left } = ruleAsks(turn.ruleProposals, this.ruleProposals, own.length, MAX_ASKS - own.length);
+    const { asks, held, left, over } = ruleAsks(turn.ruleProposals, this.ruleProposals, own.length, MAX_ASKS - own.length);
+    // One made already, or whose line changed while the turn ran so it
+    // can't be made as proposed: it goes, and its agent hears, rather than
+    // waiting unseen in Librarian. Then any other thread's card for it.
+    if (over.length) {
+      this.settlingRules = true;
+      try {
+        for (const x of over) this.ruleProposals.settle(x.id, false);
+      } finally {
+        this.settlingRules = false;
+      }
+      st.rec.ruleNews = [...(st.rec.ruleNews ?? []), ...over.map((x) => x.note)];
+      // Never this turn's end for another thread's card.
+      try {
+        this.syncRuleAsks();
+      } catch (e) {
+        this.log.warn("another thread's rule card couldn't be settled", { error: String((e as Error)?.message ?? e) });
+      }
+    }
     // Only ones propose_rule said would have a card: the rest it said wait in Librarian.
     const unsaid = left.filter((id) => turn.ruleProposals!.some((n) => n.id === id && n.told)).length;
     if (unsaid) st.rec.ruleNews = [...(st.rec.ruleNews ?? []), `Your card had no room for ${unsaid === 1 ? 'the rule' : `${unsaid} rules`} you proposed, so ${unsaid === 1 ? 'it waits' : 'they wait'} in Librarian > Memory for the user to approve there: tell them.`];
@@ -6406,19 +6421,19 @@ export class Runner {
       for (const a of answers) {
         // The first of its words still open on the card as the runner put it up.
         const held = open.items.find((h) => !taken.has(h.index) && open_(h) && sameAsk(h, a.action));
-        const pick = held ? rulePick(a.answer) : undefined;
+        const pick = held ? rulePick(a.answer, held) : undefined;
         if (!held || !pick) continue;
         taken.add(held.index);
         if (!ruleBindingHolds(host, rec.id, open.seq, held)) {
           this.log.warn("a rule card's binding doesn't hold; nothing was changed", { threadId: rec.id, proposal: held.id });
-          notes.push(`The user picked ${pick === 'add' ? 'Add' : 'Skip'} on a rule card, but the card's record was changed on disk, so nothing was changed and it waits in Librarian > Memory. Tell the user.`);
+          notes.push(`The user picked ${pickButton(pick, held)} on a rule card, but the card's record was changed on disk, so nothing was changed and it waits in Librarian > Memory. Tell the user.`);
           continue;
         }
-        if (pick === 'add' && views.partial?.some((v) => sameAsk(held, v))) {
+        if (pick === 'apply' && views.partial?.some((v) => sameAsk(held, v))) {
           notes.push(partialNote(held));
           continue;
         }
-        const out = settleRuleAsk(held, pick, host, card.asks![held.index]!.action);
+        const out = settleRuleAsk(held, pick, host, card.asks![held.index]!, { action: a.action, options: a.options, rule: a.rule, extras: a.extras });
         if (out.refused) this.log.warn("a rule card's proposal isn't what it showed; nothing was changed", { threadId: rec.id, proposal: held.id });
         notes.push(out.note);
         if (out.resolved) resolved.push(held.index);
@@ -6440,17 +6455,31 @@ export class Runner {
   syncRuleAsks(): void {
     const host = this.ruleProposals;
     if (!host || host.on?.() === false || this.settlingRules) return;
+    const dismiss = new Set<string>();
+    const done: { st: ThreadState; settled: { index: number; note: string }[] }[] = [];
+    // Every thread's card read first, so two with a card for one proposal hear the same.
     for (const st of this.threads.values()) {
       const { rec, rt } = st;
       const open = rec.ruleAsks;
       const card = rec.needs;
       if (!open || rt.deleted || !card?.asks || open.seq !== card.seq || card.seq !== rec.lastTurnCompletedSeq) continue;
       const settled = open.items.flatMap((h) => {
-        const note = card.resolved?.includes(h.index) || !ruleBindingHolds(host, rec.id, open.seq, h) ? undefined : ruleAskSettled(h, host);
-        return note ? [{ index: h.index, note }] : [];
+        const came = card.resolved?.includes(h.index) || !ruleBindingHolds(host, rec.id, open.seq, h) ? undefined : ruleAskSettled(h, host);
+        if (came?.dismiss) dismiss.add(h.id);
+        return came ? [{ index: h.index, note: came.note }] : [];
       });
-      if (!settled.length) continue;
-      rec.ruleNews = [...(rec.ruleNews ?? []), ...settled.map((x) => x.note)];
+      if (settled.length) done.push({ st, settled });
+    }
+    // One that can't be made as its card showed it any more goes from
+    // Librarian too (its dismissal publishes, which mustn't come back here).
+    this.settlingRules = true;
+    try {
+      for (const id of dismiss) host.settle(id, false);
+    } finally {
+      this.settlingRules = false;
+    }
+    for (const { st, settled } of done) {
+      st.rec.ruleNews = [...(st.rec.ruleNews ?? []), ...settled.map((x) => x.note)];
       this.resolveAsks(st, settled.map((x) => x.index));
     }
   }
@@ -7044,7 +7073,7 @@ export class Runner {
       // queued one copy per tick, each delivered as its own turn (ae88bd2c,
       // 20 Nov): the same words twice say nothing new, so the newest stays.
       if (q.preserveSchedule ?? hasCheckOutput(q.text)) {
-        const same = `${q.scheduleId}\n${q.text}`;
+        const same = `${q.scheduleId}\n${sameOwnerSaid(q.text)}`;
         if (seenText.has(same)) superseded.add(q);
         seenText.add(same);
         continue;
@@ -7092,7 +7121,11 @@ export class Runner {
     st.rec.lastSeq = event.seq;
     st.rec.updatedAt = event.ts;
     if (body.type === 'user.message') {
-      const asked = askedLine(body, st.rec.reviews);
+      // A rule card's words as the plain text they stand for (they hold
+      // Markdown's characters escaped, which the sidebar would show and a
+      // cut or the scrubbing on the way to the backend would read wrong).
+      const ruleWords = (body.answers ?? []).filter((a) => st.rec.ruleAsks?.items.some((h) => sameAsk(h, a.action)));
+      const asked = askedLine(ruleWords.length ? { ...body, text: ruleWords.reduce((text, a) => text.split(a.action).join(unliteral(a.action)), body.text) } : body, st.rec.reviews);
       if (asked) st.rec.asked = asked;
     }
     // Same-link matching (cross-thread.ts): a message typed or sent by a
@@ -7381,7 +7414,8 @@ export class Runner {
     // loads rt.patches, and once loaded patchSet() handles refreshes as usual.
     const set = (opts?.loadPatches ?? (!rec.archivedAt || Boolean(rt.patches))) ? this.patchSet(st) : EMPTY_PATCH_SET;
     const actions = this.actionsOf(st, set);
-    const patches = this.worktreeAction(rec) ? [...set.patches, { id: 'worktree', source: 'builtin' as const }] : set.patches;
+    const builtins = [...(this.worktreeAction(rec) ? ['worktree'] : []), ...(actions.some((a) => a.patch === COUNCIL_PATCH) ? [COUNCIL_PATCH] : [])];
+    const patches = builtins.length ? [...set.patches, ...builtins.map((id) => ({ id, source: 'builtin' as const }))] : set.patches;
     if (set.panels.length) s.panels = withThreadId(set.panels, rec.id);
     if (actions.length) s.actions = actions;
     if (set.hooks.length) s.hooks = set.hooks;
@@ -8379,7 +8413,7 @@ export class Runner {
 
 // The Runner's other methods live in parts under runner/, one area each;
 // they go onto its prototype here, as the class's own methods would be.
-for (const part of [eventWatchesPart, looseEndsPart, quietInboxPart, inboxGuessPart, nestedPart, ceilingPart, mailPart, outsidePart, coldCompactPart, labReviewPart, forksPart, newThreadsPart, hibernationPart, titlesPart, highlightsPart, ciRunsPart, prWatchPart, patchesPart, editingPart, clisPart, reviewsPart, buttonsPart, approvalsPart, projectsHostPart, stoppedWorkPart, handoversPart, poolsPart, networkPart, worktreesPart, commandsPart, contextUsagePart, movesPart, warmStartPart]) {
+for (const part of [eventWatchesPart, looseEndsPart, quietInboxPart, inboxGuessPart, nestedPart, ceilingPart, mailPart, outsidePart, coldCompactPart, labReviewPart, forksPart, newThreadsPart, hibernationPart, titlesPart, highlightsPart, ciRunsPart, prWatchPart, patchesPart, editingPart, clisPart, reviewsPart, buttonsPart, approvalsPart, projectsHostPart, stoppedWorkPart, handoversPart, poolsPart, networkPart, worktreesPart, commandsPart, contextUsagePart, movesPart, warmStartPart, councilPart]) {
   for (const [key, d] of Object.entries(Object.getOwnPropertyDescriptors(part))) {
     Object.defineProperty(Runner.prototype, key, { ...d, enumerable: false });
   }

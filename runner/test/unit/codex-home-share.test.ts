@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hookTrust, linkTargetInside, onlyProjectTrust, sameLinkTarget, shareCodexHome, symlinkTypeFor, type MainHook } from '../../src/codex-home-share.ts';
+import { dropPluginLoginCopies, hookTrust, linkTargetInside, onlyProjectTrust, sameLinkTarget, shareCodexHome, symlinkTypeFor, type MainHook } from '../../src/codex-home-share.ts';
 
 function homes() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-share-')));
@@ -232,4 +232,25 @@ test("a Codex login gets the files of the main login's plugins, a link per marke
   fs.rmSync(cache(main, 'toy'), { recursive: true });
   shareCodexHome(main, extra, undefined);
   assert.deepEqual(fs.readdirSync(cache(extra)), ['both']);
+});
+
+test("a plugin's second copy of the login goes, hard link or copy; the login's own stays", () => {
+  const { main, login } = homes();
+  const linked = path.join(main, 'state', 'plugins', 'codex-security', 'codex-home');
+  const copied = path.join(login, 'state', 'plugins', 'codex-security', 'codex-home');
+  const empty = path.join(login, 'state', 'plugins', 'other', 'codex-home');
+  for (const d of [linked, copied, empty]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(main, 'auth.json'), '{"main":1}');
+  fs.linkSync(path.join(main, 'auth.json'), path.join(linked, 'auth.json'));
+  fs.writeFileSync(path.join(copied, 'auth.json'), '{}');
+  fs.writeFileSync(path.join(linked, 'config.toml'), '');
+  assert.deepEqual(dropPluginLoginCopies(main), [path.join(linked, 'auth.json')]);
+  assert.deepEqual(dropPluginLoginCopies(login), [path.join(copied, 'auth.json')]);
+  assert.equal(fs.statSync(path.join(main, 'auth.json')).nlink, 1);
+  assert.equal(fs.readFileSync(path.join(main, 'auth.json'), 'utf8'), '{"main":1}');
+  assert.ok(fs.existsSync(path.join(login, 'auth.json')));
+  assert.ok(fs.existsSync(path.join(linked, 'config.toml')));
+  // Nothing left, or no plugins folder at all: nothing to do.
+  assert.deepEqual(dropPluginLoginCopies(main), []);
+  assert.deepEqual(dropPluginLoginCopies(path.join(main, 'nowhere')), []);
 });

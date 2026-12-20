@@ -930,14 +930,18 @@ fn step(
         // what it could press, without guessing labels from a picture.
         "labels" => {
             window.render_frame(cx);
+            // `all`: also what's scrolled out of its viewport, for a count
+            // that mustn't depend on how tall the test machine's screen is.
+            let all = cmd["all"].as_bool() == Some(true);
             let mut seen = std::collections::HashSet::new();
             let list: Vec<Value> = window
                 .elements()
                 .into_iter()
-                .filter(|e| e.visible())
+                .filter(|e| all || e.visible())
                 .filter_map(|e| {
                     let label = e.label()?.trim().to_owned();
-                    let (x, y) = whole_point(e.visible_bounds())?;
+                    let drawn = if e.visible() { e.visible_bounds() } else { e.bounds() };
+                    let (x, y) = whole_point(drawn)?;
                     if label.is_empty() || !seen.insert((label.clone(), x, y)) { return None; }
                     let short: String = label.chars().take(80).collect();
                     Some(json!({ "label": short, "role": e.role().map(|r| format!("{r:?}")), "x": x, "y": y, "disabled": e.disabled() }))
@@ -2067,19 +2071,23 @@ fn shell_step(
             });
             Ok(json!("ok"))
         }
+        // The mouse's side button, pressed through the window's hit testing
+        // as a real one is: over the main panel, or at `x` and `y`. A page
+        // that kept the press from the window's own listener would fail
+        // here as it does for Mike; calling Back straight never could.
         "mouse-button" => {
-            let back = match cmd["button"].as_str() {
-                Some("back") => true,
-                Some("forward") => false,
+            let direction = match cmd["button"].as_str() {
+                Some("back") => NavigationDirection::Back,
+                Some("forward") => NavigationDirection::Forward,
                 _ => return Err("button is back or forward".into()),
             };
-            app.update(cx, |t, cx| {
-                if back {
-                    t.go_back(window, cx)
-                } else {
-                    t.go_forward(window, cx)
-                }
-            });
+            window.render_frame(cx);
+            let size = window.viewport_size();
+            let at = match (cmd["x"].as_f64(), cmd["y"].as_f64()) {
+                (Some(x), Some(y)) => point(px(x as f32), px(y as f32)),
+                _ => point(size.width * 0.65, size.height * 0.5),
+            };
+            click_at(window, at, MouseButton::Navigate(direction), 1, cx);
             let t = app.read(cx);
             Ok(json!(format!(
                 "ok {} {} back={} forward={}",

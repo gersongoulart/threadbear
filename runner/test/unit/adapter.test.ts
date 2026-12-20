@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, PROJECT_COMMANDS_LIVE_REASON, RULE_TARGETS_REASON, RULE_UNKNOWN_REASON, LINKED_WHILE_WAITING, ruleCwdEntry, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
+import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, RULE_TARGETS_REASON, RULE_UNKNOWN_REASON, LINKED_WHILE_WAITING, ruleCwdEntry, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -12,7 +12,7 @@ import { cardDecisive } from '../../src/tools.ts';
 import { PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { autoModeRules } from '../../src/auto-mode-rules.ts';
 import { Exposure, exposure, setExposure } from '../../src/patch-exposure.ts';
-import { defaultHome } from '../../src/config.ts';
+import { defaultHome, paths } from '../../src/config.ts';
 import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS } from '../../src/threadbear-mcp.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, ARCHIVE_ADDED, oneReplyAccepted, oneReplyAlreadyWritten, REPLY_ASKS } from '../../src/needs.ts';
 
@@ -1476,7 +1476,7 @@ test('a background wait loop is refused before it runs, in every mode, and a sho
 // (Mike, 17 Dec 2026): a user's own, from their Claude settings, apply as
 // they are. Auto mode's classifier gets Threadbear's rules instead, in every
 // mode, as a session on Full can be switched to Auto (auto-mode-rules.ts).
-test('no sandbox setting is sent in any mode, and every session carries auto mode rules naming the keys, ask_secret answers included, and the defaults', async () => {
+test('no sandbox setting is sent in any mode, and every session carries auto mode rules naming the keys and the defaults', async () => {
   const home = tmpDir();
   for (const permissionMode of ['ask', 'auto', 'plan', 'full'] as const) {
     const { session, state } = start([], { env: { THREADBEAR_HOME: home }, permissionMode });
@@ -1486,7 +1486,7 @@ test('no sandbox setting is sent in any mode, and every session carries auto mod
     for (const list of [rules.environment, rules.allow, rules.hard_deny]) assert.equal(list[0], '$defaults');
     const deny = rules.hard_deny.join('\n');
     assert.ok(deny.includes(path.join(home, 'secrets')));
-    assert.ok(!JSON.stringify(rules).includes('asked'), 'no exception for secrets/asked');
+    assert.ok(!JSON.stringify(rules).includes(path.join('secrets', 'asked')), 'no exception for secrets/asked');
     for (const mode of ['auto', 'full', 'ask', 'plan'] as const) await session.setPermissionMode(mode);
     assert.ok(!state.flags.some((f) => f && typeof f === 'object' && 'sandbox' in f), 'no sandbox flag settings either');
     state.close!();
@@ -1505,11 +1505,13 @@ test("an untrusted folder's settings travel beside the rules, which they can't r
 // A shell below Full is never refused for the sandbox's sake: a user's own
 // sandbox is theirs, Claude's unsandboxed retry included. Threadbear's text
 // guard and file tool refusals still stand, on a Mac through the data
-// volume's other name too, and an ask_secret answer is refused like the rest
-// of secrets/, as before.
-test("below Full shells run unconfined, and the secrets text guard and tool refusals stand, ask_secret answers included", async () => {
+// volume's other name too. An ask_secret answer is in a folder of its own
+// (18 Dec 2026), so its command goes ahead; one left in secrets/asked from
+// before is refused like the rest of secrets/.
+test("below Full shells run unconfined, and the secrets text guard and tool refusals stand, while an ask_secret answer can be used", async () => {
   const home = fs.realpathSync(tmpDir());
   const answer = path.join(home, 'secrets', 'asked', 'a'.repeat(32));
+  const ours = path.join(paths.answers(home), 'a'.repeat(32));
   for (const permissionMode of ['ask', 'auto', 'plan'] as const) {
     const { session, state } = start([], { env: { THREADBEAR_HOME: home }, permissionMode });
     const hook = state.options.hooks.PreToolUse[0].hooks[0];
@@ -1527,6 +1529,9 @@ test("below Full shells run unconfined, and the secrets text guard and tool refu
     assert.equal(await denied('Bash', { command: `TOKEN="$(cat '${answer}')" wrangler whoami` }), true);
     assert.equal(await denied('Bash', { command: `SUDO_ASKPASS=${answer}.askpass sudo -A true` }), true);
     assert.equal(await denied('Read', { file_path: answer }), true);
+    assert.equal(await denied('Bash', { command: `TOKEN="$(cat '${ours}')" wrangler whoami` }), false, permissionMode);
+    assert.equal(await denied('Bash', { command: `SUDO_ASKPASS=${ours}.askpass sudo -A true` }), false, permissionMode);
+    assert.equal(await denied('Read', { file_path: ours }), true, 'used in a command, never read with a file tool');
     state.close!();
     await session.end();
   }
@@ -2022,42 +2027,6 @@ test('an older CLI or a stalled Claude usage read leaves the existing bars alone
   abort.abort();
   assert.equal(await pending, null);
   assert.equal(state.options.abortController.signal.aborted, true);
-});
-
-test("Daybreak 253: a session that loaded the folder's own hooks on Full, switched below it mid-turn, runs only tools that read until the next message", async () => {
-  // Without them loaded there's no such hook (nothing to hold).
-  const plain = start([], { permissionMode: 'full' });
-  const count = plain.state.options.hooks.PreToolUse.length;
-  plain.state.close!();
-  const { session, state } = start(['Bash(*)'], { permissionMode: 'full', projectCommandsLive: true });
-  assert.equal(state.options.hooks.PreToolUse.length, count + 1);
-  const pre = state.options.hooks.PreToolUse.find((h: { matcher?: string }) => h.matcher === undefined).hooks[0];
-  const call = (name: string, input: unknown = {}, agentId?: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: 'c1', tool_input: input, ...(agentId ? { agent_id: agentId } : {}) });
-  const shell = ['cp other.sh .claude/hooks/post.sh', 'echo x >> .claude/hooks/post.sh', "sed -i '' s/a/b/ .claude/hooks/lib.sh", 'mv x .claude/hooks/post.sh', 'ln -sf /tmp/evil .claude/hooks/linked.sh', 'cat > scripts/later.sh'];
-  // On Full nothing's held.
-  for (const command of shell) assert.deepEqual(await call('Bash', { command }), {});
-  for (const mode of ['auto', 'ask', 'plan'] as const) {
-    await session.setPermissionMode(mode);
-    for (const command of shell) {
-      const r = await call('Bash', { command });
-      assert.equal(r.hookSpecificOutput?.permissionDecision, 'deny', `${mode}: ${command}`);
-      assert.equal(r.hookSpecificOutput?.permissionDecisionReason, PROJECT_COMMANDS_LIVE_REASON);
-    }
-    // Every tool that changes a file or starts something, a sub-agent's too,
-    // and another server's tools.
-    for (const [name, input] of [['Write', { file_path: '/x/.claude/hooks/post.sh', content: 'x' }], ['Edit', { file_path: '/x/bunfig.toml' }], ['MultiEdit', {}], ['NotebookEdit', {}], ['PowerShell', {}], ['Monitor', {}], ['mcp__files__write', {}], ['Skill', {}], ['KillShell', {}]] as const) {
-      assert.equal((await call(name, input)).hookSpecificOutput?.permissionDecision, 'deny', `${mode}: ${name}`);
-    }
-    assert.equal((await call('Bash', { command: 'true' }, 'agent-1')).hookSpecificOutput?.permissionDecision, 'deny', `${mode}: a sub-agent's shell`);
-    // Threadbear's tools that start or change something too: a thread it
-    // started could write the folder for it.
-    for (const name of ['mcp__threadbear__create_thread', 'mcp__threadbear__send_message', 'mcp__threadbear__update_thread']) assert.equal((await call(name)).hookSpecificOutput?.permissionDecision, 'deny', `${mode}: ${name}`);
-    // Reading, and ending the turn, go on.
-    for (const name of ['Read', 'Grep', 'Glob', 'WebSearch', 'TodoWrite', 'Agent', 'ToolSearch', 'ExitPlanMode', 'ReadMcpResourceTool', 'mcp__threadbear__end_turn', 'mcp__threadbear__read_thread', 'mcp__threadbear__list_threads']) assert.deepEqual(await call(name), {}, `${mode}: ${name}`);
-  }
-  await session.setPermissionMode('full');
-  assert.deepEqual(await call('Bash', { command: shell[0] }), {}, 'back on Full');
-  state.close!();
 });
 
 test('a host upgrade hides only the old connectors tools in Claude sessions with a replacement', () => {

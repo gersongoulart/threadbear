@@ -232,6 +232,10 @@ export type RunnerJson = {
   // Main checkouts whose main tb land pushes to origin after landing,
   // folding GitHub's in first when it has moved (follow-origin.ts).
   pushAfterLanding?: string[];
+  // Schedules (by id) whose check hears the user's own voice: the words it
+  // says he said count as his for update_tasks' asked (owner-said.ts). His
+  // alone to list: read from the file each time, set by no tool or request.
+  ownerVoiceSchedules?: string[];
   // The ssh host that ./check.sh sends the repo's checks to, so suites and
   // the app's test windows stay off this Mac (scripts/check-remote.sh), or
   // checkHosts, several tried in order, which wins (a check.sh from before
@@ -295,12 +299,6 @@ export type RunnerJson = {
   archivedMediaDays?: number;
   // Features still being tried out, each off unless it says (experiments.ts).
   experiments?: Record<string, boolean>;
-  // Runner screens (experiment runnerScreens, runner-screens.ts): a web
-  // address for a runner's screen, by its name or id, for Settings > Runners.
-  screens?: Record<string, string>;
-  // This Mac's own screen (experiment runnerScreens, screen.ts): the Runners
-  // panel's Screen switch, and the port it's served on (6901 if left out).
-  screen?: { on?: boolean; port?: number };
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
   connectors?: { url?: string; enabled?: boolean };
@@ -317,6 +315,10 @@ export type RunnerJson = {
   // Recipes (recipes.ts): where the user's own recipes
   // and set-up recipes' working files go. Default ~/ThreadbearThreads/recipes.
   recipes?: { folder?: string };
+  // Tasks (task-autofill.ts): alwaysDue: true gives every personal (unfiled)
+  // task saved with its due date on automatic a date, the words' or the
+  // coming weekend, except ideas. Off unless true; Mike's runners set it.
+  tasks?: { alwaysDue?: boolean };
 };
 
 // What defaults.permissionMode may be. Not Plan first: that waits for Mike
@@ -746,6 +748,27 @@ export function runnerUrl(cfg: Config, env: NodeJS.ProcessEnv = process.env): st
 
 export const paths = {
   secrets: (home: string) => path.join(home, 'secrets'),
+  // ask_secret's answers: a folder beside the data folder, not in it, so a
+  // thread below Full access can use the one it was given. Inside, its path
+  // would name the data folder, which the secrets guard refuses alongside
+  // any wildcard (a `?` in a URL, a `[` test) for what it could reach; a
+  // lexical exception for the answers was broken twice in review (17 Dec
+  // 2026). `.asked-Threadbear`: no spelling of the data folder is part of it,
+  // nor its path a prefix (`.threadbear-asked` beside `.threadbear` was:
+  // Opus's review, 18 Dec 2026).
+  // Beside the real folder, where the data folder is a link (one on another
+  // volume keeps its answers there too), and without the name's own leading
+  // dots (/data/.threadbear's is /data/.asked-threadbear). SecretStore falls
+  // back to secrets/asked where this can't be its own folder.
+  answers: (home: string) => {
+    let real = path.resolve(home);
+    try {
+      real = process.platform === 'win32' ? fs.realpathSync.native(real) : fs.realpathSync(real);
+    } catch {
+      // not there yet: as written
+    }
+    return path.join(path.dirname(real), `.asked-${path.basename(real).replace(/^\.+/, '') || 'threadbear'}`);
+  },
   token: (home: string) => path.join(home, 'secrets', 'runner-token'),
   threads: (home: string) => path.join(home, 'threads'),
   thread: (home: string, id: string) => path.join(home, 'threads', id),
