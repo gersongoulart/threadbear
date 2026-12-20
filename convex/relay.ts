@@ -286,8 +286,6 @@ type Kind = (typeof KINDS)[number];
 // sealed to it. Only ciphertext is held, and only until it's finished.
 const FORK_CALLS = new Set(['threads.forkInfo', 'threads.fork', 'threads.forkInfoAt', 'threads.forkAt']);
 export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share', ...FORK_CALLS]);
-// A raw X25519 public key in base64: 32 bytes.
-const SEAL_KEY = /^[A-Za-z0-9+/]{43}=$/;
 // A logins.share's shape: an email and a sealed box (base64) each.
 const SHARED_LOGINS_MAX = 20;
 const SHARED_BOX_MAX = 2800;
