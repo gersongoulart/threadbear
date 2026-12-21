@@ -56,6 +56,7 @@ import { pickRunner } from './moves.ts';
 import { above, ceilingMode, LEAST, leavesPlan, LOWERED_SINCE, PLAN_EXIT_REFUSED, raises, type Authority } from './access.ts';
 import { listMemberships } from './task-activity.ts';
 import { ARCHIVE_OFF, QUOTED, type ArchiveToolControl } from './archive-search.ts';
+import { TASK_TEXT_MAX } from './project-task-limits.ts';
 import { quotesUser, TASK_GUIDANCE, TASK_KINDS, TASK_PRIORITIES, TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type TaskControl, type TaskOwner } from './project-tasks-store.ts';
 export { above, LEAST, raises, type Authority };
 import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, refusalsThisTurn } from './runner/lab-review.ts';
@@ -2340,10 +2341,10 @@ export function buildThreadbearTools(
   // the schedule came to be made (the thread that made it, and theirs), so
   // what the user types there counts as well; outside content that reached
   // the thread itself still leaves it with nobody's words.
-  const saidThisTurn = async (): Promise<string[]> => {
+  const saidThisTurn = async () => {
     try {
       const me = await control.get(selfId);
-      if (me.outsideAt !== undefined) return [];
+      if (me.outsideAt !== undefined) return undefined;
       const read = async (beforeSeq: number | undefined, limit: number) => (await control.events(selfId, { beforeSeq, limit })) as { events: PersistedEvent[]; firstSeq: number };
       const opener = me.startedBy ? (await read(12, 12)).events.find((e) => e.type === 'user.message') : undefined;
       const voice = (e: PersistedEvent): string[] | undefined => (e.type === 'user.message' && e.origin === 'schedule' && e.scheduleId ? taskStore?.ownerSaid?.(e.text, e.scheduleId, Date.parse(e.ts)) : undefined);
@@ -2352,7 +2353,7 @@ export function buildThreadbearTools(
       const vouched = me.startedBy?.kind === 'schedule' && me.schedule !== undefined && taskStore?.ownerSaid?.('', me.schedule.id, 0) !== undefined;
       // A starter that can't be read (another machine's, or deleted) only
       // costs the brief, below.
-      if (!vouched && (await threadTaint(me.startedBy, async (id) => control.get(id))) === 'outside') return [];
+      if (!vouched && (await threadTaint(me.startedBy, async (id) => control.get(id))) === 'outside') return undefined;
       const all: PersistedEvent[] = [];
       let before: number | undefined;
       for (let pages = 0; pages < 20; pages++) {
@@ -2362,15 +2363,20 @@ export function buildThreadbearTools(
         before = page.firstSeq;
       }
       const from = all.findLastIndex((e) => e.type === 'turn.started');
-      if (from < 0) return [];
+      if (from < 0) return undefined;
       const turnId = all[from].turnId;
       // The opening message comes just before its turn.started, which may
       // be the first event of the page.
       const opening = (from === 0 && all[0].seq > 1 ? (await read(all[0].seq, 10)).events : all.slice(Math.max(0, from - 10), from)).filter((e) => e.turnId === turnId);
       const brief = opener?.seq;
-      return [...opening, ...all.slice(from)].flatMap((e) => (e.type === 'user.message' && e.seq !== brief && !(e.origin && e.origin !== 'phone') && !e.notOwner && !sentByAgent(e.text) ? [e.text] : (voice(e) ?? [])));
+      const words = (e: PersistedEvent): string[] => (e.type === 'user.message' && e.seq !== brief && !(e.origin && e.origin !== 'phone') && !e.notOwner && !sentByAgent(e.text) ? [e.text] : (voice(e) ?? []));
+      const messages = [...opening, ...all.slice(from)];
+      // A voice schedule vouches for excerpts for task requests. An
+      // answer needs the whole message the user sent to this thread.
+      const replies = messages.flatMap((e) => e.type === 'user.message' && e.origin === 'schedule' ? [] : words(e));
+      return { said: messages.flatMap(words), replies };
     } catch {
-      return [];
+      return undefined;
     }
   };
   // Tasks aren't questions on the Tasks page
@@ -2424,7 +2430,7 @@ export function buildThreadbearTools(
               .array(z.object({ title: z.string(), type: z.enum(TASK_TYPES).optional().describe('Default task.'), ...taskFields, ...workspaceFields({ state: z.string().optional().describe('todo, doing or waiting.'), asked: z.string().optional().describe("With no parent: the user's own words this turn asking to track it.") }) }))
               .optional(),
             edit: z
-              .array(z.object({ ...workspaceFields({ comment: z.string().optional(), asked: z.string().optional().describe("With done on the user's task: their words this turn asking to close it.") }), task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer, in the user's words."), ...taskFields }))
+              .array(z.object({ ...workspaceFields({ comment: z.string().optional(), asked: z.string().optional().describe("With done on the user's task: their words this turn asking to close it.") }), task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer. Copy the user's complete reply this turn, trimmed."), ...taskFields }))
               .optional(),
           },
           handle(async ({ project: q, add, edit }) => {
@@ -2470,7 +2476,9 @@ export function buildThreadbearTools(
               if (Number(plus[1]) < 1 || Number(plus[1]) > upTo) throw new Error(`${what} ${r}: there's no task ${plus[1]} before it in this add. Nothing was changed.`);
               return undefined;
             };
-            const said = workspace && (adds.some((a) => !given(a.parent)) || (edit ?? []).some((e) => e.state === 'done' && given(e.asked))) ? await saidThisTurn() : [];
+            const needsRequest = workspace && (adds.some((a) => !given(a.parent)) || (edit ?? []).some((e) => e.state === 'done' && given(e.asked)));
+            const turn = needsRequest || edit?.some((e) => e.answer !== undefined) ? await saidThisTurn() : undefined;
+            const said = turn?.said ?? [];
             const parents = new Set<string>();
             for (const [i, a] of adds.entries()) {
               const parentId = given(a.parent) ? await named(a.parent, i, 'parent') : undefined;
@@ -2491,6 +2499,11 @@ export function buildThreadbearTools(
             for (const e of edit ?? []) {
               const id = await named(e.task, adds.length, 'task');
               if (given(e.parent)) await named(e.parent, adds.length, 'parent');
+              // A short reply like "No" counts. Keep the whole reply so the
+              // agent can't drop a qualification or change punctuation.
+              if (e.answer !== undefined && (!e.answer || e.answer.length > TASK_TEXT_MAX || !turn?.replies.some((text) => text.trim() === e.answer))) {
+                throw new Error(`${e.task}: copy the user's complete reply from this turn into answer (up to ${TASK_TEXT_MAX} characters), or omit answer. Only the user can clear it. Nothing was changed.`);
+              }
               if (!workspace) continue;
               if (!id && (e.state === 'done' || e.state === 'dropped')) throw new Error(`A task added in this call can't be ${e.state} in the same call: finished work goes in your reply. Nothing was changed.`);
               if (id && e.state === 'dropped' && parents.has(id)) throw new Error("Dropping a task drops the subtask this call adds beneath it. Nothing was changed.");
@@ -2651,7 +2664,7 @@ export function buildThreadbearTools(
               why: z.string().min(5).max(300).describe('One line, shown in the thread: why this goes to a council.'),
             },
             handle(async ({ question, facts, why }) => {
-              const userAsked = userAskedForCouncil(await saidThisTurn());
+              const userAsked = userAskedForCouncil((await saidThisTurn())?.said ?? []);
               return control.askCouncil!(selfId, { question, ...(facts?.length ? { facts } : {}), why, userAsked });
             }),
           ),
