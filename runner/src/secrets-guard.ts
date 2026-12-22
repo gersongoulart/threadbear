@@ -775,16 +775,30 @@ export function protectedOutside(home: string, userHome: string = os.homedir()):
   }
 }
 
-// Whether `file` (as written, from `cwd`) is one of those, or in one.
-export function inProtectedOutside(file: string, home: string, cwd?: string, userHome: string = os.homedir()): boolean {
-  const { trees, links } = protectedOutside(home, userHome);
-  if (!trees.length && !links.length) return false;
+// Whether `file` (as written, from `cwd`) is one of `trees`, or in one.
+function inTrees(file: string, trees: string[], cwd?: string): boolean {
   const written = abs(file, cwd);
   const real = resolved(file, cwd);
   // And where a link to something not there yet leads: a Write through
   // `notes.txt -> <scripts>/json.py` makes the module (Opus's review).
   const made = offDataVolume(canonicalPath(written));
-  if (trees.some((p) => [real, made].some((r) => inside(r, resolved(p)) || inside(r, p)) || inside(written, p))) return true;
+  return trees.some((p) => [real, made].some((r) => inside(r, resolved(p)) || inside(r, p)) || inside(written, p));
+}
+
+// The reason an edit tool may not write in the folder Claude plugins live in
+// (claude-home-share.ts, pluginStorePaths), or undefined.
+export function denyTreeWrite(tool: string, input: Record<string, unknown>, trees: string[], cwd?: string): string | undefined {
+  if (!trees.length || !['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)) return undefined;
+  const named = PATH_KEYS.some((k) => typeof input[k] === 'string' && inTrees(input[k], trees, cwd));
+  return named ? "Your Claude plugins run from this folder on every login, so it can't be changed from a thread without Full access." : undefined;
+}
+
+// Whether `file` (as written, from `cwd`) is one of those, or in one.
+export function inProtectedOutside(file: string, home: string, cwd?: string, userHome: string = os.homedir()): boolean {
+  const { trees, links } = protectedOutside(home, userHome);
+  if (!trees.length && !links.length) return false;
+  if (inTrees(file, trees, cwd)) return true;
+  const written = abs(file, cwd);
   // A link by its own name: the folder it's in as the disk has it, and its name.
   const entry = path.join(resolved(path.dirname(written)), path.basename(written));
   return links.some((l) => same(written, l) || same(entry, l) || same(entry, path.join(resolved(path.dirname(l)), path.basename(l))));

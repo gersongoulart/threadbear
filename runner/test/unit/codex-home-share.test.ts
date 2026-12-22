@@ -219,6 +219,21 @@ test('Windows uses junctions for skill directories and matches trailing-slash ju
   );
 });
 
+test("a Codex login gets the files of the main login's plugins, a link per marketplace, and keeps its own", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-plugins-')));
+  const [main, extra] = [path.join(root, '.codex'), path.join(root, 'codex-1')];
+  const cache = (home: string, ...rest: string[]) => path.join(home, 'plugins', 'cache', ...rest);
+  for (const d of [cache(main, 'toy', 'alpha'), cache(main, 'both'), cache(main, 'openai-bundled'), cache(extra, 'both', 'mine')]) fs.mkdirSync(d, { recursive: true });
+  shareCodexHome(main, extra, undefined);
+  assert.equal(fs.readlinkSync(cache(extra, 'toy')), cache(main, 'toy'));
+  assert.deepEqual(fs.readdirSync(cache(extra)).sort(), ['both', 'toy']);
+  assert.ok(fs.existsSync(cache(extra, 'both', 'mine')));
+  assert.deepEqual(shareCodexHome(main, extra, undefined).changes, []);
+  fs.rmSync(cache(main, 'toy'), { recursive: true });
+  shareCodexHome(main, extra, undefined);
+  assert.deepEqual(fs.readdirSync(cache(extra)), ['both']);
+});
+
 test("a plugin's second copy of the login goes, hard link or copy; the login's own stays", () => {
   const { main, login } = homes();
   const linked = path.join(main, 'state', 'plugins', 'codex-security', 'codex-home');

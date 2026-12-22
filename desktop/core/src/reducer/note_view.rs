@@ -281,6 +281,7 @@ pub fn note_view(text: &str) -> NoteView {
         .or_else(|| network(t))
         .or_else(|| outside(t))
         .or_else(|| saved(t))
+        .or_else(|| forked(t))
         .unwrap_or_else(|| other(t))
 }
 
@@ -1116,6 +1117,19 @@ fn outside(t: &str) -> Option<NoteView> {
         return Some(view(NoteKind::Lifted, Info, "Hold lifted", None, t));
     }
     None
+}
+
+/// A conversation fork's first line links to the thread it came from in
+/// Markdown, which a pill can't draw: its title alone.
+fn forked(t: &str) -> Option<NoteView> {
+    let (title, _) = t.strip_prefix("Forked from [")?.split_once("](thread:")?;
+    Some(view(
+        NoteKind::Other,
+        NoteTone::Info,
+        "Forked conversation",
+        Some(format!("from {title}")),
+        t,
+    ))
 }
 
 fn saved(t: &str) -> Option<NoteView> {

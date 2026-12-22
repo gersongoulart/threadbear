@@ -80,6 +80,7 @@
     {"name":"an unknown warning","input":"Couldn't do the thing because of a long reason that goes on for a while longer.","expect":{"kind":"other","warning":true,"headline":"Couldn't do the thing because of a long reason that…"}},
     {"name":"an unknown sentence over two lines","input":"Stopped this turn\nThe agent asked for something it may not do here.","expect":{"kind":"other","warning":true,"headline":"Stopped this turn"}},
     {"name":"a long sentence with accents cuts as the desktop does","input":"Le café était fermé, donc nous sommes allés à la boulangerie près de la gare centrale.","expect":{"kind":"other","headline":"Le café était fermé, donc nous sommes allés à la…"}},
+    {"name":"a conversation fork names the thread it came from, without the link","input":"Forked from [Fix the login page](thread:0a1b2c3d-0000-4000-8000-000000000000). This conversation shares the original folder and files.","expect":{"kind":"other","headline":"Forked conversation","detail":"from Fix the login page"}},
     {"name":"a long first clause is not a headline","input":"Threadbear moved this thread to another folder for you: it was in the wrong place.","expect":{"kind":"other","headline":"Threadbear moved this thread to another folder for you…"}}
   ]
 }

@@ -2498,8 +2498,28 @@ CLAUDE_CONFIG_DIR=~/Library/Application\ Support/Threadbear/accounts/claude-1 cl
 
 then type `/login` (for Codex, `CODEX_HOME=<the folder> codex login`). It
 shows up in the account menu within a few seconds. A Codex login's threads
-get the same instructions, hooks, skills and settings as `~/.codex`: the
+get the same instructions, hooks, skills, plugins and settings as `~/.codex`: the
 runner links them in before its first thread starts.
+
+A Claude login's threads get your main login's (`~/.claude`) instructions,
+rules, skills and plugins, and follow it from then on: a skill or plugin you
+add, update, turn off or remove there is the same in the next thread that
+starts on any login. So install plugins and turn them on or off in your main
+login. A few things stay each login's own:
+
+- A skill the login has itself under the same name, and skills its Claude
+  account syncs.
+- A plugin you turned off in that login only stays off there. One turned on
+  only there is off in Threadbear, and the thread says so once.
+- A plugin's own sign-ins, such as to an MCP server: sign in once per login.
+
+A folder's own settings still decide the plugins they name, and a folder you
+haven't trusted is held back as it is on the main login.
+
+To keep the files themselves in `~/.agents`, where other agents look for
+skills too, run `node runner/scripts/move-to-agents.ts` in Threadbear's folder.
+It shows what would move; add `--apply` to move it. `~/.claude` keeps a link to
+each, so Claude Code in Terminal works as before.
 
 Already have a Claude folder you sign in to by hand, such as
 `~/.claude-personal`? List it in `runner.json` rather than moving it:

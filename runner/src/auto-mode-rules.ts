@@ -63,8 +63,9 @@ function bounded(extra: string[], base: number): { shown: string[]; all: boolean
 }
 
 // `home`: the runner's data folder. `followCheckout`: the checkout
-// Threadbear updates itself from (release.checkout), if any.
-export function autoModeRules(home: string, opts: { followCheckout?: string; userHome?: string } = {}): AutoModeRules {
+// Threadbear updates itself from (release.checkout), if any. `plugins`: where
+// the plugins every Claude login runs live (claude-home-share.ts).
+export function autoModeRules(home: string, opts: { followCheckout?: string; userHome?: string; plugins?: string[] } = {}): AutoModeRules {
   const root = path.resolve(home);
   const allKeys = [...new Set(protectedRunnerPaths(root).secrets)];
   const outside = protectedOutside(root, opts.userHome ?? os.homedir());
@@ -104,11 +105,13 @@ export function autoModeRules(home: string, opts: { followCheckout?: string; use
     const general = "the other scripts and files the email watcher runs or reads, and where links in Threadbear's data folder lead";
     const others = plain ? [] : all.filter(fits);
     const { shown, all: complete } = bounded(others, head.length + filesTail.length + general.length + 40);
+    const pluginPaths = plain ? [] : (opts.plugins ?? []).filter(fits);
+    const pluginsRule = `Claude Plugins: never create, change, move or delete files in ${pluginPaths.length ? either(pluginPaths.map(code)) : "the user's Claude plugins folder"}, by any command, program or script: these plugins' hooks run in every Claude session. Installing, updating or removing a plugin with \`claude plugin\` is fine when the user asked for it.`;
     const files = [head, ...shown.map(code), ...(complete && others.length === all.length ? [] : [general]), 'any `.threadbear` folder'];
     return {
       environment: ['$defaults', `Threadbear: this session runs in Threadbear, an app on this computer that runs agent sessions. Its data folder is ${dataFolder}, and \`tb\` is its command line tool.`],
       allow: ['$defaults', `Threadbear Use: using Threadbear as usual is fine: running \`tb\` commands, and reading its logs, threads and other files in ${dataFolder} other than the ones Threadbear Keys names. An ask_secret answer file in ${answersAt} that Threadbear gave this session, and the \`.askpass\` helper beside it, are this session's to use inside its commands, without printing the answer.`],
-      hard_deny: ['$defaults', keysRule, `${either(files)}${filesTail}`],
+      hard_deny: ['$defaults', keysRule, `${either(files)}${filesTail}`, ...(opts.plugins?.length ? [pluginsRule] : [])],
     };
   };
   const named = build(false);
