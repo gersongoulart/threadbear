@@ -16,6 +16,10 @@ export type ScrubStatus = {
   // Strings held back because the check itself failed.
   failed: number;
   lastFailure?: string;
+  // Known values the regex engine refused in one pattern (S1d): how many
+  // are looked for as text, and how many patterns the rest are in.
+  valuesAsText?: number;
+  valuePatterns?: number;
 };
 
 export class Scrubber {
@@ -28,17 +32,20 @@ export class Scrubber {
 
   // `folders: false` leaves thread folders alone: the shape rules and whatever
   // else it's told, for a sync with no scrubber of its own, which is a test's.
-  constructor(opts: { secretsDir?: string; env?: NodeJS.ProcessEnv; home?: string; log?: Logger; now?: () => number; folders?: boolean } = {}) {
+  constructor(opts: { secretsDir?: string; answersDir?: string; env?: NodeJS.ProcessEnv; home?: string; log?: Logger; now?: () => number; folders?: boolean } = {}) {
     this.log = opts.log;
     this.known = new KnownValues({
       secretsDir: opts.secretsDir,
+      answersDir: opts.answersDir,
       env: opts.env,
       home: opts.home,
       now: opts.now,
       folders: opts.folders,
       onError: (what) => this.log?.debug('secret check could not read a file', { what }),
+      // Why masking may be slower: counts only, never a value (S1d).
+      onSplit: (split) => this.log?.info('secret check: some known values are looked for as text, as the regex engine refused one pattern of them all', { asText: split.literals, patterns: split.groups }),
     });
-    if (opts.secretsDir) void this.known.refresh();
+    if (opts.secretsDir || opts.answersDir) void this.known.refresh();
   }
 
   // One string. May throw: `doc` catches it, and so must any other caller
@@ -78,6 +85,7 @@ export class Scrubber {
   }
 
   status(): ScrubStatus {
+    const split = this.known.split;
     return {
       rulesVersion: SCRUB_RULES_VERSION,
       knownValues: this.known.count,
@@ -85,6 +93,7 @@ export class Scrubber {
       changed: this.changed,
       failed: this.failed,
       ...(this.lastFailure ? { lastFailure: this.lastFailure } : {}),
+      ...(split ? { valuesAsText: split.literals, valuePatterns: split.groups } : {}),
     };
   }
 }

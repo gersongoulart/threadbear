@@ -402,6 +402,9 @@ impl Composer {
     /// Picks files for "+" > Attach images or Markdown… (ComposerView.chooseImages),
     /// and for ⇧⌘A.
     pub(crate) fn attach_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_take_pictures(cx) {
+            return;
+        }
         let paths = crate::composer_media::choose_images(self.svg_previews(cx), window, cx);
         cx.spawn_in(window, async move |this, cx| match paths.await {
             Ok(Some(paths)) => {
@@ -1206,8 +1209,9 @@ impl Composer {
     }
 
     /// The model picker's state lives on the composer so its search text and
-    /// column stay put while it's open.
-    fn picker_state(
+    /// column stay put while it's open. A usage limit's note opens it too
+    /// (rows/note.rs, Move to…).
+    pub(crate) fn picker_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

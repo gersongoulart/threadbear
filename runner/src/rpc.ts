@@ -8,8 +8,8 @@ import { awakeTimeout, type AwakeTimer } from './awake-timer.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
 import type { Logger } from './log.ts';
-import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
-import type { AskViews } from './rule-cards.ts';
+import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CARRY_ON_MOVING, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
+import { askRuleOf, type AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
@@ -125,6 +125,7 @@ export const THREAD_METHODS = new Set([
   'threads.panelShown',
   'threads.showPanel',
   'threads.tickAsk',
+  'threads.carryOn',
   'threads.share',
   'approvals.respond',
   'plans.approve',
@@ -661,6 +662,10 @@ export class RpcServer {
     };
     try {
       params = this.gated(conn, msg.method, (msg.params ?? {}) as Record<string, unknown>);
+      // Use the caller we identified, including when forwarding to a draining runner.
+      if (msg.method === 'threads.update' && conn.caller !== undefined && (params.accountId !== undefined || params.model !== undefined || params.poolId !== undefined)) {
+        params = { ...params, byAgent: true, agentThreadId: conn.caller };
+      }
       result = this.dispatch(conn, msg.method, params);
       if (result instanceof Promise) result = result.finally(releaseHeld);
       else releaseHeld();
@@ -832,6 +837,9 @@ export class RpcServer {
         const { sender } = optSender(p);
         if (sender) r.checkSender(sender);
       }
+      // A draining runner makes no threads: a follow-up started from one of
+      // its threads waits for the thread to move (round-two review).
+      if (method === 'threads.carryOn' && this.opts.remote?.owns(tid)) throw new RpcError(ErrorCode.busy, CARRY_ON_MOVING);
       if (this.opts.remote?.owns(tid)) return this.forward(conn, method, p, tid);
       if (this.opts.onlyOwn) throw new RpcError(ErrorCode.moved, 'This runner has handed that thread over to the new one.');
       if (this.opts.relay?.owns(tid)) {
@@ -1033,6 +1041,7 @@ export class RpcServer {
         // older one says an agent's move as `unconfine: false` (the sandbox
         // experiment's, taken out 16 Nov 2026), which still counts.
         if (p.byAgent === true || p.unconfine === false) upd.byAgent = true;
+        if (upd.byAgent && typeof p.agentThreadId === 'string') upd.agentThreadId = conn.caller ?? p.agentThreadId;
         if (p.provider !== undefined && p.poolId !== undefined) {
           if (!isProvider(p.provider)) throw bad(`provider must be one of ${PROVIDERS.join(', ')}`);
           upd.provider = p.provider as Provider;
@@ -1046,6 +1055,9 @@ export class RpcServer {
           if (typeof p.archived !== 'boolean') throw bad('archived must be a boolean');
           upd.archived = p.archived;
         }
+        // Why, for the note an archive or unarchive leaves (update_thread
+        // names the thread that did it), as a draining runner passes it on.
+        if (typeof p.why === 'string' && p.why.trim()) upd.why = p.why.trim().slice(0, 300);
         if (p.archivedBy !== undefined) {
           if (p.archivedBy !== 'mike' && p.archivedBy !== 'agent' && p.archivedBy !== 'threadbear') throw bad('archivedBy must be "mike", "agent" or "threadbear"');
           upd.archivedBy = p.archivedBy;
@@ -1153,6 +1165,11 @@ export class RpcServer {
         if (p.newLink !== undefined && typeof p.newLink !== 'boolean') throw bad('newLink must be a boolean');
         return r.share(reqString(p, 'threadId'), { access: access as ShareAccess, ...(p.newLink ? { newLink: true } : {}) });
       }
+      // The Done card's "Start it in a new thread" (connection.md): a thread
+      // another runner has is passed on above; a draining runner's is refused
+      // there until it moves.
+      case 'threads.carryOn':
+        return r.startFollowUp({ threadId: reqString(p, 'threadId'), index: reqNumber(p, 'index'), text: reqString(p, 'text') });
       case 'threads.tickAsk':
         if (typeof p.ticked !== 'boolean') throw bad('ticked must be a boolean');
         return r.tickAsk(reqString(p, 'threadId'), reqNumber(p, 'asksSeq'), reqNumber(p, 'index'), p.ticked);
@@ -1523,6 +1540,12 @@ function oneTurnOptions(p: Record<string, unknown>): { fastOnce?: 'claude' | 'co
   return p.fastOnce === 'claude' || p.fastOnce === 'codex' ? { fastOnce: p.fastOnce } : {};
 }
 
+// The longest words an answer names its ask by: an agent's ask is 500 at
+// most (needs.ts), a rule card's the rule whole (rule-cards.ts MAX_QUESTION
+// and its note of how many more wait). Cut shorter, an answer to a long
+// rule's card would match no ask and do nothing.
+const MAX_ANSWER_ACTION = 2000;
+
 // threads.send's answers (Needs you, Answering): short, and only for the
 // app to show, so anything malformed is refused rather than half kept.
 function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
@@ -1532,7 +1555,11 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
   const answers = v.map((x) => {
     const r = (x ?? {}) as Record<string, unknown>;
     if (typeof r.action !== 'string' || typeof r.answer !== 'string') throw bad('each answer needs an action and an answer');
-    return { action: r.action.slice(0, 500), answer: r.answer.slice(0, 4000) };
+    // The parts of a rule card the app drew, as it has them: checked by the runner, so kept as given (bad ones match nothing).
+    const rule = r.rule === undefined || r.rule === null ? {} : { rule: askRuleOf(r.rule) ?? { title: '' } };
+    // The buttons it drew, likewise: anything but a short list of text matches no card's.
+    const options = r.options === undefined || r.options === null ? {} : { options: Array.isArray(r.options) && r.options.length <= 10 && r.options.every((o) => typeof o === 'string' && o.length <= 500) ? (r.options as string[]) : [''] };
+    return { action: r.action.slice(0, MAX_ANSWER_ACTION), answer: r.answer.slice(0, 4000), ...options, ...rule, ...(r.extras === true ? { extras: true as const } : {}) };
   });
   return answers.length ? { answers } : {};
 }
@@ -1542,7 +1569,7 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
 function optAskViews(p: Record<string, unknown>): { askViews?: AskViews } {
   const v = p.askViews;
   if (!v || typeof v !== 'object') return {};
-  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, 500)) : undefined);
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, MAX_ANSWER_ACTION)) : undefined);
   const { partial, unclear } = v as Record<string, unknown>;
   const views: AskViews = { ...(list(partial)?.length ? { partial: list(partial) } : {}), ...(list(unclear)?.length ? { unclear: list(unclear) } : {}) };
   return views.partial || views.unclear ? { askViews: views } : {};

@@ -178,16 +178,9 @@ all meet. So:
   update to main (cut to fit from a runner key, dropped from a box's), which
   the main key reads the same way and fixes on the main Mac
   (docs/dev-tools.md).
-- Since API 132 it also takes `screen`, `{ state, needs?, message?, host? }`,
-  the runner's own screen (experiment runnerScreens, runner/src/screen.ts;
-  docs/protocol/types.md, `RunnerScreen`): a state it doesn't know drops the
-  whole field, `needs` keeps only `screen` and `input`, `message` is cut to
-  200 bytes, `host` kept only as a DNS name of at most 253 bytes and (from
-  API 133) `port` only as a whole number from 1 to 65535. Never
-  refused, like the rest of a runner key's heartbeat. `sync:runnersList` and
-  `sync:otherRunnersList` return it, and `relay:queueCommand` takes the
-  `screen.set` and `screen.token` calls (docs/protocol/runners.md, "A
-  runner's screen").
+- It also takes `screen` (API 132 and 133, the runner screens experiment,
+  taken out on 19 Dec 2026), so an older runner's heartbeat isn't refused,
+  and drops it: it isn't kept or listed any more.
 - `convex/version.ts` has `API_VERSION`, returned by `sync:heartbeat` and
   `phone:me`. Bump it when a client starts relying on something new, along
   with `BACKEND_API_VERSION` in `runner/src/sync.ts` (a unit test keeps them
@@ -231,6 +224,9 @@ Queries:
   picked for Mike once he's placed it.
   Since API 107 also `usagePools?` and `defaults?` (`{ poolId?, accountId?,
   models?, efforts? }`) for the mobile model picker.
+  Since API 166 also `box: true` on a virtual runner's box, which runs one
+  thread and starts none: the apps leave "Start it in a new thread" out of
+  its threads' follow-up menus (`phone:carryOn` refuses it anyway).
 - `phone:wakes({ token })` (API 45) → `[{ scheduleId, threadId?, nextRunAt? }]`,
   a small row per active schedule, from `scheduleWakes`: what a sidebar needs
   all the time: the website's sidebar, and the iPhone's inbox (from the app
@@ -290,8 +286,10 @@ Queries:
   (`origin: "runner"`) carries `wakeReason` (API 98), why it sent it in a
   few words ("Codex answered"), so the phones and the website say it on
   the divider before the turn it started ("5 min later · Codex
-  answered"), as the Mac does. It reads Convex alone, so it works
-  while the Mac is asleep. The website watches only the newest 30 with it and
+  answered"), as the Mac does. A note carries `noteCard` (API 149), what
+  its pill shows (kind, `warning`, headline, detail, facts; docs/protocol/moves.md,
+  "Messages"); one without it is drawn as a plain pill of its words. It
+  reads Convex alone, so it works while the Mac is asleep. The website watches only the newest 30 with it and
   reads older pages once, with `beforeSeq` (`web/src/transcript.ts`). The
   iPhone does the same with an 80-row live page and chunks of 200
   (`MessageHistory.swift`), watching `phone:images` from the first row read
@@ -315,7 +313,8 @@ Queries:
   from that seq on, for a client passing `noImages: true` to `phone:messages`.
 - `phone:command({ token, commandId })` → `{ state: "pending" | "taken" |
   "done" | "failed", note?, threadId?, result? }`. `result` (API 62) is a
-  `slashCommands` command's answer, the thread's list.
+  `slashCommands` command's answer, the thread's list; (API 159) a
+  `parseView` command's, the runner's `tasks.parseView` reply.
 - `phone:waiting({ token, threadId })` (API 57) → the thread's `send`
   commands not yet finished, oldest first: `{ commandId, state: "pending" |
   "taken", text, photos, videos?, createdAt }` (`videos`, API 114, only when
@@ -377,6 +376,12 @@ phone names must be one that has heartbeated (or `"any"`), else
   with its `threads.commands` list as the command's `result` (kept by
   `sync:finishCommand` as for a `call`); an older runner fails it as
   unknown.
+- `phone:parseView({ token, runnerId, text, current? })` (API 159) →
+  commandId: asks that runner's model to read a saved view's sentence for
+  the website's Tasks page, as a `parseView` command for no thread
+  (docs/protocol/task-workspace.md, "Saved views on the website"). Only for a
+  runner `phone:runners` marks `parseView: true`; another is refused with
+  `badArgs`.
 - `phone:designReviews({ token, threadId, reviewId? })`,
   `phone:respondReview({ token, threadId, reviewId, revision, draft })` →
   commandId, and `phone:reviewImages({ token, threadId, sources })` (API
@@ -404,7 +409,9 @@ phone names must be one that has heartbeated (or `"any"`), else
   once the runner has finished it.
 - `phone:update({ token, threadId, change })` where `change` is one of
   `{ snooze: { until?, untilRestart? } }`, `{ wake: true }`, `{ archive:
-  true }`, `{ unarchive: true }`, `{ markSeen: true }`, `{ title }`,
+  true }`, `{ unarchive: true, verdict? }` (API 156: `verdict:
+  "shouldHaveShown"`, Quiet inbox's "Should've shown me" from an archive
+  note's button), `{ markSeen: true }`, `{ title }`,
   `{ star }`, or (API 107) `{ accountId?, poolId?, provider?, model?,
   effort? }`.
 - `phone:setViewing({ token, apnsToken, threadId, open })` (no API number):
@@ -430,6 +437,17 @@ phone names must be one that has heartbeated (or `"any"`), else
   (`byOwner`) seen in the last 3 minutes, the one with the most threads (the
   Mac Mike works on), or `"any"`, which only the owner key takes, so it waits
   for that Mac (docs/protocol/keys.md, "Runner keys").
+- `phone:carryOn({ token, threadId, index, text })` (API 166): the done
+  card's "Start it in a new thread" on one follow-up row. Queues a `create`
+  on the thread's own runner, naming the thread, with `text: ""` and
+  `carryOn: { threadId, index, text }` (docs/protocol/runners.md, "New
+  threads there"), under `phone:create`'s limits, and returns the command's
+  id; its `resultThreadId` is the new thread once that runner has made it.
+  `index` is a non-negative integer and `text` the row's words (1 to 2,000
+  characters); a row that isn't on the thread's card in the backend (or a
+  row with no follow-ups there at all) is `badArgs`, as is a thread on a
+  virtual runner's box; the runner checks again against its own card, and
+  a repeat for the same row gets the thread it already made.
 - `phone:loadEarlier({ token, threadId, beforeSeq })`: the runner writes
   up to 50 text messages before `beforeSeq` as paged rows, then the
   command is `done`; `phone:thread` then returns them too. Paged rows go
@@ -496,6 +514,13 @@ first. The lessons are Agent Archive's:
   like, unused until tool output goes up), values it knows
   (`runner/src/secret-values.ts`) and shapes (`runner/src/redaction.ts`, copied
   from Agent Archive with its tests).
+  The known values are one regex; a value the engine won't compile (a long
+  run of one or two characters at its start) splits it until each part
+  compiles (for one-byte and two-byte text, and again if the engine
+  refuses one as it matches), and that value is looked for as text, masked
+  the same. Masking
+  fails with words of its own (`SecretCheckError`), never the engine's
+  message, which quotes every value.
 - **Scrub on both ends.** An older runner sends what it sends, so the backend
   runs the same rules (`convex/redaction.ts`, a byte-identical copy a unit test
   keeps equal).
@@ -619,6 +644,83 @@ For anything new that reads or writes Convex, from the I/O thread's report
 
 A machine's own threads stay on loopback, so most of Mike's reading costs
 nothing.
+
+## Archive text (API 151, 18 Dec 2026)
+
+Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch`
+experiment. The runner uploads each thread's scrubbed text as files in
+`runner/src/archive-format.ts`'s format (`convex/archive.ts`,
+`convex/archiveFiles.ts`):
+
+- `archiveUploads`: one-hour tickets from `archive:textUploadUrl` for
+  the `/archive/upload` route, kept by hash for a day whatever becomes of
+  their file (the hourly count of 600 counts them); unattached files are
+  swept by `pruneTextUploads` from `pruneFiles`, or straight away by
+  `archive:discardText` when the rest of a stretch didn't go up. Each
+  says its `kind` (stage 3), `text` or `index`, set at the ticket (none,
+  stage 2's, is text); a discarded or swept one counts its own kind down.
+- `archiveText`: one row per file (thread, sequence range, part of
+  parts, rules and format versions, real size from `_storage`). In
+  `storageInUse`, cleared with the thread (`clearRows`, file and all),
+  carried by a move (`rehomeText`), purged with its runner. Stage 3:
+  `uploadedBy`, the runner that uploaded it (a move never changes it), and
+  `rev`, the deployment's `rev` counter when it was recorded (none, stage
+  2's, is 0).
+- `archiveMarks`: each thread's "uploaded up to" sequence number, rules
+  version and `holes` (stretches nobody will upload again; `mixed` on one
+  joined past 100, which may hold some stored text), and from API 152
+  `high`, how far the runner's stored text of it has reached (only a
+  stretch of its own with files raises it; a move clears it as it reaches
+  the thread's text, and files the move gives the new runner count as its
+  own after that). `addText` accepts
+  only a range starting just after it, or further with `gap`;
+  `archive:textThread` gives one thread's mark, or why it won't take any,
+  before a runner uploads anything of a thread with no mark. A drop with
+  `keep` (152) leaves the mark at -1 with its `high` instead of deleting it.
+  Stage 3: `rev`, that of the thread's last recorded stretch (files or
+  none), kept through a drop to -1 and a move.
+- `archiveCounters` (stage 3): `rev`, one more for every `addText`
+  stretch recorded, deployment-wide, and `num`, the last thread number
+  given. One document each, so two `addText` calls at once conflict and
+  Convex runs one again (all of it, so nothing is half done).
+- `archiveNums` (stage 3): each thread's number, given by `addText` or
+  `archive:nums` when it has none and never given to another thread. It's
+  the thread's, not the runner's: a move keeps it; deleted with the
+  thread's rows (`clearRows`) and its runner's purge.
+- `archiveUsage`: bytes (each file at least 4 KiB) and files per runner;
+  the deployment total is their sum, held to the text limit and 50,000
+  files. A runner key uploads only once `archive:allowTextUploads` (owner only)
+  allows it, up to 300 MiB and 20,000 files; a new, revoked or audited
+  key loses that. None of it counts against the picture allowance.
+  Stage 3: `indexBytes` and `indexFiles`, the runner's index uploads,
+  counted apart (`countArchive` with its kind) but summed with the text
+  against the limit. An index part's ticket (`archive:indexUploadUrl`,
+  owner only until stage 4) says which live segments its put replaces
+  (`replaces`), and `archiveFiles.ts indexRoom` admits it: a segment where
+  there's none under the limit and the allowance, a growing replacement
+  into the 64 MiB re-send margin, and one that doesn't grow (its parts
+  within the old segments' bytes and files) always. A stored part carries
+  `expireAt`, an hour on: no segment names it by then, it's deleted
+  (`archive:expireIndexUpload`, and `pruneFiles`'s sweep behind it).
+- `archiveSegments` and `archiveSegmentFiles` (stage 3, piece B): a
+  runner's index segments, a span each (`t0`, `t1`, null for no end yet),
+  `builtRev`, their parts, and the header fields a search needs (`front`).
+  Written by `archive:putSegment`, one a put; live until `retireAt` (set
+  30 s on when a later put replaces it, then purged whole by
+  `archive:purgeRetired`, `pruneFiles` behind it), and a runner's live ones are one
+  range of `by_runner_retire_t0`. Every `by_retireAt` scan is bounded below
+  (`.gt('retireAt', 0)`). `storageInUse` counts their files as in use.
+- `archiveSettings` (API 152, 19 Dec 2026): the owner's text limit `L`
+  (`archive:setLimits`, `archive:textLimits`, `tb archive limits`), 450 MiB
+  when there's no row: with the 64 MiB re-send margin, two runners'
+  150 MiB of pictures and a move's 120 MiB, 979,369,984 bytes, under the
+  free plan's 1 GB. New text stops at `L`; a re-send (a stretch past its
+  mark's `throughSeq` and up to its `high`, by the mark) may go 64 MiB and
+  2,000 files past it, one margin for the deployment, and its file is
+  deleted an hour after it came if nothing names it; drops are never
+  checked. The runner stops its backfill itself at 65%.
+
+Files are never served by URL. Box keys get none of these calls.
 
 ## Usage and the free plan (2 Nov 2026)
 
@@ -798,6 +900,36 @@ Backend changes (these deploy prod when they land on main; Mike said yes to
    once per runner by `sync:linkProjects`, a page at a time, which a
    heartbeat starts (`viewCounts.projectsLinked`). The "22 threads" on a
    project is still the runner's own count, sent on its project row.
+6. Done (API 160, 21 Dec 2026): project tasks follow the same pattern.
+   The runner's live query on `sync:projectTasks` read the whole list again
+   on every task change, about 350 KB a change and 40 to 60 MB a day on
+   Mike's runner. It now reads every task once per start, then follows
+   `sync:projectTasksSince` on an index of `changedMs` (Convex's time of
+   each row's last write), from 60 seconds before the newest write it has
+   heard. No tombstones: only a runner deletes its own tasks.
+7. Done (21 Dec 2026): `archive:textUploadUrl` counts a runner's 600 URLs
+   an hour in one counter row (the artifactData component's `writeLimits`,
+   a fixed hour), rather than reading back the hour's tickets each time, up
+   to 600 rows and about 200 KB a call. The archive's first backfill (18 Dec)
+   spent 188 MB on it in a day.
+8. Done (21 Dec 2026): the three follows by time (schedulesSince,
+   threadIndexSince, projectTasksSince) asked again at once from a margin
+   before each row heard, so every change read its row about three times
+   (the live re-run, the new ask, and the next change's re-run). They now
+   ask again from just past the newest row heard, and a while after hearing
+   rows (10 seconds; 60 for tasks) read once more, in a query of its own,
+   from before them, for any write that started first and landed second
+   (`runner/src/since-settle.ts`). Only that read's answer moves where it
+   starts from next, never the wait alone, so a Mac asleep or a connection
+   down through the wait loses nothing. A change is two reads of its row, a
+   burst at most three of each, and threadIndexSince, which had
+   no margin, can no longer miss a write that lands after a later one. (A
+   first cut that only moved on once the wait was up read each change once,
+   but missed writes that landed while the connection was down, and read a
+   burst's rows again on every change in it.) Convex's commit
+   timestamps (`ctx.db.vars.commitTs`, convex 1.49) were the other way: an
+   int64 field and index on each table, an API bump, and every size count,
+   scrub and export taught about it, for the same saving.
 
 ### The restart cost (5 Nov 2026, API 37)
 

@@ -45,7 +45,7 @@ impl Threadbear {
     pub(crate) fn render_ready_tasks(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mut matches: Vec<_> = self
             .ready_tasks()
-            .filter(|t| self.tasks.page.matches(t, self.task_status(t)))
+            .filter(|t| self.task_lens_matches(t))
             .cloned()
             .collect();
         if matches.is_empty() {

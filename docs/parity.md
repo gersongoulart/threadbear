@@ -24,6 +24,7 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | Pressing a reply button | `buttons.press` | Yes | Yes | Yes | Yes |
 | A message's reply buttons | `buttons.list` | Yes | Yes | Yes | Yes |
 | The slash command list | `threads.commands` | Yes | Yes | Yes | Yes |
+| Starting a done-card follow-up in a new thread | `threads.carryOn` | Yes | Yes | Yes | Yes |
 | Design reviews | `reviews.list` | Yes | Yes | Yes | Yes |
 | Reading a design review | `reviews.get` | Yes | Yes | Yes | Yes |
 | Answering a design review | `reviews.respond` | Yes | Yes | Yes | Yes |
@@ -89,6 +90,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Working indicator | `row.working` | Yes | Yes | Yes |
 | "6 min later" divider before a woken turn | `row.gap` | Yes | Yes | Yes |
 | Plan first card, waiting for approval | `row.planCard` | Yes | Yes | Yes |
+| A running council's stage bar, with Finish now and Stop | `row.councilBar` | Yes | Yes | Yes |
 | Another lab's review of the turn | `row.labReview` | Yes | Yes | Yes |
 | Background jobs still going | `row.background` | Yes | Yes | No: Not drawn yet. |
 | Thinking | `row.reasoning` | No: Not drawn yet. | No: Not drawn yet. | Yes |
@@ -135,6 +137,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Links to go and do it | `ask.links` | Yes | Yes | Yes |
 | A ticked ask | `ask.ticked` | Yes | Yes | No: Not drawn yet. |
 | The task an ask was for, in a transcript from before project coordinators were removed | `ask.taskId` | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. |
+| A rule card's change in a block of its own (the old rule struck through, the new one under it) | `ask.rule` | No: Not drawn yet: the ask's own words say the same change, whole, as one sentence. | No: Not drawn yet: the ask's own words say the same change, whole, as one sentence. | No: Not drawn yet: the ask's own words say the same change, whole, as one sentence. |
 | Where to do it | `ask.where` | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. |
 
 ## A turn's end: the footer, the needs-you and done cards (TurnCompletion, reducer/event.rs)
@@ -146,6 +149,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Needs you or done | `turn.needs` | Yes | Yes | Yes |
 | Needs-you card | `turn.asks` | Yes | Yes | Yes |
 | Done card's follow-ups | `turn.next` | Yes | Yes | Yes |
+| Why each done-card follow-up is suggested, the line under its row | `turn.nextNotes` | Yes | Yes | Yes |
 | Done card's pick-one follow-up mode | `turn.nextPick` | Yes | Yes | Yes |
 | Done card's recommended follow-up | `turn.nextSuggested` | Yes | Yes | Yes |
 | Another lab's review ledger | `turn.review` | Yes | Yes | Yes |

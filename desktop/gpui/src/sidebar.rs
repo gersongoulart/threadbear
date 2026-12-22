@@ -7,6 +7,7 @@
 // slow thing with no optimistic state, deleting a chat, shows a spinner in its
 // place and stops taking clicks until it lands.
 use crate::app::Threadbear;
+use crate::section_drag::{DragSurface, HeadingDrag};
 use crate::shell::SidebarMode;
 use crate::spinner::Spinner;
 use crate::{call, icons, now_ms, style};
@@ -310,6 +311,8 @@ pub(crate) struct MenuRow {
     shortcut: Option<String>,
     /// Status text read with the title and kept visible on the right.
     detail: Option<&'static str>,
+    /// Its icon's own colour (a Tasks badge's dot).
+    tint: Option<Hsla>,
 }
 
 impl MenuRow {
@@ -325,6 +328,14 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
+        }
+    }
+    /// A line with no icon, only its words and tick (a chip's op menu).
+    pub(crate) fn plain(title: impl Into<String>, action: MenuAction) -> Self {
+        Self {
+            symbol: None,
+            ..Self::item(title, "", action)
         }
     }
     pub(crate) fn checked(mut self, checked: bool) -> Self {
@@ -345,6 +356,7 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
         }
     }
     fn is_heading(&self) -> bool {
@@ -365,6 +377,7 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
         }
     }
     pub(crate) fn with_shortcut(mut self, shortcut: Option<String>) -> Self {
@@ -388,6 +401,10 @@ impl MenuRow {
         self.enabled = false;
         self
     }
+    pub(crate) fn with_tint(mut self, tint: Hsla) -> Self {
+        self.tint = Some(tint);
+        self
+    }
     pub(crate) fn submenu(
         title: impl Into<String>,
         symbol: &'static str,
@@ -404,6 +421,7 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
         }
     }
     /// A line of the new-thread box's Runs on menu: `star` marks the default
@@ -432,6 +450,7 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
         }
     }
     /// A folder on the runner a new thread will start on (Runs on's Folder).
@@ -447,6 +466,7 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
         }
     }
     /// Other… under it, to type a path on that Mac.
@@ -462,6 +482,7 @@ impl MenuRow {
             trailing: None,
             shortcut: None,
             detail: None,
+            tint: None,
         }
     }
 }
@@ -470,6 +491,8 @@ impl MenuRow {
 #[derive(Clone, Debug)]
 pub(crate) enum MenuAction {
     Star(bool),
+    /// New task linked to the thread (inbox_priority.rs).
+    TrackAsTask,
     Archive,
     Unarchive,
     /// Back to the inbox, labelled a wrong hide (quiet_inbox.rs).
@@ -529,6 +552,12 @@ pub(crate) enum MenuAction {
     DeleteSchedule(String),
     /// A page's row menu on the Live pages list (live_pages_list.rs).
     LivePage(crate::live_pages_list::PageAction),
+    /// A left-bar button's rule, and Edit Left Bar… (left_bar.rs).
+    LeftBar(
+        threadbear_core::left_bar::Button,
+        threadbear_core::left_bar::Show,
+    ),
+    EditLeftBar,
 }
 
 /// The sidebar's own state; the app holds one of these (`Threadbear::sidebar`).
@@ -1262,6 +1291,34 @@ impl Threadbear {
         );
     }
 
+    pub(crate) fn hibernate_preset(
+        &mut self,
+        id: String,
+        preset: &str,
+        or_empty_inbox: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = rows::local_now();
+        let until = if preset == "custom" {
+            // A menu or a busy-thread confirmation can outlast the shortcut.
+            // Never give an expired calendar time the one-hour fallback.
+            let Some(ms) = self
+                .settings
+                .saved
+                .last_hibernate_at_ms
+                .filter(|&ms| ms > now.timestamp_millis())
+            else {
+                self.open_pick_time(id, window, cx);
+                return;
+            };
+            ms
+        } else {
+            rows::snooze_date(preset, &now)
+        };
+        self.snooze_row(id, until, or_empty_inbox, window, cx);
+    }
+
     /// Snooze until a moment, moving off it if it's open (`AppModel.snooze`).
     pub(crate) fn snooze_row(
         &mut self,
@@ -1576,6 +1633,9 @@ impl Threadbear {
             }
             MenuAction::DeleteSchedule(id) => return self.delete_schedule(id, window, cx),
             MenuAction::LivePage(action) => return self.run_live_page_action(action, window, cx),
+            MenuAction::LeftBar(..) | MenuAction::EditLeftBar => {
+                return self.run_left_bar_menu(action, window, cx)
+            }
             MenuAction::Project(action) => return self.run_project_action(action, window, cx),
             MenuAction::ProjectTask(action) => {
                 return self.run_project_task_menu(action, window, cx)
@@ -1617,12 +1677,10 @@ impl Threadbear {
             MenuAction::ShouldHaveShown => self.should_have_shown(&id, cx),
             MenuAction::Wake => self.wake_row(&id, cx),
             MenuAction::Hibernate(preset) => {
-                let until = rows::snooze_date(preset, &rows::local_now());
-                self.snooze_row(id, until, false, window, cx);
+                self.hibernate_preset(id, preset, false, window, cx);
             }
             MenuAction::HibernateOrEmptyInbox(preset) => {
-                let until = rows::snooze_date(preset, &rows::local_now());
-                self.snooze_row(id, until, true, window, cx);
+                self.hibernate_preset(id, preset, true, window, cx);
             }
             MenuAction::HibernateUntilRestart => self.snooze_until_restart(id, window, cx),
             MenuAction::PickTime => self.open_pick_time(id, window, cx),
@@ -1631,6 +1689,7 @@ impl Threadbear {
             // A box over the window, so the thread isn't opened to rename it
             // (header.rs). Clicking the bar's title still edits it in place.
             MenuAction::Rename => self.rename_in_box(id, window, cx),
+            MenuAction::TrackAsTask => self.track_thread_as_task(&id, window, cx),
             MenuAction::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(id)),
             // BearDock isn't in this app yet, so a thread opens in the main pane.
             MenuAction::OpenInPanel => self.open_thread_in_panel(id, cx),
@@ -1677,6 +1736,8 @@ impl Threadbear {
             | MenuAction::PauseSchedule(..)
             | MenuAction::DeleteSchedule(_)
             | MenuAction::LivePage(_)
+            | MenuAction::LeftBar(..)
+            | MenuAction::EditLeftBar
             | MenuAction::Project(_)
             | MenuAction::ProjectTask(_) => {}
         }
@@ -1719,6 +1780,7 @@ impl Threadbear {
         let mut fork = MenuRow::item("Fork…", "arrow.triangle.branch", MenuAction::Fork);
         fork.enabled = !t.busy();
         rows.push(fork);
+        rows.extend(self.thread_task_menu_row(t));
         rows.push(MenuRow::submenu(
             "Hibernate",
             "moon.zzz",
@@ -1832,21 +1894,23 @@ impl Threadbear {
     /// Inbox empties (another runner's can't yet: hibernation.md, "Or if inbox empties").
     fn snooze_menu_rows(&self, local: bool) -> Vec<MenuRow> {
         let now = rows::local_now();
-        let mut items: Vec<MenuRow> = rows::snooze_presets(&now)
-            .into_iter()
-            .map(|p| {
-                let row = MenuRow::item(p.title, p.symbol(), MenuAction::Hibernate(p.id));
-                if local {
-                    row.with_trailing(
-                        "tray",
-                        rows::OR_EMPTY_INBOX_TIP,
-                        MenuAction::HibernateOrEmptyInbox(p.id),
-                    )
-                } else {
-                    row
-                }
-            })
-            .collect();
+        let mut items: Vec<MenuRow> =
+            rows::snooze_presets(&now, self.settings.saved.last_hibernate_at_ms)
+                .into_iter()
+                .map(|p| {
+                    let row =
+                        MenuRow::item(p.title.as_ref(), p.symbol(), MenuAction::Hibernate(p.id));
+                    if local {
+                        row.with_trailing(
+                            "tray",
+                            rows::OR_EMPTY_INBOX_TIP,
+                            MenuAction::HibernateOrEmptyInbox(p.id),
+                        )
+                    } else {
+                        row
+                    }
+                })
+                .collect();
         // Only while a restart is waiting, so a thread holding it up can go
         // away now and come back after (`app.restartPending`).
         if self.client.restart().is_pending() {
@@ -1871,12 +1935,20 @@ impl Threadbear {
     }
 
     fn sort_menu_rows(&self) -> Vec<MenuRow> {
+        // Priority first goes by tasks, so only with the Tasks page on.
+        let tasks = self.task_workspace_on();
         std::iter::once(MenuRow::heading("Sort by"))
-            .chain(InboxOrder::ALL.into_iter().map(|order| {
-                let mut row = MenuRow::item(order.title(), order.symbol(), MenuAction::Sort(order));
-                row.checked = order == self.sidebar.order;
-                row
-            }))
+            .chain(
+                InboxOrder::ALL
+                    .into_iter()
+                    .filter(move |o| *o != InboxOrder::Priority || tasks)
+                    .map(|order| {
+                        let mut row =
+                            MenuRow::item(order.title(), order.symbol(), MenuAction::Sort(order));
+                        row.checked = order == self.sidebar.order;
+                        row
+                    }),
+            )
             .collect()
     }
 
@@ -2102,6 +2174,12 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// The popup menu open now, for a caller that wants to hear it close
+    /// (a Tasks view's unfinished chip goes with its menu).
+    pub(crate) fn find_open_menu_view(&self) -> Option<Entity<PopupMenu>> {
+        self.sidebar.menu.as_ref().map(|m| m.view.clone())
+    }
+
     pub(crate) fn open_row_menu(
         &mut self,
         id: String,
@@ -2261,7 +2339,11 @@ impl Threadbear {
                     };
                     let id = id.clone();
                     entity
-                        .update(cx, |this, cx| this.snooze_row(id, ms, false, window, cx))
+                        .update(cx, |this, cx| {
+                            this.settings.saved.last_hibernate_at_ms = Some(ms);
+                            this.settings.save();
+                            this.snooze_row(id, ms, false, window, cx);
+                        })
                         .ok();
                     true
                 })
@@ -2304,9 +2386,13 @@ impl Threadbear {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
         let mut sections = self.shown_sections(cx, now);
-        let drag_active = self.sidebar.section_drag.is_active();
-        let dragged_key = self.sidebar.section_drag.dragged_key();
-        if let Some(preview) = self.sidebar.section_drag.preview_order() {
+        let drag_active = self.sidebar.section_drag.active_on(DragSurface::Threads);
+        let dragged_key = self.sidebar.section_drag.dragged_key(DragSurface::Threads);
+        if let Some(preview) = self
+            .sidebar
+            .section_drag
+            .preview_order(DragSurface::Threads)
+        {
             let ordered = threadbear_core::section_drag::reorder_sections(
                 std::mem::take(Rc::make_mut(&mut sections)),
                 &preview,
@@ -2728,7 +2814,7 @@ impl Threadbear {
         self.sidebar.menu.as_ref().map(|m| {
             deferred(
                 anchored()
-                    .position(m.position)
+                    .position(self.dashed_menu_at().unwrap_or(m.position))
                     .snap_to_window_with_margin(px(8.))
                     .child(div().occlude().child(m.view.clone())),
             )
@@ -3064,7 +3150,13 @@ impl Threadbear {
                 .child(self.render_sort_button(p, cx))
                 .into_any_element()
         });
-        let drag = draggable.then_some((key, title, symbol, count));
+        let drag = draggable.then_some(HeadingDrag {
+            surface: DragSurface::Threads,
+            key,
+            title,
+            symbol,
+            count,
+        });
         self.section_heading_inner(
             key,
             title,
@@ -3140,9 +3232,9 @@ impl Threadbear {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "matches section_heading plus optional drag info for the Threads sidebar"
+        reason = "matches section_heading plus optional drag info for a sidebar whose sections reorder"
     )]
-    fn section_heading_inner(
+    pub(crate) fn section_heading_inner(
         &mut self,
         key: &str,
         title: &str,
@@ -3151,7 +3243,7 @@ impl Threadbear {
         folded: bool,
         foldable: bool,
         trailing: Option<AnyElement>,
-        drag: Option<(&'static str, &'static str, &'static str, usize)>,
+        drag: Option<HeadingDrag>,
         p: &Palette,
         on_toggle: impl Fn(&mut Threadbear, &mut Context<Threadbear>) + 'static,
         cx: &mut Context<Self>,
@@ -3251,10 +3343,10 @@ impl Threadbear {
                         )),
                 )
             });
-        let drag_marker = drag.map(|(drag_key, _, _, _)| {
+        let drag_marker = drag.map(|d| {
             self.sidebar
                 .section_drag
-                .heading_marker(drag_key)
+                .heading_marker(d.key)
                 .into_any_element()
         });
         h_flex()
@@ -3290,24 +3382,14 @@ impl Threadbear {
                     SharedString::from(format!("fold-{key}")),
                     tip
                 )
-                .when_some(
-                    drag,
-                    |btn, (drag_key, drag_title, drag_symbol, drag_count)| {
-                        btn.cursor_grab().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                this.section_heading_pressed(
-                                    drag_key,
-                                    drag_title,
-                                    drag_symbol,
-                                    drag_count,
-                                    e.position,
-                                    cx,
-                                );
-                            }),
-                        )
-                    },
-                )
+                .when_some(drag, |btn, drag| {
+                    btn.cursor_grab().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.section_heading_pressed(drag, e.position, cx);
+                        }),
+                    )
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if this.sidebar.section_drag.take_suppressed_click() {
                         return;
@@ -3328,7 +3410,11 @@ impl Threadbear {
 
     /// `InboxOrderMenu`: the sort button at the end of the Inbox heading.
     fn render_sort_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let order = self.sidebar.order;
+        // Priority first with the Tasks page off sorts as Needs you first.
+        let order = match self.sidebar.order {
+            InboxOrder::Priority if !self.task_workspace_on() => InboxOrder::NeedsYou,
+            order => order,
+        };
         self.render_inbox_menu_button(
             "sort-inbox",
             "arrow.up.arrow.down",
@@ -3832,9 +3918,16 @@ impl Threadbear {
             .event_watch
             .as_ref()
             .filter(|watch| mode == RowMode::Hibernating && !watch.stopped && !t.is_remote());
+        // The thread's most pressing open task, as a pill before the place
+        // (inbox_priority.rs): not on a nested thread's line, a watch's, or
+        // an archived row.
+        let task_pill = (child.is_none() && watch.is_none() && !t.is_archived())
+            .then(|| self.render_row_task_pill(&t.id, cx))
+            .flatten();
         let second_line = h_flex()
             .items_baseline()
             .gap(px(6.))
+            .children(task_pill)
             .child(match (watch, child) {
                 (Some(watch), _) => div()
                     .id(place_id)
@@ -4401,8 +4494,12 @@ impl Threadbear {
         let selected_sub = self.subagent.as_ref();
         let wakes = threadbear_core::inbox::wakes(&self.scheduled.list);
         let mut shown = self.shown_sections(cx, now);
-        let drag_active = self.sidebar.section_drag.is_active();
-        if let Some(preview) = self.sidebar.section_drag.preview_order() {
+        let drag_active = self.sidebar.section_drag.active_on(DragSurface::Threads);
+        if let Some(preview) = self
+            .sidebar
+            .section_drag
+            .preview_order(DragSurface::Threads)
+        {
             let ordered = threadbear_core::section_drag::reorder_sections(
                 std::mem::take(Rc::make_mut(&mut shown)),
                 &preview,
@@ -4567,7 +4664,7 @@ impl Threadbear {
             .iter()
             .map(|g| json!({ "title": g.title, "count": g.len, "folded": !self.sidebar.open_groups.contains(&self.group_fold_key(g)) }))
             .collect();
-        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "group": self.sidebar.group.name(), "groups": groups, "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key(), "stickySection": sticky_section, "scrollTop": scroll_top })
+        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "group": self.sidebar.group.name(), "groups": groups, "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key(DragSurface::Threads), "stickySection": sticky_section, "scrollTop": scroll_top })
     }
 
     /// `row` as `dump` shows the open thread (`selection`).
@@ -5270,6 +5367,9 @@ pub(crate) fn fill_menu(
                     fill_menu(sub, &children, entity2.clone(), thread2.clone(), window, cx)
                 },
             );
+            if let Some(tint) = row.tint {
+                menu = menu.last_icon_color(tint);
+            }
             continue;
         }
         let action = row.action.clone();
@@ -5289,6 +5389,9 @@ pub(crate) fn fill_menu(
             });
         if let Some(symbol) = symbol {
             item = item.icon(symbol);
+        }
+        if let Some(tint) = row.tint {
+            item = item.icon_color(tint);
         }
         if let Some(detail) = row.detail {
             item = item.detail(detail);
@@ -5800,11 +5903,18 @@ pub(crate) fn automation(
                         .menu
                         .as_ref()
                         .ok_or_else(|| format!("no menu showing to pick {title:?}"))?;
-                    let row = m
-                        .rows
-                        .iter()
-                        .find(|r| r.title == title)
-                        .ok_or_else(|| format!("no row {title}"))?;
+                    // "Priority > High": a line in a submenu, by its path.
+                    let mut rows = &m.rows;
+                    let mut found = None;
+                    for part in title.split(" > ") {
+                        let row = rows
+                            .iter()
+                            .find(|r| r.title == part)
+                            .ok_or_else(|| format!("no row {part}"))?;
+                        rows = &row.children;
+                        found = Some(row);
+                    }
+                    let row = found.ok_or_else(|| format!("no row {title}"))?;
                     // `trailing`: the line's button at its right end instead
                     // (the Hibernate presets' "Or if inbox empties").
                     let action = if cmd["trailing"].as_bool() == Some(true) {

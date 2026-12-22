@@ -41,8 +41,8 @@ export const quietInboxPart = {
     const seq = this.looseEndsCard(st);
     if (seq === undefined) return;
     if (turnVisualOrPinWhy(this, st, seq, '')) return;
-    // One of Mike's tasks closes when he archives it: his to put away.
-    if (this.taskWaitWhy?.(rec.id, [])) return;
+    // One of Mike's tasks was finished here: his to tick off.
+    if (this.taskWaitWhy?.(rec.id)) return;
     let ends: LooseEnd[];
     try {
       // The done card's own check of this card, if it's going (looseEnds).
@@ -54,7 +54,7 @@ export const quietInboxPart = {
     }
     // Git took a moment. Anything since (a message, a new turn, Mike or a
     // schedule putting it away, the runner stopping) decides instead.
-    if (rt.deleted || this.stopping || rt.turn || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox') return;
+    if (rt.deleted || this.stopping || rt.turn || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox' || this.taskWaitWhy?.(rec.id)) return;
     // Anything left open, or a check-in it booked (that brings it back by
     // itself), keeps it in the inbox.
     delete rt.quietOnceChildrenDone;

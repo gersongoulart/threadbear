@@ -43,6 +43,31 @@ export const messageButton = v.object({
   failed: v.optional(v.string()),
 });
 
+// What a note row's pill shows on the phones and the website (API 149): its
+// kind (icon and colour), amber or not, the bold headline, the quieter words
+// after it and the facts its box lists, label over value. The runner works
+// it out from the note's sentence as the Mac does (runner/src/note-card.ts;
+// docs/protocol/moves.md, "Messages"); a row without one is a plain pill.
+// API 165: `full`, what the box says when it isn't the note's whole text (the
+// sentence alone, its other lines being the pill and the facts), and the
+// kind `model` (a cpu), which went as "other" before.
+export const NOTE_CARD_KINDS = ['hibernate', 'wake', 'archive', 'inbox', 'schedule', 'login', 'folder', 'outside', 'saved', 'model', 'other'] as const;
+export type NoteCardKind = (typeof NOTE_CARD_KINDS)[number];
+const noteCardFields = {
+  warning: v.optional(v.boolean()),
+  headline: v.string(),
+  detail: v.optional(v.string()),
+  facts: v.optional(v.array(v.object({ label: v.string(), value: v.string() }))),
+  full: v.optional(v.string()),
+};
+export const noteCard = v.object({
+  kind: v.union(v.literal('hibernate'), v.literal('wake'), v.literal('archive'), v.literal('inbox'), v.literal('schedule'), v.literal('login'), v.literal('folder'), v.literal('outside'), v.literal('saved'), v.literal('model'), v.literal('other')),
+  ...noteCardFields,
+});
+// As a runner sends it: a kind this backend doesn't know is kept as "other"
+// (sync.ts fitNoteCard) rather than refusing the batch.
+export const noteCardSent = v.object({ kind: v.string(), ...noteCardFields });
+
 export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()), backup: v.optional(v.record(v.string(), v.boolean())), folderKept: v.optional(v.boolean()) });
 // API 107: the runner's default pool, login, model per provider and effort per
 // provider, for the phone's model picker and new-thread defaults.
@@ -70,6 +95,9 @@ export const taskActivityFields = {
   by: v.union(v.literal('you'), v.literal('agent'), v.literal('librarian')),
   createdAt: v.string(),
   threadId: v.optional(v.string()),
+  // The agent's provider and model, on an agent's change.
+  provider: v.optional(v.string()),
+  model: v.optional(v.string()),
 };
 export const taskActivityItem = v.object(taskActivityFields);
 export const taskActivityPage = v.object({ items: v.array(taskActivityItem), before: v.optional(v.string()) });
@@ -100,20 +128,42 @@ export const projectTaskFields = {
   createdAt: v.string(),
   updatedAt: v.string(),
   closedAt: v.optional(v.string()),
+  // API 153: the fields phone:createTask left for the runner's model to fill
+  // in (autoFields, docs/protocol/projects.md "Tasks"). The runner fills them
+  // once and its next write drops this; an older runner may send it back.
+  autoFill: v.optional(v.array(v.string())),
 };
 export const projectTask = v.object(projectTaskFields);
 
+export const taskBadgeValidator = v.object({ count: v.number(), tone: v.union(v.literal('amber'), v.literal('red')) });
+// API 164: a pill per saved view holding a badge colour, the open tasks it
+// matches (runner/src/task-badge.ts taskBadges; docs/protocol/task-workspace.md,
+// "The Tasks badge"). The heartbeat's handler keeps it to what keepTaskBadges allows.
+export const TASK_BADGES_MAX = 3;
+export const TASK_BADGE_VIEW_MAX = 40;
+export const taskBadgesValidator = v.array(v.object({ color: v.union(v.literal('red'), v.literal('amber'), v.literal('blue')), count: v.number(), view: v.string() }));
+// API 161: the open tasks of the user's an agent says it finished, each with
+// the thread whose Done card it's waiting on (docs/protocol/task-workspace.md,
+// "Closing on the done card").
+export const AGENT_FINISHED_MAX = 100;
+export const agentFinishedValidator = v.array(v.object({ taskId: v.string(), threadId: v.string() }));
+// API 158: the Mac's saved task views, the whole list. Each view is open
+// (`v.any()`): a view keeps keys, clauses and "or" groups a newer app wrote, so
+// saveUserPrefs checks only its shape and size (runner/src/task-view-limits.ts).
+const taskViewsPref = v.array(v.any());
 export const userPrefsPatch = v.object({
   recentSlash: v.optional(v.array(v.string())),
   lastPicker: v.optional(lastPickerPrefs),
   accent: v.optional(v.string()),
   dictationWords: v.optional(v.array(v.string())),
+  taskViews: v.optional(taskViewsPref),
 });
 export const userPrefsSnapshot = v.object({
   recentSlash: v.optional(v.array(v.string())),
   lastPicker: v.optional(lastPickerPrefs),
   accent: v.optional(v.string()),
   dictationWords: v.optional(v.array(v.string())),
+  taskViews: v.optional(taskViewsPref),
   revs: v.record(v.string(), v.number()),
 });
 // API 104: a Codex login's usage resets (with when they were read, so the
@@ -187,6 +237,11 @@ export const threadFields = {
         // one per option: the Mac's relay card draws the answers as rows with
         // these under them, as it does for its own runner's threads. Since API 64.
         optionNotes: v.optional(v.array(v.string())),
+        // A rule card's change in parts (the runner's rule-cards.ts), which an
+        // app draws in a block of its own in place of the ask's words: the
+        // question, the rule line taken out and the lines put in, each plain
+        // text. The words in `action` say all of it too. Since API 150.
+        rule: v.optional(v.object({ title: v.string(), remove: v.optional(v.array(v.string())), add: v.optional(v.array(v.string())) })),
         suggested: v.optional(v.number()),
         links: v.optional(v.array(v.object({ title: v.string(), url: v.string() }))),
         ticked: v.optional(v.boolean()),
@@ -203,6 +258,9 @@ export const threadFields = {
   nextPick: v.optional(v.literal('one')),
   // Index into `next` of the agent's recommendation when nextPick is "one" (API 103).
   nextSuggested: v.optional(v.number()),
+  // Why each of `next` is suggested, the muted line under its row (API 163):
+  // parallel to `next`, "" for a row without one.
+  nextNotes: v.optional(v.array(v.string())),
   // The done card's loose ends (docs/protocol/threads.md, "Loose ends"; experiment
   // looseEnds), since API 73: what the runner found still open on a thread
   // whose last turn needs nothing, for the phone's done card. kind is
@@ -213,12 +271,12 @@ export const threadFields = {
   // The done card's Tasks strip (docs/protocol/task-workspace.md, "On the
   // phone and the website"), since API 145, only with the Tasks experiment
   // on: the user's tasks an agent finished here, which close when they
-  // archive it unless unticked (`on`), and each "Track: " row of `next`,
-  // with the number it was added as once it has been.
+  // archive it unless unticked (`on`). `offers` (its "Track: " rows) was
+  // retired on 18 Dec 2026 and is no longer written; kept for old rows.
   doneTasks: v.optional(
     v.object({
       closes: v.array(v.object({ taskId: v.string(), number: v.number(), title: v.string(), on: v.boolean() })),
-      offers: v.array(v.object({ text: v.string(), number: v.optional(v.number()) })),
+      offers: v.optional(v.array(v.object({ text: v.string(), number: v.optional(v.number()) }))),
     }),
   ),
   // The turn (its id's first 8 characters, as message rows have it) that
@@ -267,6 +325,22 @@ export const threadFields = {
   // carries on by itself once the runner can, since API 34: the phone's
   // row says "Waiting for connection" rather than Failed.
   waitingForNetwork: v.optional(v.object({ since: v.string() })),
+  // A council under way in the thread, for the stage bar the phone and the
+  // website draw (docs/protocol/threads.md, "A council"), since API 157:
+  // its stage, when it started, the attack round when there's a third,
+  // whether it's finishing early, whether Finish now still does anything,
+  // and a few words per model. A string stage, so a newer one doesn't turn
+  // the row down.
+  council: v.optional(
+    v.object({
+      stage: v.string(),
+      startedAt: v.string(),
+      round: v.optional(v.number()),
+      finishing: v.optional(v.boolean()),
+      canFinish: v.optional(v.boolean()),
+      models: v.array(v.object({ name: v.string(), status: v.string(), active: v.optional(v.boolean()), out: v.optional(v.boolean()) })),
+    }),
+  ),
   // What it's waiting on, worked out by its runner for every app to draw
   // (docs/protocol/needs-you.md, "Wait state"). Since API 99; a string, so a
   // state a newer runner adds doesn't turn the row down.
@@ -325,10 +399,9 @@ export const threadFields = {
 // (archived). A starred thread that's snoozed stays in "inbox", as Starred
 // is at the top of the phone's inbox.
 // A following runner's failed update to main, in its heartbeat (API 91).
-// A runner's own screen (API 132, experiment runnerScreens): state one of
-// off, starting, needs-permission, on, failed; needs of screen and input;
-// message at most 200 bytes; host a DNS name; port (API 133) 1 to 65535
-// (sync.ts screenOf checks them).
+// A runner's own screen (API 132, the runner screens experiment, taken
+// out on 19 Dec 2026): an older runner's heartbeat may still send it, and a
+// row may still hold one, so both still take it. Nothing reads it.
 export const screenKept = v.object({ state: v.string(), needs: v.optional(v.array(v.string())), message: v.optional(v.string()), host: v.optional(v.string()), port: v.optional(v.number()) });
 
 export const updateFailedValidator = v.object({
@@ -347,10 +420,15 @@ export const moveStates = ['asking', 'ready', 'packing', 'unpacking', 'claimed',
 // Named as well as the default, so the state machines (machines.ts) can be
 // defined against it.
 export const appSchema = defineSchema({
+  // Keep the PNG off the rows the Live pages list reads.
+  artifactCards: defineTable({ png: v.bytes() }),
+
   // One current version of each uploaded HTML artifact (API 109, file storage +
   // private/public visibility since API 110, optional component tables since API 121).
   // Legacy rows keep inline `html` and default to public; new rows store bytes in `_storage`.
   artifacts: defineTable({
+    previewId: v.optional(v.id('artifactCards')),
+    previewVersion: v.optional(v.number()),
     slug: v.string(),
     title: v.string(),
     html: v.optional(v.string()),
@@ -463,10 +541,24 @@ export const appSchema = defineSchema({
     // runner/src/fix-update.ts): the main Mac's runner starts the fix thread
     // there, rather than this runner asking it to on a card.
     updateFailed: v.optional(updateFailedValidator),
-    // Its own screen (API 132, experiment runnerScreens; runner/src/screen.ts),
-    // as its heartbeat last said, cut to fit (sync.ts screenOf).
+    // Its own screen, from the runner screens experiment (taken out): left on
+    // older rows until their runner's next heartbeat, which drops it.
     screen: v.optional(screenKept),
     taskWorkspace: v.optional(v.boolean()),
+    // API 159: it reads the website's saved view sentences (a `parseView`
+    // command, phone:parseView). Only with taskWorkspace; never a box's.
+    parseView: v.optional(v.boolean()),
+    // API 148: how many open tasks are overdue, due today or urgent, and red
+    // when any is overdue (runner/src/task-badge.ts), for the Tasks button on
+    // the phone and the website. Absent when none is.
+    taskBadge: v.optional(taskBadgeValidator),
+    // API 164: the saved views' badges, red, amber, blue (taskBadgesValidator).
+    // [] when the views hold badges that count nothing, or none any more;
+    // absent from a runner before, or with Tasks off.
+    taskBadges: v.optional(taskBadgesValidator),
+    // API 161: the tasks the phone's and website's Tasks say "Agent finished"
+    // on, at most AGENT_FINISHED_MAX. Absent when none is or Tasks is off.
+    agentFinished: v.optional(agentFinishedValidator),
     // Its active schedules have been copied to scheduleWakes (API 45), once.
     wakesSeeded: v.optional(v.boolean()),
     // How a Mac app reaches this runner to open one of its threads (API 12):
@@ -870,6 +962,224 @@ export const appSchema = defineSchema({
     .index('by_runner_at', ['runnerId', 'at'])
     .index('by_unattached', ['attachedAt', 'at']),
 
+  // The archive's text (convex/archive.ts, API 151; docs/archive-search-plan.md
+  // stage 2): files of each thread's scrubbed events, uploaded by the runner
+  // that ran them through /archive/upload, whatever its key, owner's too.
+  // Apart from the pictures' records and allowance (storageOwners,
+  // runnerStorage) on purpose: archive bytes are never charged to, or given
+  // back to, the picture allowance.
+  //
+  // One upload: its one-use ticket, then the file it stored, counted at its
+  // real size (at least MIN_TEXT_CHARGE) from the moment it's stored.
+  // Attached once a row names it; one never attached in a day is deleted and
+  // given back (archiveFiles.ts pruneTextUploads). The row stays a day
+  // whatever happens to its file, as the hourly count of URLs counts it.
+  archiveUploads: defineTable({
+    ticketHash: v.string(),
+    runnerId: v.string(),
+    // The runnerKeys row that asked (a ticket dies with its key); none for the owner key.
+    keyId: v.optional(v.id('runnerKeys')),
+    issuedAt: v.number(),
+    usedAt: v.optional(v.number()),
+    claim: v.optional(v.string()),
+    storageId: v.optional(v.id('_storage')),
+    bytes: v.optional(v.number()),
+    attachedAt: v.optional(v.number()),
+    // A ticket for text Convex held before (API 152), for the thread and the
+    // stretch's end it names: the thread's mark said so as it was asked for
+    // (past its throughSeq, at or below its `high`), and says so again as
+    // the file arrives, so it may go past the limit, up to the re-send
+    // ceiling (archiveFiles.ts). Its file not named within TEXT_TICKET_MS
+    // is deleted then (archive.ts expireResend), not a day later.
+    resend: v.optional(v.object({ threadId: v.string(), toSeq: v.number() })),
+    // What the upload is (stage 3): a text file or an index segment's part,
+    // counted as that kind in archiveUsage (archiveFiles.ts countArchive).
+    // None (stage 2's tickets): text.
+    kind: v.optional(v.union(v.literal('text'), v.literal('index'))),
+    // An index part's ticket (stage 3, archive:indexUploadUrl): the live
+    // segments the put it's for will replace, deduped and sorted (none or
+    // empty: a segment where there's none now). The room rule goes by it
+    // (archiveFiles.ts indexRoom).
+    replaces: v.optional(v.array(v.id('archiveSegments'))),
+    // An index part's put (the runner's own name for one try at a put) and
+    // the size its ticket asked for. Whether it's in flight is the runner's
+    // staging record's to say (archiveStaging), never these.
+    put: v.optional(v.string()),
+    asked: v.optional(v.number()),
+    // An index part stored and not in a segment: when it's deleted and given
+    // back (an hour on, archive.ts expireIndexUpload, and pruneFiles's sweep
+    // if that never ran). Only that: set as it's stored, cleared as it's
+    // attached, dropped, discarded or expired. Read only with
+    // `.gt('expireAt', ...)`: an unset field sorts before every number.
+    expireAt: v.optional(v.number()),
+  })
+    .index('by_hash', ['ticketHash'])
+    .index('by_runner_issued', ['runnerId', 'issuedAt'])
+    .index('by_storageId', ['storageId'])
+    .index('by_issued', ['issuedAt'])
+    .index('by_expireAt', ['expireAt']),
+  // The one index put a runner has in flight (stage 3, piece B;
+  // archiveFiles.ts indexRoom), at most one row a runner: its name, the
+  // live segments it replaces, its tickets not yet stored (each counted at
+  // the size it asked for until `until`, when it can no longer be used:
+  // dead from then, pruned at the next write) and its parts stored and not
+  // yet in a segment (at their charge). At most PUT_MAX_PARTS of both. A
+  // ticket for another put drops it; a part attached, dropped, discarded or
+  // expired leaves it; it goes once nothing's left in it.
+  archiveStaging: defineTable({
+    runnerId: v.string(),
+    put: v.string(),
+    replaces: v.array(v.id('archiveSegments')),
+    tickets: v.array(v.object({ upload: v.id('archiveUploads'), asked: v.number(), until: v.number() })),
+    parts: v.array(v.object({ upload: v.id('archiveUploads'), bytes: v.number() })),
+  }).index('by_runnerId', ['runnerId']),
+  // A runner's index segments in Convex (stage 3, piece B;
+  // docs/archive-search-plan.md): each covers its runner's text from t0 up
+  // to t1 (ms, t1 not in it; null, no end yet), built from the stretches
+  // with `rev` at most builtRev. Live until retireAt is set; then its files
+  // go. Written only by putSegment (archive.ts), one a put. Every scan of
+  // by_retireAt is written `.gt('retireAt', 0)` first: an unset field sorts
+  // before every number, so without it a scan matches every live segment.
+  // by_runner_retire_t0 with `.eq('retireAt', undefined)` is a runner's live
+  // ones in t0 order.
+  archiveSegments: defineTable({
+    runnerId: v.string(),
+    // The put that wrote it and the segments it replaced (sorted): a put's
+    // answer is given again, when it's lost, only to the same call. Required
+    // with no migration: no runner puts a segment before S6, so no row
+    // without it can exist.
+    put: v.string(),
+    replaces: v.array(v.id('archiveSegments')),
+    t0: v.number(),
+    t1: v.union(v.number(), v.null()),
+    builtRev: v.number(),
+    // The runner's own count of its builds (it never orders anything here).
+    buildSeq: v.number(),
+    // Its files, and their bytes as counted in archiveUsage (indexFiles,
+    // indexBytes): each part's charge, at least 4 KiB (front.bytes is its length).
+    parts: v.number(),
+    bytes: v.number(),
+    at: v.number(),
+    retireAt: v.optional(v.number()),
+    // Its header's fields the columns above don't have (runner/src/archive-segment.ts
+    // SegmentHeader; dictStart is always SLOT_BYTES), read from part 0 at the
+    // put: a search opens the segment from these and the columns, never
+    // fetching its front. `bytes` here is the segment's real length (the
+    // header's); the `bytes` column above is its charge, which is more when
+    // the last part is under 4 KiB.
+    front: v.object({ format: v.number(), tokenizer: v.string(), rules: v.number(), seed: v.number(), docs: v.number(), tokens: v.number(), slots: v.number(), postingsStart: v.number(), bytes: v.number() }),
+  })
+    .index('by_runner_retire_t0', ['runnerId', 'retireAt', 't0'])
+    .index('by_retireAt', ['retireAt']),
+  // One file of a segment, `part` from 0 (PART_BYTES each but the last).
+  archiveSegmentFiles: defineTable({
+    segmentId: v.id('archiveSegments'),
+    part: v.number(),
+    storageId: v.id('_storage'),
+    bytes: v.number(),
+  })
+    .index('by_segment', ['segmentId', 'part'])
+    .index('by_storageId', ['storageId']),
+  // A file of one thread's events fromSeq..toSeq (one stretch, `part` of
+  // `parts` when too big for one file), in archive-format.ts's layout.
+  archiveText: defineTable({
+    threadId: v.string(),
+    runnerId: v.string(),
+    fromSeq: v.number(),
+    toSeq: v.number(),
+    part: v.number(),
+    parts: v.number(),
+    storageId: v.id('_storage'),
+    // As stored, read from the file, never the runner's word.
+    bytes: v.number(),
+    events: v.number(),
+    sha256: v.string(),
+    // redaction.ts SCRUB_RULES_VERSION its text was scrubbed under, and archive-format.ts's version.
+    rules: v.number(),
+    format: v.number(),
+    at: v.number(),
+    // The runner whose addText stored it (stage 3): never changed, a move
+    // included (runnerId says whose it is now). None: stage 2's, before this.
+    uploadedBy: v.optional(v.string()),
+    // The deployment's archive revision its addText took (archiveCounters
+    // `rev`): newer rows have higher ones. None: stage 2's, read as 0.
+    rev: v.optional(v.number()),
+  })
+    .index('by_thread_seq', ['threadId', 'fromSeq', 'part'])
+    .index('by_storageId', ['storageId'])
+    .index('by_runnerId', ['runnerId']),
+  // How far each thread's text is uploaded: every seq up to throughSeq is in
+  // a file or had nothing to keep, but for `holes`. Moves with the thread.
+  archiveMarks: defineTable({
+    threadId: v.string(),
+    runnerId: v.string(),
+    throughSeq: v.number(),
+    // The rules its last upload was scrubbed under: older, the runner uploads it again.
+    rules: v.optional(v.number()),
+    // Stretches up to throughSeq the archive doesn't hold and nobody will
+    // upload again (archiveFiles.ts addHole): a move-in's gap before its
+    // note, a file a move had no room for. Never a silent hole. `mixed`:
+    // past MAX_HOLES two were joined, so some of it may be stored after all.
+    holes: v.optional(v.array(v.object({ from: v.number(), to: v.number(), mixed: v.optional(v.boolean()) }))),
+    // The end of the furthest stretch of this runner's text Convex has
+    // stored files of (API 152; none: none known, as stage 2's marks). A
+    // stretch past throughSeq and up to it is text Convex held before, sent
+    // again (a redo), which the limit holds back less (archiveFiles.ts
+    // archiveRoom). Only this runner's stored files raise it (an empty
+    // stretch doesn't, nor does another runner's mark mid-move), and a move
+    // clears it as it reaches the thread's text. The other runner's files a
+    // move gives it are its own after that, so a drop of them can raise it
+    // again: re-sends over seqs it never sends, bounded by its allowance
+    // like anything it stores. A runner's drop keeps the mark (`keep`), at -1 when
+    // nothing's left, so this stays; a thread cleared, a runner purged, a
+    // thread made private or an older runner's drop deletes it.
+    high: v.optional(v.number()),
+    // The `rev` of the thread's newest stored stretch (stage 3; none: 0).
+    // Kept through a drop to -1, as `high` is, and through a move (its
+    // rows keep their stamps).
+    rev: v.optional(v.number()),
+    updatedAt: v.number(),
+  })
+    .index('by_threadId', ['threadId'])
+    .index('by_runner_thread', ['runnerId', 'threadId']),
+  // The archive's deployment-wide counters (stage 3): `rev`, the newest
+  // revision an addText took, and `num`, the last thread number given.
+  // A row each, made at first use; only ever raised.
+  archiveCounters: defineTable({
+    name: v.union(v.literal('rev'), v.literal('num')),
+    value: v.number(),
+  }).index('by_name', ['name']),
+  // Each archived thread's number (stage 3; the index's segments name
+  // threads by it): given once, by addText or archive:nums, from the `num`
+  // counter, so never two threads one number. The thread's, not a
+  // runner's: a move keeps it. Deleted with the thread's rows (clearRows)
+  // and its runner's purge; a number is never given again.
+  archiveNums: defineTable({
+    threadId: v.string(),
+    num: v.number(),
+  })
+    .index('by_threadId', ['threadId'])
+    .index('by_num', ['num']),
+  // The owner's limits for the archive (archive:setLimits, API 152): one row,
+  // or none for the defaults (archiveFiles.ts DEFAULT_TEXT_LIMIT).
+  archiveSettings: defineTable({
+    textLimit: v.number(),
+    updatedAt: v.number(),
+  }),
+  // Each runner's archive bytes and files in storage (a row a runner, so
+  // runners don't write one row at once), and whether the owner lets a
+  // runner key upload at all. The deployment's total is their sum.
+  archiveUsage: defineTable({
+    runnerId: v.string(),
+    // Text files (stage 2's, and every upload with no kind).
+    bytes: v.number(),
+    files: v.number(),
+    // Index segments' parts (stage 3); none: 0.
+    indexBytes: v.optional(v.number()),
+    indexFiles: v.optional(v.number()),
+    allowed: v.optional(v.boolean()),
+  }).index('by_runnerId', ['runnerId']),
+
   // A phone's photo uploads (phone:imageUploadUrl, convex/http.ts
   // /phone/upload): the one-use ticket, and once it's used the file it
   // stored, so the photo is that phone token's. A command takes only its own
@@ -1006,6 +1316,9 @@ export const appSchema = defineSchema({
     // Why the runner sent its own message (origin "runner"), a few words
     // (since API 98): the header of its quiet note, as the Mac draws it.
     wakeReason: v.optional(v.string()),
+    // What a note's pill shows on the phones and the website (since API
+    // 149), only on a note row (sync.ts fitNoteCard).
+    noteCard: v.optional(noteCard),
     at: v.string(),
     pagedAt: v.optional(v.number()),
     // The runner key's runner that wrote it, so past its message budget its
@@ -1034,7 +1347,7 @@ export const appSchema = defineSchema({
     // interrupt and call (API 44) come only from the main Mac's runner (relay.ts queueCommand).
     // save only from the backend, for a thread's box before it sleeps (boxService.ts askToSave).
     // quickAsk is legacy (retained so existing rows still validate on deploy).
-    kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save')),
+    kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save'), v.literal('parseView')),
     args: v.any(),
     // The phone or browser token that queued it (phone.ts queue), so only that
     // token can cancel it, and its runner runs it only while that token is
@@ -1065,7 +1378,7 @@ export const appSchema = defineSchema({
     // it shows as failed, and its runner's late finish still says how it went.
     lapsedAt: v.optional(v.number()),
     resultThreadId: v.optional(v.string()), // for create, once it lands
-    result: v.optional(v.string()), // a call's answer as JSON text (API 44), from an allow-listed method (relay.ts CALLS); a slashCommands list (API 62); a design review for the phone (API 86)
+    result: v.optional(v.string()), // a call's answer as JSON text (API 44), from an allow-listed method (relay.ts CALLS); a slashCommands list (API 62); a design review for the phone (API 86); a parseView answer (API 159)
     // What it wakes of a sleeping box (boxHooks.ts wakeLevelOf): 1 an asleep
     // one, 2 an archived one too. None for a box's own save.
     wakeLevel: v.optional(v.number()),
@@ -1553,19 +1866,24 @@ export const appSchema = defineSchema({
     .index('by_runner_thread', ['runnerId', 'threadId']),
   // Each project's tasks and open questions (API 122), keyed like
   // projects by (runnerId, id). docs/protocol/projects.md, "Tasks".
-  projectTasks: defineTable({ runnerId: v.string(), ...projectTaskFields })
+  // `changedMs` (API 160): Convex's time at each write, so the runner
+  // follows only what changed (sync:projectTasksSince). Never sent out.
+  projectTasks: defineTable({ runnerId: v.string(), changedMs: v.optional(v.number()), ...projectTaskFields })
     .index('by_runner_closedAt', ['runnerId', 'closedAt'])
     .index('by_runner_id', ['runnerId', 'id'])
-    .index('by_runner_project_closedAt', ['runnerId', 'projectId', 'closedAt']),
+    .index('by_runner_project_closedAt', ['runnerId', 'projectId', 'closedAt'])
+    .index('by_runner_changed', ['runnerId', 'changedMs']),
 
   // One row: cross-device user preferences synced across Mac, iPhone and
   // Android (API 118): recent slash commands, last-used new-thread picker
-  // choices, accent colour, and dictation custom words, with per-field `revs`.
+  // choices, accent colour, and dictation custom words, with per-field `revs`;
+  // from API 158 the Mac's saved task views too.
   userPrefs: defineTable({
     recentSlash: v.optional(v.array(v.string())),
     lastPicker: v.optional(lastPickerPrefs),
     accent: v.optional(v.string()),
     dictationWords: v.optional(v.array(v.string())),
+    taskViews: v.optional(taskViewsPref),
     revs: v.optional(v.record(v.string(), v.number())),
   }),
 

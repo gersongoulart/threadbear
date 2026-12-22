@@ -264,6 +264,23 @@ export type ContextUsage = {
 // saved permissionMode (e.g. Full access held on Auto).
 export type OutsideMark = { source: string; since: string; savedMode?: PermissionMode };
 
+// Where a running council is up to (ThreadSummary.council): its stage
+// (alone: the seats working on their own; measuring: a measurement being
+// picked, written or run; attacks: the seats reading each other; chair: a
+// fresh chair deciding), when it started (apps tick the time themselves),
+// the attack round when there's a third, whether the user finished it
+// early, whether Finish now still does anything, and a few runner-written
+// words per model ("Codex answered", "Grok running Evidence 1").
+type CouncilStage = 'alone' | 'measuring' | 'attacks' | 'chair';
+export type CouncilProgress = {
+  stage: CouncilStage;
+  startedAt: string;
+  round?: number;
+  finishing?: true;
+  canFinish?: true;
+  models: { name: string; status: string; active?: true; out?: true }[];
+};
+
 export type ThreadSummary = {
   id: string;
   title: string;
@@ -316,6 +333,11 @@ export type ThreadSummary = {
   // (docs/protocol/needs-you.md, "Wait state"; runner/src/wait-state.ts).
   // Absent from runners before 23 Nov: apps fall back to their own rule.
   waitState?: WaitState;
+  // A council under way in this thread (docs/protocol/threads.md, "A
+  // council"), for the stage bar every app draws while it runs: absent
+  // otherwise. The thread is parked idle meanwhile, so apps show the bar on
+  // this, not on the thread being busy.
+  council?: CouncilProgress;
   archivedAt?: string;
   // Who archived it and, from the done card's Archive menu, the user's word
   // on how it went; only while archivedAt is set (Who archived a thread).
@@ -503,8 +525,9 @@ export type ProjectIcon = {
   image?: ImageRef; // a copy in the runner's data dir, at most 256 px
   symbol?: string; // an SF Symbol name, when there's no picture
   from?: string; // the file the picture was copied from
-  // librarian: found by itself and kept up to date; mike or agent: chosen,
-  // and left alone until set back to automatic.
+  // librarian: found by itself and kept up to date; mike: chosen, and left
+  // alone until set back to automatic; agent: the same until the repo gets
+  // a new icon of its own (docs/protocol/projects.md, "Icons").
   by: ProjectMaker;
   updatedAt: string;
 };
@@ -924,6 +947,11 @@ export type EventBody =
   // runner turn finished with queued messages left to answer.
   | { type: 'assistant.text'; itemId: string; text: string; summary?: true; givesWay?: true; narration?: true; final?: true; part?: number }
   | { type: 'reasoning'; itemId: string; text: string }
+  // The agent's harness saying in its reply that the login ran out (Antigravity's
+  // "⚠ Third-party quota reached. ... Resets in 77h19m34s."), in place of the
+  // assistant.text it streamed as: kept for debugging, never shown, as the
+  // pool's note says it (docs/protocol/events.md).
+  | { type: 'usage.banner'; itemId: string; text: string }
   | { type: 'tool.call'; itemId: string; name: string; kind: ToolKind; title: string; input: Record<string, unknown> }
   | {
       type: 'tool.result';
@@ -978,6 +1006,9 @@ export type EventBody =
       asks?: OpenAsk[];
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
+      // Why each of `next` is suggested, the muted line under its row: parallel
+      // to it, "" for a row without one, only when one has a why.
+      nextNotes?: string[];
       // "one" when the follow-ups are mutually exclusive directions to choose between; absent means "any" (multi-pick).
       nextPick?: 'one';
       // Index into `next` of the agent's recommendation when nextPick is "one".
@@ -999,8 +1030,9 @@ export type EventBody =
   // backend gets (sync.ts toMessageDoc), so another Mac, the phone and the
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
-  // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; fork?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  // someone's own (restart.ts). startedThreadId: a follow-up on the done
+  // card was started in this new thread (threads.carryOn), for the app to link.
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; fork?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean; startedThreadId?: string }
   | { type: 'error'; message: string; loginNotice?: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
@@ -1044,14 +1076,27 @@ export type NeedsWho = 'you' | 'nothing';
 // (suggested, an index into options) marked; he can always write his own.
 // optionNotes: with one reply, what each option does if Mike picks it, in
 // the options' order ("" for none); the card draws them under the labels.
-export type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] };
+export type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[]; rule?: AskRule };
+// A rule ask's change in parts (rule-cards.ts), for an app that draws it in
+// a block of its own rather than as the ask's words, which say the same:
+// the question, the rule line taken out and the lines put in. Each is drawn
+// as plain text, never Markdown. Only the runner makes one. It goes to the
+// backend too (API 150), for another Mac; the phone and the website still
+// draw the words.
+export type AskRule = { title: string; remove?: string[]; add?: string[] };
 // Somewhere to go to do or judge an ask: a web page, or a file or folder
 // on this Mac (an absolute or ~ path). The app shows each as a button.
 export type AskLink = { title: string; url: string };
 // Which of the open card's asks a message answers, and how, so the app
 // can show the answers as answers rather than as text Mike wrote. The
 // agent only ever sees the message's text.
-export type AskAnswer = { action: string; answer: string };
+// `rule`: the parts of a rule card the app drew in place of its words, as
+// sent with the answer (threads.send), so the runner can check them against
+// the proposal before the answer does anything. `extras`: the app drew more
+// of the ask than its words (or parts) and buttons (a reason, a note under a
+// button, a link), which a rule card has none of. Neither is stored with the message.
+// `options`: the buttons it drew for the ask.
+export type AskAnswer = { action: string; answer: string; options?: string[]; rule?: AskRule; extras?: true };
 export type OpenAsk = Ask & { ticked?: true };
 
 export type PersistedEvent = Envelope & EventBody;
@@ -1120,6 +1165,17 @@ export type Schedule = {
 // itself (the resume after a restart), or a schedule (schedules.ts).
 // How a message one thread's agent sends another starts (threadbear-mcp.ts).
 // The app parses it into a card; the runner knows it isn't from Mike.
+// The Done card's "Start it in a new thread" (threads.carryOn,
+// docs/protocol/connection.md): the backend API that carries it to another
+// runner (a `create` with `carryOn`, and phone:carryOn), its refusal when the
+// row isn't on the card any more, and the longest row text a command takes.
+export const CARRY_ON_API_VERSION = 166;
+export const CARRY_ON_GONE = "That follow-up isn't on the card any more.";
+// A follow-up's thread still on a draining runner: refused as `busy` until it
+// has moved (round-two review, 21 Dec 2026), here, on a forward and from a phone.
+export const CARRY_ON_MOVING = "This thread is moving to the updated runner. Try again in a moment.";
+export const CARRY_ON_TEXT_MAX = 2000;
+
 export const AGENT_MESSAGE_PREFIX = '[Sent by the agent in the thread ';
 // How the `then` of a thread's own move_thread starts: the agent's note to
 // itself for after the move, which the app also draws as a card.
@@ -1180,7 +1236,7 @@ export type WatchView = {
   until: string;
   person?: string;
   photo?: string;
-  sources: { kind: 'slack' | 'email' | 'github' | 'thread'; label: string; url?: string; threadId?: string; status?: string; checkedAt?: string; condition?: string; directMessage?: true }[];
+  sources: { kind: 'slack' | 'email' | 'chat' | 'github' | 'thread'; label: string; url?: string; threadId?: string; status?: string; checkedAt?: string; condition?: string; directMessage?: true }[];
   stopped?: true;
   undo?: true;
 };

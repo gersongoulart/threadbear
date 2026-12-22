@@ -4,6 +4,7 @@
 // (ios/ThreadbearKit/Sources/ThreadbearKit/Turns.swift); keep the two
 // picking the same reply. Tests: node --test web/src/turns.test.ts
 import type { MessageButton } from './reply-buttons';
+import type { NoteCard } from './note-card';
 
 export type TurnMessage = {
   seq: number;
@@ -29,6 +30,9 @@ export type TurnMessage = {
   buttons?: MessageButton[];
   // The asks answered by this user message (API 89).
   answers?: { action: string; answer: string }[];
+  // A note's pill and box, read by the runner (note-card.ts). Older rows
+  // and other runners' notes have only the sentence.
+  noteCard?: NoteCard;
   at: string;
 };
 
@@ -51,6 +55,16 @@ export type Item<M extends TurnMessage = TurnMessage> =
 
 export function isNote(m: TurnMessage): boolean {
   return m.role === 'note';
+}
+
+// Which message a Done card belongs to, for what's ticked, asked about or
+// saved on it: the last that isn't a note. A note lands after the card
+// without making a new one (Start it in a new thread's "started" note, a
+// schedule's), so it mustn't clear the card's ticks. As the iPhone's
+// Turns.doneCardSeq.
+export function doneCardSeq(messages: readonly Pick<TurnMessage, 'seq' | 'role'>[]): number | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i]!.role !== 'note') return messages[i]!.seq;
+  return undefined;
 }
 
 // Whether a runner's message is a code-review delivery (structured,
@@ -285,11 +299,17 @@ function dividers(body: TurnMessage[], shown: Set<number>): Map<number, TurnGap>
 
 // "6 min later · Mine the repo finished", as the Mac says it.
 export function gapLabel(gap: TurnGap): string {
+  const { time, cause } = gapParts(gap);
+  return cause ? `${time} · ${cause}` : time;
+}
+
+// The wait and what ended it, apart: "6 min later" and "Mine the repo finished".
+export function gapParts(gap: TurnGap): { time: string; cause?: string } {
   // A time that won't parse is no time at all, as on the Mac, never "NaN days" (Gemini's review).
   const span = Date.parse(gap.to) - Date.parse(gap.from);
   const time = later(Number.isFinite(span) ? Math.max(0, span) / 1000 : 0);
   const cause = gap.runnerWake?.trim() || wakeCause(gap.wokeBy);
-  return cause ? `${time} · ${cause}` : time;
+  return cause ? { time, cause } : { time };
 }
 
 function later(interval: number): string {

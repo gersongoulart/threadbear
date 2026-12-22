@@ -184,11 +184,6 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 // /usr/bin/git checks the Xcode licence again for each worker's private
 // HOME. Resolve Apple's Git once here. Its git-core directory has a link
 // to that same binary, without putting all of Xcode's tools ahead of ours.
-// Only when the runner's own strict PATH check (script-trust.ts) takes that
-// folder and the Git in it. An Xcode another account installed is owned by
-// that account: with its folder on PATH every strict trust test that reads
-// PATH failed (47 in a self-update on 16 Dec 2026, passed again by its
-// rerun, which runs node --test, not this).
 async function useAppleGit() {
   const dirs = (process.env.PATH ?? '').split(':');
   const index = dirs.findIndex((dir) => path.join(dir, 'git') === '/usr/bin/git');
@@ -199,12 +194,11 @@ async function useAppleGit() {
     const git = execFileSync('/usr/bin/xcrun', ['--find', 'git'], opts).trim();
     if (!path.isAbsolute(git) || git.includes(':') || git === '/usr/bin/git') return;
     const core = path.resolve(path.dirname(git), '../libexec/git-core');
-    const link = path.join(core, 'git');
-    if (fs.realpathSync(link) !== fs.realpathSync(git)) return;
-    fs.accessSync(link, fs.constants.X_OK);
+    // A developer directory owned by another account would invalidate
+    // the entire PATH for workers that use strict program lookup.
     const { resolveProgramOnPath } = await import('../../src/script-trust.ts');
-    const taken = resolveProgramOnPath('git', [core], { top: path.resolve(import.meta.dirname, '../../..'), strict: true });
-    if (!taken.ok || !taken.resolved) return;
+    const lookup = resolveProgramOnPath('git', [core], { strict: true, top: path.resolve(import.meta.dirname, '../../..') });
+    if (!lookup.ok || lookup.resolved?.real !== fs.realpathSync(git)) return;
     dirs.splice(index, 0, core);
     process.env.PATH = dirs.join(':');
   } catch {

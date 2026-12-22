@@ -57,6 +57,12 @@ host start, except for the runner allowlist, which is checked on every request.
 {"id":"example","title":"Example","prefix":"example","type":"http","url":"https://example.org/mcp","auth":{"type":"bearer"}}
 ```
 
+The host refuses every private address, its own computer's included. For an
+MCP server that runs on the host's own computer, add `"local": true` and
+give its `http://127.0.0.1:<port>/…` address, in numbers, not `localhost`.
+A local service takes a token or no sign-in. The host talks to that one
+address and port only, and refuses a redirect anywhere else.
+
 For remote MCP servers, the host counts bytes after decompression. It stops
 reading at 12 MiB per HTTP response, including a streamed response. A tool
 result still has to fit in 10 MiB. If it doesn't fit, ask for a smaller page.
@@ -90,23 +96,99 @@ in signed requests. Clients that omit the provider get
 no services on a restricted host.
 
 These limits cover Threadbear's shared tools. Other plugins, a provider's own
-connections and messages already in the thread are separate. Switching
-providers doesn't ask for approval. The new provider can only check or use
-a pending approval for an account it can access. Existing remote sessions
-keep their own signed grants until expiry or runner revocation.
+connections and messages already in the thread are separate. A new provider
+in the same thread gets only the services it may use. Existing remote
+sessions keep their own signed grants until expiry or runner revocation.
 
-## Who can approve a call
+## What agents may call
+
+Each rule in the policy either allows a tool or denies it. Rules are checked
+in order and the first one that matches decides, then the default. A denied
+tool is left out of the agent's tool list when the policy refuses it
+whatever the arguments, and calling it by name is refused and written to
+the call history.
 
 The [default policy](../runner/src/connector-engine/config/policy.example.json)
-asks about tools with names such as send and delete, and about scheduling a
-message, but lets Slack's `slack_send_message_draft` through: a draft waits
-for you to send it. A `config/policy.json` of your own doesn't pick up later
-changes to the default, so copy those rules across if you want them. Check
-the names your server uses. To require approval for every call on a new service, put
-`{"tool":"example__*","action":"ask"}` first in the rules in your copy at
-`config/policy.json`. Local requests appear as one-time approvals in the
-thread. When switching providers, keep the approval ID to check the same
-request. Repeating a completed send is a new request.
+allows everything except sending, replying, forwarding, posting and
+scheduling messages, deleting and trashing, sharing, changing permissions,
+inviting, and calendar events with attendees (which invite people). Drafts
+and label changes are allowed: Slack's `slack_send_message_draft` and Gmail's
+drafts wait for you to send them. A `config/policy.json` of your own doesn't
+pick up later changes to the default, so copy those rules across if you want
+them. Check the names your server uses. To keep agents off a new service
+entirely, put `{"tool":"example__*","action":"deny"}` first in the rules in
+your copy at `config/policy.json`.
+
+Older versions had a third action, `ask`, which held a call until you
+approved it. That's gone. A policy that still says `ask` still loads, reads
+it as `deny` so nothing gets wider access, and the host logs a warning
+naming the file. Change each `ask` to `allow` or `deny`.
+
+## One search across your services
+
+Agents get two more tools from the host: `connectors__search` looks in every
+service the session can use at once, and `connectors__open` reads one result.
+A search answers with a few short results from each service (title, who,
+when and a snippet), each ending in a ref such as `[gmail:18c2f]`. The agent
+passes that ref to open, which returns the item as plain text, a piece at a
+time, or just the places that match some words.
+
+These services take part: the built-in Gmail and Google Calendar, Notion,
+Slack (public channels), a messages service that lists `search_messages` and
+`read_chat` tools, and any service that follows the contract below. The host
+picks by what a connected service is and which tools it lists, so a second
+account of the same kind joins by itself. Other services are left out and
+keep their own tools.
+
+A search never reaches further than the session could. Each call it makes is
+checked against your policy and written to the call history, like any call
+from that agent. A call your policy denies is skipped, and the answer says
+that service wasn't searched. A service
+that takes more than 12 seconds or fails is named in one line and the rest
+still answer. The whole search counts as one of the agent's calls. `since`
+and `until` are read in the host's time zone, and times in results are
+shown in it.
+
+Each service is asked in the way it answers best. Mail and calendars match
+words, not meaning, so the question is turned into a few keywords and tried
+in several combinations. A calendar is asked from 90 days back to 60 days
+ahead unless dates are given. The same invite in two accounts shows once.
+
+A thing worded differently from the keywords is missed by a service that
+matches words, so the answer ends by telling the agent to search again
+with other words if what it wanted isn't there.
+
+### Notion data sources of your own
+
+A Notion workspace search can bury one kind of page (recorded calls, say)
+under everything else. To have a data source searched for itself, under its
+own heading, create `config/search.json`:
+
+```json
+{"notionDataSources":[{"service":"notion","url":"collection://PASTE_ID_HERE","label":"Recorded calls"}]}
+```
+
+`service` is the Notion service's ID, `url` is the data source's
+`collection://` address (Notion's fetch tool shows it for a database) and
+`label` is the heading. The file is optional and nothing ships in it. If it
+can't be read, the host starts without it and every search says so until it
+is fixed.
+
+### Let a service of your own join
+
+A service joins the search with no change to the host when it lists these
+two tools:
+
+- `context_search` takes `{query, keywords, since?, until?, limit?}`: the
+  question, a list of keywords, dates as `YYYY-MM-DD` and how many results
+  are wanted. It answers with JSON text, best first, where `who` and `when`
+  (ISO 8601) are optional:
+  `{"results":[{"id":"…","title":"…","who":"…","when":"2026-03-31T09:00:00Z","snippet":"…"}]}`
+- `context_open` takes `{id, find?, offset?, maxChars?}` with an `id` from a
+  result and answers with plain text. The host cuts it to `maxChars`.
+
+The host keeps the service's own order, so a service that matches on
+meaning isn't re-ranked by keywords.
 
 ## Share from an always-on runner
 
@@ -136,14 +218,8 @@ The host checks each session grant for up to 12 hours. Start a new session
 to renew it. Settings lists the services this runner can use. **Connect**
 opens a sign-in page on the host. With older hosts you may see only the address.
 
-By default, remote approvals open on the host's private approval page.
-After upgrading both runners, add `"approvals":true` to an entry in the host's
-`runners.json` to let that runner show and answer its own requests in the
-originating thread. Only do this for a machine you trust to make these
-decisions. A pending request can include the entire message and recipient.
-When the card cannot show the full request on a remote device, use the
-private approval link in the thread to review it on the host.
-
+An `"approvals"` field left in a `runners.json` entry from an older version
+does nothing and can be removed.
 
 Local duplicate detection currently covers Gmail's List labels on Codex.
 Different accounts, uncertain matches, other providers and remotely
@@ -176,6 +252,6 @@ have their own IDs. Keep the old service available for rollback.
    the old `connectors` registration for this host, set `"replaceGateway":true`
    in Threadbear's private `choices.json` and reload. Start a fresh thread.
    This hides the old tools in Claude and disables the matching Codex server
-   just for the session. Grok keeps its configured server and the host's
-   approval page while that registration exists. Standalone clients keep
+   just for the session. Grok keeps its configured server while that
+   registration exists. Standalone clients keep
    their settings. Check background jobs before retiring any registration.

@@ -73,7 +73,6 @@ import {
 } from './cross-thread.ts';
 
 export type LibrarianVault = {
-  on(): boolean;
   read(rel: string): string | undefined;
   listTopicFiles(scopePrefix: string): string[];
   // screen: what reads like an instruction to agents goes to memory-offers/ (memory-vault.ts).
@@ -216,7 +215,7 @@ const NOTES_LEAST = 1_000;
 // take about 48 calls on the small model, once.
 export const KEYWORD_SWEEP_MS = 2 * 60_000;
 export const KEYWORD_BATCH = 15;
-// Background Memory Vault Dreamer (memoryVault experiment): extracts durable
+// Background Memory Vault Dreamer (memory-vault.ts): extracts durable
 // lessons and prunes obsolete topics from recently active threads, one batch
 // every DREAM_SWEEP_MS, on the same small model and pool as Librarian looks.
 const DREAM_SWEEP_MS = 30 * 60_000;
@@ -586,6 +585,9 @@ export class Librarian {
       && this.host.threadRecords().some(t => t.id === rec.id && t.cwd === cwd && this.askEligible(t))
       && read()?.seq === event.seq;
     const candidates = tasks.filter(t => Date.parse(t.updatedAt) <= Date.parse(event.at) && mentionsCondition(t.title, event.said));
+    // Ids and counts only, never titles or message text: enough to count
+    // checks, suggestions and refusals at the experiment's check-in.
+    if (candidates.length) this.log.info('task ready check', { source: owner ? 'owner' : 'agent', candidates: candidates.length, threadId: rec.id });
     for (const task of candidates.slice(0, 3)) {
       if (!current()) return;
       if (!eligible(task)) continue;
@@ -595,9 +597,17 @@ export class Librarian {
       this.rollDay();
       this.used(result);
       const decision = parseAnswer(result.value);
-      if (decision?.ready !== true || typeof decision.temporary !== 'boolean' || typeof decision.why !== 'string') continue;
+      const verdict = decision?.ready === true ? 'malformed' : 'not ready';
+      if (decision?.ready !== true || typeof decision.temporary !== 'boolean' || typeof decision.why !== 'string') {
+        this.log.info('task ready verdict', { taskId: task.id, verdict });
+        continue;
+      }
       const why = decision.why.trim().replace(/\s+/g, ' ');
-      if (!why || why.length > 160 || !eligible(task)) continue;
+      if (!why || why.length > 160 || !eligible(task)) {
+        this.log.info('task ready verdict', { taskId: task.id, verdict: 'ready, dropped' });
+        continue;
+      }
+      this.log.info('task ready verdict', { taskId: task.id, verdict: 'ready', temporary: decision.temporary });
       store.markReady?.(task, { why, temporary: decision.temporary, ...(owner ? { inlineThreadId: rec.id } : {}) });
     }
   }
@@ -2099,15 +2109,24 @@ export class Librarian {
 
   // One project: the best picture in its folders, copied again when it's
   // a different file or the file has changed; with none, a symbol from the
-  // small model. Never another in place of one Mike or an agent chose, but
-  // their picture is copied again when its file changes.
+  // small model. Never another in place of one Mike chose, but his picture
+  // is copied again when its file changes. An agent's choice is the same
+  // until the repo gets a new icon of its own, which then takes over.
   private async keepIcon(projectId: string): Promise<void> {
-    const rec = this.projects.record(projectId);
+    let rec = this.projects.record(projectId);
     if (!rec) return;
-    if (rec.icon && rec.icon.by !== 'librarian') return this.followChosenIcon(rec);
     // The best picture that can be copied here, trying the next when one
     // can't (no converter for it, or it can't be made small).
-    const found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    let found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    if (rec.icon?.by === 'agent') {
+      if (!(await this.repoIconIsNew(rec, found))) return this.followChosenIcon(rec);
+      if (this.stopped || !this.projects.releaseAgentIcon(rec.id)) return;
+      this.log.info('librarian took a new repo icon over an agent\'s', { projectId: rec.id });
+      rec = this.projects.record(projectId);
+      if (!rec) return;
+      found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    }
+    if (rec.icon && rec.icon.by !== 'librarian') return this.followChosenIcon(rec);
     for (const candidate of found) {
       const hash = await fileHash(candidate.path);
       if (!hash) continue;
@@ -2145,6 +2164,27 @@ export class Librarian {
       // Its picture's folder went and there's no symbol yet: the app's letter.
       this.projects.chooseIcon(rec.id, {}, 'librarian').catch(() => {});
     }
+  }
+
+  // Whether the repo's best picture is new since the librarian first saw
+  // this agent's choice. The first look only notes what the repo had then,
+  // so a choice made over the repo's own picture stays. Its own file
+  // changing isn't new (followChosenIcon copies that again), and nor is
+  // the repo's picture going: that's noted, and one coming back is new.
+  private async repoIconIsNew(rec: ProjectRecord, found: { path: string }[]): Promise<boolean> {
+    let best = '';
+    for (const c of found) {
+      const hash = await fileHash(c.path);
+      if (!hash) continue;
+      best = c.path === rec.icon?.from ? '' : `${c.path}\0${hash}`;
+      break;
+    }
+    const seen = rec.icon?.repoBest;
+    if (seen === undefined || !best) {
+      this.projects.noteRepoBest(rec.id, best);
+      return false;
+    }
+    return best !== seen;
   }
 
   // A chosen picture whose file has changed since: copied again, so a
@@ -2484,7 +2524,7 @@ export class Librarian {
     const now = this.clock.now();
     const since = now - DREAM_DAYS * 86_400_000;
     const seen = this.dream.seen ?? {};
-    const pendingThreads = this.vault?.on()
+    const pendingThreads = this.vault
       ? this.host
           .threadRecords()
           .filter((t) => t.lastSeq >= 2 && t.lastSeq > (seen[t.id] ?? 0) && Date.parse(t.lastActivityAt) >= since && !this.models?.isPrivateFolder?.(t.cwd))
@@ -2548,7 +2588,7 @@ export class Librarian {
   }
 
   /**
-   * Background Dreamer pass (memoryVault experiment): reviews newly active
+   * Background Dreamer pass: reviews newly active
    * threads, extracts durable lessons into Tier-2 topic files via git worktree,
    * proposes any Tier-1 rule updates into `memory-vault-proposals/` for human
    * review, and prunes obsolete Tier-2 topic files.
@@ -2561,7 +2601,7 @@ export class Librarian {
       // model, and the other could fold or rewrite that meanwhile.
       await merging?.catch(() => {});
       const vault = this.vault;
-      if (this.stopped || !this.models || !vault?.on() || vault.mainRunner?.() === false) return;
+      if (this.stopped || !this.models || !vault || vault.mainRunner?.() === false) return;
       if (!opts?.force && (this.paused || this.current || this.off)) return;
       const now = this.clock.now();
       const since = now - DREAM_DAYS * 86_400_000;
@@ -2628,8 +2668,8 @@ export class Librarian {
         })),
       );
       const res = await this.models.generate({ feature: 'projects', cwd: due[0].cwd, system: DREAM_SYSTEM, prompt: sent.prompt, maxTokens: 3000 });
-      // Switched off, or no longer the runner that owns memory, while it answered.
-      if (this.stopped || !vault.on() || vault.mainRunner?.() === false) return;
+      // Stopped, or no longer the runner that owns memory, while it answered.
+      if (this.stopped || vault.mainRunner?.() === false) return;
       if (!res.ok) {
         if (!WAIT_FOR.includes(res.reason) || opts?.force) {
           this.dream.lastError = res.reason;
@@ -2723,7 +2763,7 @@ export class Librarian {
     this.mergeRun = (async () => {
       await dreaming?.catch(() => {});
       const vault = this.vault;
-      if (this.stopped || !this.models || !vault?.on() || vault.mainRunner?.() === false || !vault.listScopes) return;
+      if (this.stopped || !this.models || !vault || vault.mainRunner?.() === false || !vault.listScopes) return;
       if (!opts?.force && (this.paused || this.current || this.off)) return;
       const now = this.clock.now();
       const last = this.dream.merged ?? {};
@@ -2756,8 +2796,8 @@ export class Librarian {
         this.dream.merged = { ...this.dream.merged, [scope]: now };
         this.changed(false);
       };
-      // Switched off, or no longer the runner that owns memory, while a call was out.
-      const over = () => this.stopped || !vault.on() || vault.mainRunner?.() === false;
+      // Stopped, or no longer the runner that owns memory, while a call was out.
+      const over = () => this.stopped || vault.mainRunner?.() === false;
       const first = await this.models.generate({ feature: 'projects', cwd: this.home, system: MERGE_SYSTEM, prompt: mergePrompt(scope, entries), maxTokens: 2500 });
       if (over()) return;
       if (!first.ok) {

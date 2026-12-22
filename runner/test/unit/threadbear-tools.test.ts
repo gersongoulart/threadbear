@@ -280,7 +280,12 @@ test('update renames and snoozes others, but will not stop its own turn', async 
   const archived = await t.call('update_thread', { threadId: other.id, archived: true });
   assert.match(archived.text, /archived: \S+ by an agent/);
   assert.equal(h.runner.get(other.id).archivedBy, 'agent');
-  h.runner.update({ threadId: other.id, archived: false });
+  // Its note names the thread that did it (19 Dec 2026: a check-in brought
+  // back a thread Mike had archived, and its note named nobody).
+  const said = () => h.events(other.id).filter((e) => e.type === 'system.note').at(-1)!.text;
+  assert.match(said(), /^Archived by an agent on .+: from "Renamed me"\.$/);
+  await t.call('update_thread', { threadId: other.id, archived: false, why: ' Its brief said to keep it in the Inbox. ' });
+  assert.match(said(), /^Brought back from the archive by an agent on .+: from "Renamed me": Its brief said to keep it in the Inbox\.$/);
   h.runner.update({ threadId: other.id, archived: true, verdict: 'didntWork' });
   assert.match((await t.call('list_threads', { include: ['archived'] })).text, /archived by the user: it didn't work/);
   h.runner.update({ threadId: other.id, archived: false });
@@ -310,6 +315,23 @@ test('move_thread on itself switches folder after the turn and carries on with `
   assert.equal((await t.call('move_thread', { folder: '/definitely/not/here' })).error, true);
 });
 
+test("move_thread's `then` to another thread says which thread sent it, not that its own agent did", async () => {
+  // 20 Dec 2026: a thread moved another with a `then`, and the moved thread's
+  // agent read "Sent by the agent before moving" as its own note to itself.
+  const h = makeHarness();
+  const other = h.runner.create({ text: 'Other work' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const { thread: me } = start(h, 'Mover');
+  await tick();
+  const dest = tmpDir();
+  const r = await tools(h, me.id).call('move_thread', { threadId: other.id, folder: dest, then: 'Send the report' });
+  assert.equal(r.error, false, r.text);
+  await tick();
+  const sent = h.events(other.id).filter((e) => e.type === 'user.message').at(-1)!.text;
+  assert.equal(sent, `[Sent by the agent in the thread "Mover" (${me.id.slice(0, 8)})]\n\nIt moved this thread to ${dest} and sent this with the move:\n\nSend the report`);
+});
+
 test("move_thread's `then` from a thread an email holds back holds the thread it moves back too (runner/outside.ts)", async () => {
   const h = makeHarness();
   const other = h.runner.create({ text: 'Other work', accountId: 'claude-3', permissionMode: 'auto' }).thread;
@@ -332,6 +354,9 @@ test("move_thread's `then` to another login isn't taken for Alex: the turn finis
   const r = await t.call('move_thread', { folder: '.', account: 'codex-main', then: 'Carry on with the tests' });
   assert.equal(r.error, false, r.text);
   await tick();
+  const changes = h.events(me.id).filter((e) => e.type === 'system.note' && e.login);
+  assert.equal(changes.length, 1);
+  assert.match(changes[0]!.text, /^Login changed by this thread’s agent on /);
   // As Alex's message it stopped the turn that sent it ("Stopped here so … can take over").
   assert.equal(s.interrupts, 0, 'the running turn is left alone');
   s.result();
@@ -430,12 +455,18 @@ test('list_accounts shows each login\'s provider, note, room left and models; cr
   const accounts = withCodex().map((a) =>
     a.id === 'claude-3' ? { ...a, note: 'Work only', email: 'three@example.com', usage } : a.id === 'claude-main' ? { ...a, email: 'main@example.com' } : a,
   );
+  const claude = accounts.find((a) => a.id === 'claude-main')!;
+  claude.models = [
+    { id: 'opus', title: 'Opus', model: 'claude-opus-5-5' },
+    { id: 'sonnet', title: 'Sonnet', model: 'claude-sonnet-5' },
+  ];
   const h = makeHarness(undefined, { defaults: { cwd: '', models: { codex: 'gpt-6-luna' } } }, { accounts: new FakeAccounts(accounts) });
   h.cfg.defaults.cwd = path.join(h.home, 'work');
   const { thread: me } = h.runner.create({ text: 'Boss', accountId: 'claude-main' });
-  h.adapter.last.init();
+  h.adapter.last.init(undefined, 'claude-opus-5-5');
   const t = tools(h, me.id);
   const list = (await t.call('list_accounts')).text;
+  assert.ok(list.includes('models: opus (default) → claude-opus-5-5, sonnet → claude-sonnet-5'), list);
   assert.match(list, /claude-main {2}main@example\.com {2}\[Claude; usage unknown; default for new threads\]/);
   assert.match(list, /claude-3 {2}three@example\.com {2}\[Claude; Work only; 5-hour 89% left, weekly 78% left\]/);
   assert.match(list, /codex-main {2}Codex · main@example\.com {2}\[Codex; usage unknown\]\n {4}models: gpt-6\.1-sol \(default\), gpt-6-luna/);
@@ -462,6 +493,22 @@ test('list_accounts shows each login\'s provider, note, room left and models; cr
   assert.equal(moved.error, false, moved.text);
   assert.equal(h.runner.get(me.id).provider, 'codex');
   assert.equal(h.runner.get(me.id).model, 'gpt-6-luna');
+});
+
+test('an agent changing a model identifies its thread only when the model changes', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread: agent } = start(h);
+  const { thread } = h.runner.create({ text: 'Review it', accountId: 'codex-main', model: 'gpt-6.1-sol' });
+  const change = () => tools(h, agent.id).call('update_thread', { threadId: thread.id, model: 'gpt-6-luna' });
+  const first = await change();
+  assert.equal(first.error, false, first.text);
+  await change();
+  h.runner.update({ threadId: thread.id, model: 'gpt-6.1-sol' });
+  h.runner.update({ threadId: thread.id, model: null, byAgent: true }); // same as this login’s default
+  const switches = h.events(thread.id).filter((e) => e.type === 'system.note' && e.login);
+  assert.equal(switches.length, 1);
+  assert.ok(switches[0]!.text.includes(`Model changed by an agent in thread ${agent.id.slice(0, 8)} on `));
+  assert.match(switches[0]!.text, /GPT-6.1-Sol → GPT-6-Luna/);
 });
 
 test('pools in the tools: list_accounts prints them, create_thread and update_thread take a pool, and a named model picks its provider', async () => {
@@ -2254,33 +2301,6 @@ test('end_turn asks once for done-card next rows to be read as the user will, in
   }
 });
 
-// A task offer ticked on an earlier Done card was answered there, with no
-// message for unansweredItems to see (17 Dec 2026: two offers Mike had
-// added as tasks came back as "no answer to them came back").
-test('end_turn: the Done-in-a-project note leaves out an earlier task offer the user ticked', async () => {
-  const h = makeHarness();
-  const { thread, s } = start(h);
-  const proj = { id: 'p1', title: 'Tasks', state: 'Next: the phone', archived: false };
-  const earlier = { seq: 0, ts: '', threadId: thread.id, type: 'turn.completed', turnId: 'x', outcome: 'completed', durationMs: 1, needs: 'nothing', next: ['Track: Tidy the rail', 'Track: Add a shortcut'] };
-  const control = Object.assign(Object.create(h.runner), {
-    get: (id: string) => ({ ...h.runner.get(id), projects: id === thread.id ? [{ id: proj.id, title: proj.title }] : [] }),
-    events: async (id: string, o: Parameters<typeof h.runner.events>[1]) => {
-      const page = await h.runner.events(id, o);
-      return { ...page, events: [earlier, ...page.events] };
-    },
-  });
-  const projects = { list: () => [proj], get: () => ({ project: proj, threads: [], notes: [] }), find: () => ({ ...proj, folders: [], goals: '', notes: '' }), create: () => proj, update: () => proj } as unknown as Parameters<typeof buildThreadbearTools>[4];
-  const tasks = { on: () => true, offerSaved: (threadId: string, text: string) => threadId === thread.id && text === 'Track: Tidy the rail' } as unknown as NonNullable<ReturnType<NonNullable<NonNullable<Parameters<typeof buildThreadbearTools>[6]>['tasks']>>>;
-  const t = buildThreadbearTools(control, thread.id, Date.now, undefined, projects, undefined, { oneReply: () => true, sleep: async () => undefined, tasks: () => tasks }).find((x) => x.name === 'end_turn')!;
-  const args = { headline: 'Done', needs: 'nothing' };
-  toolCall(s, 'e1', END_TURN, args);
-  const r = (await t.handler(args as never, {})) as { content: { text: string }[]; isError?: boolean };
-  const text = r.content.map((c) => c.text).join('\n');
-  assert.equal(r.isError, true, text);
-  assert.match(text, /no answer to them came back: "Track: Add a shortcut"\./);
-  assert.doesNotMatch(text, /Tidy the rail/);
-});
-
 test('end_turn runs projectStepNote before plainCard on done-card next rows so switching to an option card still gets checked', async () => {
   const h = makeHarness();
   const { thread, s } = start(h);
@@ -2721,6 +2741,26 @@ test('end_turn requires descriptions on every option on every attempt, including
   }
 });
 
+// Each follow-up row's why is its line on the done card (21 Dec 2026): one
+// with no why is refused like an answer with no does, never dropped, and a
+// bare string, as a resumed session on the older schema sends, still goes.
+test('end_turn refuses a follow-up row with no why and takes a bare string row', async () => {
+  const h = makeHarness();
+  const { thread } = start(h);
+  for (const oneReply of [true, false]) {
+    const mcp = mcpClient(h, thread.id, oneReply);
+    for (const row of [{ text: 'Ship it to the phone' }, { text: 'Ship it to the phone', why: '' }, { text: 'Ship it to the phone', why: ' \t' }]) {
+      const result = await mcp.endTurn({ needs: 'nothing', next: [{ text: 'Look at the website', why: 'Only the Mac was checked' }, row] });
+      assert.equal(result.error, true, result.text);
+      assert.match(result.text, /\{ text, why \}/);
+    }
+  }
+  const shown = await mcpClient(h, thread.id, true).endTurnShown();
+  const items = (shown.inputSchema.properties.next as { items: { anyOf: { type: string; required?: string[] }[] } }).items;
+  assert.deepEqual(items.anyOf.map((o) => o.type), ['object', 'string']);
+  assert.deepEqual(items.anyOf[0].required, ['text', 'why']);
+});
+
 test("end_turn lists only today's form, whichever forms it takes", async () => {
   const h = makeHarness();
   const { thread } = start(h);
@@ -2746,7 +2786,7 @@ test("An end_turn that fits neither form hears today's shape and order in words"
   const one = await mcpClient(h, thread.id, true).endTurn(garbled);
   assert.equal(one.error, true);
   assert.match(one.text, /asks\[0\]\.options\[0\]/);
-  assert.match(one.text, /\{ headline\?, needs\?, asks\?: \{ question, options\?: \{ label, does \}\[\], suggested\?, links\? \}\[\], next\?, nextPick\?, nextSuggested\?, archive\?, snooze\?, waitFor\?, waitForRuns\? \}/);
+  assert.match(one.text, /\{ headline\?, needs\?, asks\?: \{ question, options\?: \{ label, does \}\[\], suggested\?, links\? \}\[\], next\?: \{ text, why \}\[\], nextPick\?, nextSuggested\?, archive\?, snooze\?, waitFor\?, waitForRuns\? \}/);
   assert.match(one.text, /then write your reply after it/);
   assert.doesNotMatch(one.text, /MCP error/);
   const old = await mcpClient(h, thread.id, false).endTurn({ needs: 'maybe' });
@@ -3150,7 +3190,7 @@ test("another runner's thread can be archived, snoozed and stopped, and says it 
   const archived = await call('update_thread', { threadId: 'ba5bb5ec', archived: true });
   assert.equal(archived.error, false, archived.text);
   assert.match(archived.text, /"Rust port for Linux and Windows" on Cloud is archived/);
-  assert.deepEqual(updates().at(-1), { kind: 'update', args: { archive: true, by: 'agent' } });
+  assert.deepEqual(updates().at(-1), { kind: 'update', args: { archive: true, by: 'agent', why: 'from "Tidier"' } });
 
   const snoozed = await call('update_thread', { threadId: 'ba5bb5ec', snooze: '2h' });
   assert.equal(snoozed.error, false, snoozed.text);

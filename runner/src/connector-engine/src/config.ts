@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import { z } from "zod";
 
+import { type Logger, silentLogger } from "./log.ts";
 import { SEPARATORS } from "./naming.ts";
 import { isLoopbackHost } from "./settings.ts";
 
@@ -54,6 +55,9 @@ const httpUpstreamSchema = z.strictObject({
   url: z.url(),
   auth: httpAuthSchema,
   scopes: z.array(z.string().min(1)).optional(),
+  // A server on this computer (http://127.0.0.1:<port>/...). Without it a
+  // loopback URL is refused like any private address. Only ever true.
+  local: z.literal(true).optional(),
 });
 
 const stdioUpstreamSchema = z.strictObject({
@@ -112,11 +116,14 @@ const agentSchema = z.strictObject({
 });
 
 // Only the runner can supply a per-session visibility choice. It does
-// not alter the policy for a direct call or a pending approval.
-export type AgentConfig = z.infer<typeof agentSchema> & { omitFromList?: string; inThread?: boolean };
+// not alter the policy for a direct call.
+export type AgentConfig = z.infer<typeof agentSchema> & { omitFromList?: string };
 
+// "ask" used to hold a call for the owner's approval. Approvals are gone, so
+// a policy.json that still says "ask" loads, and reads it as "deny": an old
+// file never gets wider access than it had.
 const actionSchema = z.enum(["allow", "ask", "deny"]);
-export type PolicyAction = z.infer<typeof actionSchema>;
+export type PolicyAction = "allow" | "deny";
 
 const policyRuleSchema = z.strictObject({
   tool: z.string().min(1),
@@ -126,14 +133,14 @@ const policyRuleSchema = z.strictObject({
   ifArgs: z.array(z.string().min(1)).optional(),
 });
 
-export type PolicyRule = z.infer<typeof policyRuleSchema>;
+export type PolicyRule = Omit<z.infer<typeof policyRuleSchema>, "action"> & { action: PolicyAction };
 
 const policySchema = z.strictObject({
   default: actionSchema.default("allow"),
   rules: z.array(policyRuleSchema).default([]),
 });
 
-export type Policy = z.infer<typeof policySchema>;
+export type Policy = { default: PolicyAction; rules: PolicyRule[] };
 
 export type Config = {
   upstreams: UpstreamConfig[];
@@ -144,6 +151,8 @@ export type Config = {
 export type ConfigOptions = {
   // Lets tests use http://127.0.0.1 upstreams. Never set in production.
   allowLoopbackHttp?: boolean;
+  // Hears a policy.json that still says "ask".
+  log?: Logger;
 };
 
 function fail(file: string, error: z.ZodError | string): never {
@@ -174,8 +183,19 @@ function parseUpstreams(
     prefixes.add(upstream.prefix);
     if (upstream.type === "http") {
       const url = new URL(upstream.url);
+      if (upstream.local) {
+        // Marked by the owner as a server on this computer: that address
+        // and nothing else, and no sign-in flow, which fetches other URLs.
+        // Numbers only: "localhost" is whatever the resolver says it is.
+        if (url.hostname === "localhost" || !isLoopbackHost(url.hostname) || (url.protocol !== "http:" && url.protocol !== "https:")) {
+          fail(file, `${upstream.id}: a local upstream's URL must be on this computer (http://127.0.0.1:<port>/...).`);
+        }
+        if (upstream.auth.type === "oauth") {
+          fail(file, `${upstream.id}: a local upstream takes a token or no sign-in, not oauth.`);
+        }
+      }
       const loopbackOk =
-        options.allowLoopbackHttp &&
+        (options.allowLoopbackHttp || upstream.local === true) &&
         url.protocol === "http:" &&
         isLoopbackHost(url.hostname);
       if (url.protocol !== "https:" && !loopbackOk) {
@@ -208,10 +228,15 @@ function parseAgents(raw: unknown, file = "agents.json"): AgentConfig[] {
   return result.data;
 }
 
-function parsePolicy(raw: unknown, file = "policy.json"): Policy {
+function parsePolicy(raw: unknown, file = "policy.json", log: Logger = silentLogger): Policy {
   const result = policySchema.safeParse(raw);
   if (!result.success) fail(file, result.error);
-  return result.data;
+  const { data } = result;
+  if (data.default === "ask" || data.rules.some((rule) => rule.action === "ask")) {
+    log.warn(`${file} still uses "ask", which Connectors no longer has, so those calls are denied. Change each "ask" to "allow" or "deny".`);
+  }
+  const action = (value: z.infer<typeof actionSchema>): PolicyAction => (value === "ask" ? "deny" : value);
+  return { default: action(data.default), rules: data.rules.map((rule) => ({ ...rule, action: action(rule.action) })) };
 }
 
 function readJson(path: string): unknown {
@@ -226,6 +251,51 @@ function readJson(path: string): unknown {
   } catch (error) {
     throw new Error(`${path} isn't valid JSON: ${(error as Error).message}`);
   }
+}
+
+// search.json: what connectors__search needs to know about this install's
+// own data (search.ts). Optional, and nothing ships with it.
+const searchSchema = z.strictObject({
+  // Notion data sources searched for themselves, under their own heading:
+  // a workspace search buries their pages under everything else.
+  notionDataSources: z
+    .array(
+      z.strictObject({
+        // The Notion service's id in the service list.
+        service: idSchema,
+        // The data source's collection:// address.
+        url: z.string().min(1).max(200),
+        // The heading its results go under ("Recorded calls").
+        label: z.string().min(1).max(60),
+      }),
+    )
+    .max(20)
+    .default([]),
+});
+
+// `error` says why the file was left out, in words for the agent to pass on.
+export type SearchConfig = z.infer<typeof searchSchema> & { error?: string };
+
+/**
+ * Reads config/search.json. A missing file is no settings. A bad one is
+ * left out and reported in every search, so a typo there costs the extra
+ * sources and never the host.
+ */
+export function loadSearchConfig(dirs: Pick<ConfigDirs, "configDir">): SearchConfig {
+  const file = join(dirs.configDir, "search.json");
+  if (!existsSync(file)) return { notionDataSources: [] };
+  let why: string;
+  try {
+    const result = searchSchema.safeParse(readJson(file));
+    if (result.success) return result.data;
+    why = z.prettifyError(result.error);
+  } catch (error) {
+    why = (error as Error).message;
+  }
+  return {
+    notionDataSources: [],
+    error: `config/search.json isn't valid, so its Notion data sources were left out: ${why.replace(/\s+/g, " ").slice(0, 300)}`,
+  };
 }
 
 export type ConfigDirs = { configDir: string; examplesDir: string };
@@ -247,6 +317,6 @@ export function loadConfig(
   return {
     upstreams: parseUpstreams(readJson(upstreamsFile), options, upstreamsFile),
     agents: parseAgents(readJson(agentsFile), agentsFile),
-    policy: parsePolicy(readJson(policyFile), policyFile),
+    policy: parsePolicy(readJson(policyFile), policyFile, options.log),
   };
 }

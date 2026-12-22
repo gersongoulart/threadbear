@@ -67,7 +67,9 @@
 # --runner so self-update checks can still run on a Linux host. The iPhone app's ThreadbearKit
 # tests run with any of the options when ios/ or shared/cases changed
 # (IOS_NEEDS, below), --quick included, so
-# `tb land` runs them (MicTapTests guards a crash the phone hit twice).
+# `tb land` runs them (MicTapTests guards a crash the phone hit twice). The
+# iPhone app itself is built for the simulator the same way when something
+# it compiles changed (IOS_APP_NEEDS, "iphone app build").
 # (The Swift Mac app's build and tests went with app/ and dock/, 2 Dec 2026.)
 #
 # A Swift step that prints nothing for 10 minutes, or runs for an hour, is
@@ -210,7 +212,10 @@ fi
 
 # The check host: THREADBEAR_CHECK_HOST (set and empty means none), or
 # runner.json's checkHost. Read before the THREADBEAR_* names go below.
-RUNNER_JSON="${THREADBEAR_HOME:-$HOME/Library/Application Support/Threadbear}/runner.json"
+# THREADBEAR_DATA_DIR is the Mac app's name for the same folder, which tb
+# land reads too (config.ts): without it here, a landing that found its
+# hosts there could be checked in a group on this Mac (Codex's review).
+RUNNER_JSON="${THREADBEAR_HOME:-${THREADBEAR_DATA_DIR:-$HOME/Library/Application Support/Threadbear}}/runner.json"
 # Pass records turned off here (THREADBEAR_CHECK_PASSES=off, runner.json's
 # "checkPasses": false) are off on a check host too, which reads neither:
 # --no-records goes with the run (Gemini's review, 22 Nov 2026).
@@ -388,6 +393,10 @@ links_out() {
 # didn't have, the kit's tests didn't run as nothing under ios/ had
 # changed, and the iPhone app stopped building on main.
 IOS_NEEDS="^ios/|^shared/cases/$(links_out ios '.')"
+# What the iPhone app's build compiles (ios/Threadbear.xcodeproj): its two
+# targets' synchronized folders (Threadbear/, NotificationService/), their
+# entitlements (Config/) and the three local packages, plus the same links.
+IOS_APP_NEEDS="^ios/(Threadbear|Threadbear\.xcodeproj|NotificationService|Config|ThreadbearKit|SentryBinary|WhisperBinary)/$(links_out ios '.')"
 
 skip() {
   in_part "$1" || return 0
@@ -682,7 +691,10 @@ runner_unit_tests() {
     fast=(--fail-fast="$stop")
   fi
   while :; do
-    rm -f "$stop"
+    # And the list of files that failed: a run that dies before its reporter
+    # starts would leave the last round's, and those passed alone (Gemini's
+    # review, 21 Dec 2026).
+    rm -f "$stop" "$list"
     if unit_tests "$log" "${run[@]}" --test-reporter-destination=stdout \
         --test-reporter=./test/helpers/failed-files-reporter.mjs --test-reporter-destination="$list" \
         ${record[@]+"${record[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} ${fast[@]+"${fast[@]}"} "${targets[@]}"; then
@@ -712,9 +724,7 @@ runner_unit_tests() {
     # and running just the failed ones again could pass with those left
     # out (Codex's review): the step fails.
     if [ "${#stopped_files[@]}" = 0 ]; then
-      printf 'FAIL  %-20s %4ss  %s (failed, and said nothing of where it stopped)\n' "$name" "$((SECONDS - start))" "$log"
-      FAILED="$FAILED$name|$log
-"
+      unit_whole_again "$name" "$start" "$log" "failed, and said nothing of where it stopped"
       return
     fi
     round=$((round + 1))
@@ -776,8 +786,45 @@ runner_unit_tests() {
 "
     return
   fi
-  printf 'FAIL  %-20s %4ss  %s\n' "$name" "$((SECONDS - start))" "$log"
+  if [ "${#files[@]}" = 0 ]; then
+    unit_whole_again "$name" "$start" "$log" "failed without naming a test file"
+    return
+  fi
+  printf 'FAIL  %-20s %4ss  %s (%s files failed, more than the %s run again alone)\n' "$name" "$((SECONDS - start))" "$log" "${#files[@]}" "$RERUN_MAX_FILES"
   FAILED="$FAILED$name|$log
+"
+}
+
+# unit_whole_again <name> <start> <first run's log> <how it failed>: a run
+# of the runner's unit tests that failed without naming a test file (node
+# died, or a reporter was lost) isn't a test failing, and there's no file to
+# run again alone, so the files it was running go once more, as the
+# runner's self-update does (deploy-steps.mjs, unitTests). Failing again, the
+# step fails, naming its files for --only when they're few, as a first run
+# would. It reads runner_unit_tests' run, record, times, targets, list,
+# passed and flaky.
+unit_whole_again() {
+  local relog="$LOGS/runner-unit-tests-whole-again.log" whole=() f files=()
+  [ "${#record[@]}" = 0 ] || whole=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.whole")
+  rm -f "$list"
+  if unit_tests "$relog" "${run[@]}" --test-reporter-destination=stdout \
+      --test-reporter=./test/helpers/failed-files-reporter.mjs --test-reporter-destination="$list" \
+      ${whole[@]+"${whole[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${targets[@]}"; then
+    record_test_passes "$passed.whole"
+    printf 'ok    %-20s %4ss  (passed on a second run: the first %s, %s)\n' "$1" "$((SECONDS - $2))" "$4" "$3"
+    # Any tests that needed a second go in earlier rounds, as unit_flaky_line.
+    [ ! -s "$flaky" ] || sort -u "$flaky" | head -n 12
+    return
+  fi
+  record_test_passes "$passed.whole"
+  [ -f "$list" ] && while IFS= read -r f; do [ -n "$f" ] && files+=("${f#"$(cd "$ROOT/runner" && pwd -P)"/}"); done <"$list"
+  if [ "${#files[@]}" -ge 1 ] && [ "${#files[@]}" -le "$RERUN_MAX_FILES" ]; then
+    files=("${files[@]#"$ROOT/runner"/}")
+    UNIT_FAILED_FILES="${files[*]}"
+    if ! plain "$UNIT_FAILED_FILES" '^test/unit/[A-Za-z0-9._/-]+( test/unit/[A-Za-z0-9._/-]+)*$'; then UNIT_FAILED_FILES=""; fi
+  fi
+  printf 'FAIL  %-20s %4ss  %s (%s, and failed again on a second run; the first: %s)\n' "$1" "$((SECONDS - $2))" "$relog" "$4" "$3"
+  FAILED="$FAILED$1|$relog
 "
 }
 
@@ -835,9 +882,9 @@ packages_ready() {
 if ! packages_ready "$ROOT/runner"; then
   step "runner packages" "$ROOT/runner" npm ci --no-audit --no-fund
 fi
-# The runner's tests load convex/server and the state machines library from
-# the root's packages (test/helpers/convex-memory.ts), --runner too.
-if [ "$RUNNER_ONLY" = 1 ] && ! packages_ready "$ROOT"; then
+# Runner tests import Convex code, so even the runner typecheck needs
+# the root packages on a fresh checkout.
+if ! packages_ready "$ROOT"; then
   step "convex packages" "$ROOT" npm ci --no-audit --no-fund
 fi
 step "runner typecheck" "$ROOT/runner" npm run typecheck
@@ -846,9 +893,6 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   # parse. A quote slip in a tool went unnoticed until it was next run (2 Nov).
   step "mock runner parse" "$ROOT" bash -c 'for f in mock-runner/*.mjs; do node --check "$f" || exit 1; done'
   # The Convex functions (convex/), against the generated types in git.
-  if ! packages_ready "$ROOT"; then
-    step "convex packages" "$ROOT" npm ci --no-audit --no-fund
-  fi
   step "convex typecheck" "$ROOT" npm run convex:typecheck
   step "web typecheck" "$ROOT" npm run web:typecheck
   step "web tests" "$ROOT" npm run web:test
@@ -1245,7 +1289,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   fi
 fi
 # The iPhone app's logic and source checks (ios/ThreadbearKit), on the Mac.
-# The app itself only builds with Xcode; ios/scripts/sim-shots.sh does that.
+# The app itself is built by the step after this one ("iphone app build").
 # Convex's Swift library (convex-swift) ships for Apple silicon only, so
 # on an Intel Mac the kit can't build at all.
 if [ "$RUNNER_ONLY" = 1 ]; then
@@ -1258,6 +1302,51 @@ elif needed "$IOS_NEEDS"; then
   swift_test_step "iphone kit tests" "$ROOT/ios/ThreadbearKit" "${LIMITED[@]}" swift test --disable-keychain
 else
   skip "iphone kit tests" "nothing in ios/ changed"
+fi
+# The iPhone app itself, which the kit's tests never compile: on 18 Dec 2026
+# 8d78cb9a4 landed with ios/Threadbear/Composer.swift declaring LinkChips
+# twice, and the check passed. Built for the simulator with none booted,
+# unsigned, and arm64 only: Convex's libconvexmobile.a has no x86_64 slice,
+# so a generic simulator build fails to link. Its derived data stays between
+# runs, so only a cold build takes minutes: on a check host beside the kit's
+# build folder (THREADBEAR_CHECK_BUILD_DIR, scripts/check-remote.sh),
+# elsewhere in this account's caches, checked private first
+# (ios/scripts/private-dir.mjs; Tinker Desk has two accounts). One
+# Threadbear build at a time on the machine (scripts/one-build.sh), the
+# wait for that outside the step's time limits. Its log is just the errors
+# and xcodebuild's verdict; the whole output is kept beside it.
+iphone_app_build() {
+  local want="$1" full="$LOGS/iphone-app-build-full.log" dd rc
+  shift
+  dd="$("$NODE" "$ROOT/ios/scripts/private-dir.mjs" "$want")" || return 1
+  "$ROOT/scripts/one-build.sh" "${LIMITED[@]}" "$@" -derivedDataPath "$dd" build >"$full" 2>&1
+  rc=$?
+  sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$full" | grep -E '(^| )error:|^\*\* BUILD (SUCCEEDED|FAILED)|^limit-step:' | awk '!seen[$0]++' | head -n 40
+  if [ "$rc" != 0 ]; then
+    grep -qE '(^| )error:' "$full" || tail -n 30 "$full"
+    echo "xcodebuild's whole output: $full"
+  fi
+  return "$rc"
+}
+if [ "$RUNNER_ONLY" = 1 ]; then
+  :
+elif ! in_part "iphone app build"; then
+  :
+elif ! needed "$IOS_APP_NEEDS"; then
+  skip "iphone app build" "nothing the iPhone app builds from changed"
+elif [ -n "$NO_XCODE" ] || ! command -v xcodebuild >/dev/null 2>&1; then
+  printf 'skip  %-20s (needs Xcode, which isn'"'"'t here)\n' "iphone app build"
+elif ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+  printf 'skip  %-20s (Xcode here has no iOS Simulator SDK)\n' "iphone app build"
+else
+  if [ -n "${THREADBEAR_CHECK_BUILD_DIR:-}" ]; then
+    IOS_APP_DD="$THREADBEAR_CHECK_BUILD_DIR/iphone-app"
+  else
+    IOS_APP_DD="$HOME/Library/Caches/Threadbear/ios-builds/check"
+  fi
+  step "iphone app build" "$ROOT/ios" iphone_app_build "$IOS_APP_DD" xcodebuild -project Threadbear.xcodeproj \
+    -scheme Threadbear -configuration Debug -sdk iphonesimulator -arch arm64 ONLY_ACTIVE_ARCH=YES \
+    CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
 fi
 if [ "$E2E" = 1 ]; then
   # Claude's first, then Codex's (codex*.e2e.test.ts: the conversation

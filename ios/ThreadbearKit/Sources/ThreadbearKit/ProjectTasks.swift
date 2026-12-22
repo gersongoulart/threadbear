@@ -33,6 +33,8 @@ public struct PhoneTask: Codable, Sendable, Hashable, Identifiable {
     public var closedAt: String?
     /// "urgent", "high", "medium" or "low".
     public var priority: String?
+    /// "feature", "bug" or "chore": the work it is, unlike `type`.
+    public var kind: String?
     /// An ISO date or time.
     public var due: String?
     /// Who added it: "you", "agent" or "librarian".
@@ -173,9 +175,65 @@ public struct PhoneTaskActivity: Codable, Sendable, Identifiable {
     public var by: String
     public var body: String
     public var createdAt: String
+    /// The thread the change came from.
+    public var threadId: String?
+    /// The agent's provider and model, on an agent's change
+    /// (docs/protocol/task-workspace.md); none on older entries.
+    public var provider: String?
+    public var model: String?
 }
 
 public struct PhoneActivityPage: Codable, Sendable {
     public var items: [PhoneTaskActivity]
     public var before: String?
+}
+
+/// Save as task on a Done card's follow-up row, as the Mac's: what the form
+/// starts with (docs/protocol/task-workspace.md, "Follow-up suggestions").
+public enum FollowUpTask {
+    /// The server's title limit (runner/src/project-task-limits.ts).
+    public static let titleMax = 80
+    /// The server's details limit (TASK_TEXT_MAX).
+    public static let detailsMax = 2000
+
+    /// The row's words (its links' words, not their Markdown) on one line,
+    /// cut at a word to fit a task's title, without a closing full stop or a
+    /// comma or dash left hanging. A single word too long is cut short.
+    /// Counted in UTF-16, as the server counts.
+    public static func title(_ text: String) -> String {
+        let line = clean(text)
+        guard line.utf16.count > titleMax else { return line }
+        var kept = ""
+        for word in line.split(separator: " ") {
+            let next = kept.isEmpty ? String(word) : kept + " " + word
+            if next.utf16.count > titleMax { break }
+            kept = next
+        }
+        if kept.isEmpty {
+            // One word longer than a title: as much of it as fits.
+            for ch in line where (kept + String(ch)).utf16.count <= titleMax { kept.append(ch) }
+        }
+        return clean(kept.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-–—")))
+    }
+
+    /// The whole row, as its words, for the task's details.
+    public static func details(_ text: String) -> String {
+        details(text, why: nil)
+    }
+
+    /// With the agent's reason for the row (`nextNotes`): the reason alone
+    /// when the title holds the whole row, else the whole row, a blank line
+    /// and the reason, so nothing the title cut is lost. No reason: the row.
+    public static func details(_ text: String, why: String?) -> String {
+        let row = AskAnswer.linkWords(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let why = AskAnswer.linkWords(why ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let joined = why.isEmpty ? row : title(text) == clean(text) ? why : row + "\n\n" + why
+        return String(joined.prefix(detailsMax))
+    }
+
+    private static func clean(_ text: String) -> String {
+        var t = AskAnswer.linkWords(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if t.hasSuffix(".") { t.removeLast() }
+        return t
+    }
 }

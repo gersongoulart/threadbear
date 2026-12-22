@@ -220,7 +220,7 @@ pub struct Threadbear {
     pub(crate) recipes: crate::recipes::RecipesState,
     /// The Live pages list and its views (live_pages_list.rs).
     pub(crate) live_pages: crate::live_pages_list::LivePagesState,
-    /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
+    /// The Memory Vault browser view (memory_vault.rs).
     pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
     /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
     pub(crate) agent_plugins_rev: u64,
@@ -308,6 +308,8 @@ pub struct Threadbear {
     /// connectors_panel.rs: the two were panels until 11 Dec 2026).
     pub(crate) runners_panel: crate::runners_panel::RunnersPanelState,
     pub(crate) updates_panel: crate::updates_panel::UpdatesPanelState,
+    /// The left bar's Edit left bar popover, while it's open (left_bar.rs).
+    pub(crate) left_bar: crate::left_bar::LeftBarState,
     pub(crate) connectors_panel: crate::connectors_panel::ConnectorsPanelState,
     /// Each thread's slash commands, for the composer's palette.
     pub(crate) slash: crate::slash_palette::SlashState,
@@ -775,6 +777,7 @@ impl Threadbear {
             remote: Default::default(),
             runners_panel: Default::default(),
             updates_panel: Default::default(),
+            left_bar: Default::default(),
             connectors_panel: Default::default(),
             slash: Default::default(),
             move_sheet: None,
@@ -1870,16 +1873,45 @@ impl Threadbear {
     /// Reads synced cross-device preferences from the runner (`userPrefs.get`).
     pub(crate) fn load_user_prefs(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        let connection = self.user_prefs_sync.connection();
         cx.spawn(async move |this, cx| {
             let res = call(client, "userPrefs.get", json!({})).await;
-            this.update(cx, |this, cx| {
-                if let Ok(v) = res {
-                    this.apply_user_prefs_snapshot(&v, cx);
-                }
+            this.update(cx, |this, cx| match res {
+                Ok(v) => this.apply_user_prefs_snapshot(&v, cx),
+                Err(_) => this.stop_asking_for_task_views(connection, cx),
             })
             .ok();
         })
         .detach();
+        // A runner whose backend never answers doesn't hold the starter
+        // views back for good: they're made here, and a synced list that
+        // comes later still replaces them.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(30))
+                .await;
+            this.update(cx, |this, cx| {
+                this.stop_asking_for_task_views(connection, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The saved views stay on this Mac for this connection, if it's still
+    /// the one asked on and nothing's been heard.
+    fn stop_asking_for_task_views(&mut self, connection: u64, cx: &mut Context<Self>) {
+        use threadbear_core::user_prefs::TaskViewsSync;
+        if self.user_prefs_sync.connection() != connection
+            || self.user_prefs_sync.task_views_sync() != TaskViewsSync::Asking
+        {
+            return;
+        }
+        self.user_prefs_sync
+            .set_task_views_sync(TaskViewsSync::Local);
+        if self.tasks.workspace {
+            self.make_starter_views_once(cx);
+        }
     }
 
     fn local_user_prefs_patch(&self) -> threadbear_core::user_prefs::UserPrefsPatch {
@@ -1898,12 +1930,22 @@ impl Threadbear {
             last_picker: (!last_picker.is_empty()).then_some(last_picker),
             accent: synced_accent,
             dictation_words: None,
+            // Not before the starters are made: this seeds an unset
+            // field, and the starters never replace a list that's there.
+            task_views: self
+                .settings
+                .saved
+                .task_views
+                .clone()
+                .filter(|_| self.settings.saved.task_view_starters == Some(true)),
         }
     }
 
     pub(crate) fn apply_user_prefs_snapshot(&mut self, value: &Value, cx: &mut Context<Self>) {
-        use threadbear_core::user_prefs::UserPrefsSnapshot;
+        use threadbear_core::user_prefs::{TaskViewsSync, UserPrefsSnapshot};
         let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(value);
+        self.user_prefs_sync
+            .set_task_views_sync(TaskViewsSync::from_envelope(value));
         let local = self.local_user_prefs_patch();
         let effect = self
             .user_prefs_sync
@@ -1914,6 +1956,13 @@ impl Threadbear {
         if let Some(save) = effect.send {
             self.send_user_prefs_save(save, cx);
         }
+        // Now it's known whether there's a synced list: one was adopted
+        // just above, else the starters can be made (and go up).
+        if self.tasks.workspace {
+            self.make_starter_views_once(cx);
+        }
+        // After the starters, so changes made before them go up with them.
+        self.send_unsynced_task_views(cx);
     }
 
     fn apply_user_prefs_patch(
@@ -1921,6 +1970,9 @@ impl Threadbear {
         patch: threadbear_core::user_prefs::UserPrefsPatch,
         cx: &mut Context<Self>,
     ) {
+        if let Some(list) = patch.task_views {
+            self.take_server_task_views(list, cx);
+        }
         let mut prefs_changed = false;
         if let Some(recent) = patch.recent_slash {
             if self.new_thread.prefs.recent_slash != recent {
@@ -1965,7 +2017,7 @@ impl Threadbear {
         }
     }
 
-    fn send_user_prefs_save(
+    pub(crate) fn send_user_prefs_save(
         &mut self,
         save: threadbear_core::user_prefs::PrefsSave,
         cx: &mut Context<Self>,
@@ -1980,6 +2032,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let res = call(client, "userPrefs.set", params).await;
             this.update(cx, |this, cx| {
+                let answered = matches!(&res, Ok(v) if UserPrefsSnapshot::decode_envelope(v).0);
                 let effect = match res {
                     Ok(v) => {
                         let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(&v);
@@ -2002,6 +2055,13 @@ impl Threadbear {
                 }
                 if let Some(next) = effect.send {
                     this.send_user_prefs_save(next, cx);
+                }
+                // Unsynced view changes still owed: one queued behind
+                // another save can be dropped. Only after a synced answer:
+                // a failure isn't tried again at once (the next snapshot
+                // does that).
+                if answered {
+                    this.send_unsynced_task_views(cx);
                 }
             })
             .ok();
@@ -2877,6 +2937,8 @@ impl Threadbear {
             // The box and its card locked while the thread moves, with what
             // the box says in place of its words.
             out["moving"] = json!(composer.moving_line(cx));
+            // A running council's stage bar over the box (council_bar.rs).
+            out["councilBar"] = composer.council_bar_dump(cx);
             // The refusal offer the box has over it (RefusalOffer), as its
             // button reads.
             let refused = composer.thread_id.is_some()
@@ -2968,8 +3030,15 @@ impl Threadbear {
         // Nested threads (nested.rs) only with the experiment on, and not
         // while searching: a search lists what it found, each on its own row.
         let nested = query.is_empty() && self.nested_threads_on();
+        // Priority first sorts by each thread's task (inbox_priority.rs):
+        // worked out again when a task or the day changes.
+        let priority = (self.sidebar.order == inbox::InboxOrder::Priority)
+            .then(|| self.thread_task_index())
+            .flatten();
+        let tasks_key = priority.as_ref().map(|i| i.key);
         if let Some(c) = self.sections_cache.borrow().as_ref() {
             if c.changes == changes
+                && c.tasks_key == tasks_key
                 && c.outbox == outbox
                 && c.query == query
                 && c.order == self.sidebar.order
@@ -3003,10 +3072,16 @@ impl Threadbear {
         let nesting =
             nested.then(|| Rc::new(threadbear_core::nested::Nesting::build(all(), now, &wakes)));
         let shown = all().filter(|t| query.is_empty() || inbox::matches(t, &query));
-        let sections = match &nesting {
-            Some(n) => inbox::sections_nested(shown, now, self.sidebar.order, &wakes, n),
-            None => inbox::sections_ordered(shown, now, self.sidebar.order, &wakes),
-        };
+        let no_tiers = HashMap::new();
+        let tiers = priority.as_ref().map(|i| &*i.tiers).unwrap_or(&no_tiers);
+        let sections = inbox::sections_prioritized(
+            shown,
+            now,
+            self.sidebar.order,
+            &wakes,
+            nesting.as_deref(),
+            tiers,
+        );
         let mut sections =
             threadbear_core::section_drag::reorder_sections(sections, &self.sidebar.section_order);
         // The Inbox's rows gathered into groups (not while searching: a search
@@ -3051,8 +3126,15 @@ impl Threadbear {
             .filter(|at| *at > now)
             .min()
             .unwrap_or(i64::MAX);
+        // And at midnight, when a task due tomorrow is due today.
+        let until = if priority.is_some() {
+            until.min(crate::inbox_priority::next_midnight_ms())
+        } else {
+            until
+        };
         *self.sections_cache.borrow_mut() = Some(SectionsCache {
             changes,
+            tasks_key,
             outbox,
             query,
             order: self.sidebar.order,
@@ -3277,6 +3359,7 @@ impl Render for Threadbear {
         // below (a live page in the transcript drew over the viewer: Gemini's
         // review, 19 Nov).
         let tour = self.updates_panel.tour.is_open();
+        let intro = self.tour.tour.is_on() || self.hello.at.is_some();
         let pages = {
             let side = self.side.read(cx);
             crate::web_panels::sweeper(
@@ -3285,15 +3368,18 @@ impl Render for Threadbear {
                 self.share_popover.is_some()
                     || self.anything.is_some()
                     || side.viewer.is_open()
-                    || tour,
+                    || tour
+                    || intro,
             )
         };
         // Videos and PDFs in the system's views the same way (media_view.rs),
         // hidden under the picture viewer and the pane's own menus too.
         let media = {
             let side = self.side.read(cx);
-            let everything =
-                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open();
+            let everything = self.share_popover.is_some()
+                || self.anything.is_some()
+                || side.viewer.is_open()
+                || intro;
             let menus = self
                 .open_menu_at()
                 .into_iter()
@@ -3490,6 +3576,8 @@ impl Threadbear {
 /// What `shown_sections` last worked out, and from what.
 struct SectionsCache {
     changes: u64,
+    /// The task index it sorted by, under Priority first.
+    tasks_key: Option<crate::inbox_priority::IndexKey>,
     /// `thread::outbox_changes` when they were worked out.
     outbox: u64,
     query: String,

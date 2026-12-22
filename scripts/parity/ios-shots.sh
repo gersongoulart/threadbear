@@ -52,7 +52,7 @@ i=0
 results=()
 for id in $(python3 -c 'import json,sys; [print(t["threadId"]) for t in json.load(open(sys.argv[1]))["threads"]]' "$SEED"); do
   i=$((i + 1))
-  xcrun simctl launch --terminate-running-process "$SIM" com.mikecann.threadbear -ThreadbearPair "$LINK" -ThreadbearOpen "$id" >/dev/null
+  xcrun simctl launch --terminate-running-process "$SIM" com.mikecann.threadbear -ThreadbearPair "$LINK" -ThreadbearOpen "$id" -ThreadbearNotesOpen >/dev/null
   # Pairing, the live query and the thread's first page: until its words
   # show, or 25 s. Never under 4 s, so a card still settling isn't caught
   # half drawn.
@@ -64,7 +64,22 @@ for id in $(python3 -c 'import json,sys; [print(t["threadId"]) for t in json.loa
     missing=$(node "$ROOT/scripts/parity/words.mjs" "$OUT/iphone-$i.txt" "$SEED" "$i") && break
     sleep 2
   done
-  results+=("{\"file\":\"iphone-$i.png\",\"missing\":$missing}")
+  # Words above the screen: a tall reply with a card under it pushed the
+  # council's decision off the top on 20 Dec. Look again from the thread's
+  # top (-ThreadbearScrollTop) and count what either screen showed.
+  if [[ "$missing" != "[]" ]]; then
+    xcrun simctl launch --terminate-running-process "$SIM" com.mikecann.threadbear -ThreadbearPair "$LINK" -ThreadbearOpen "$id" -ThreadbearNotesOpen -ThreadbearScrollTop >/dev/null
+    sleep 10
+    if xcrun simctl io "$SIM" screenshot "$OUT/iphone-$i-top.png" >/dev/null 2>&1; then
+      "$OCR" "$OUT/iphone-$i-top.png" > "$OUT/iphone-$i-top.txt" 2>/dev/null || true
+      # The first picture may never have come: a missing file isn't the end of the run.
+      cat "$OUT/iphone-$i.txt" "$OUT/iphone-$i-top.txt" > "$OUT/iphone-$i-both.txt" 2>/dev/null || true
+      missing=$(node "$ROOT/scripts/parity/words.mjs" "$OUT/iphone-$i-both.txt" "$SEED" "$i") || true
+      top=",\"top\":\"iphone-$i-top.png\""
+    fi
+  fi
+  results+=("{\"file\":\"iphone-$i.png\",\"missing\":$missing${top:-}}")
+  top=
   echo "$OUT/iphone-$i.png $missing"
 done
 (IFS=,; echo "[${results[*]}]") > "$OUT/ios.json"

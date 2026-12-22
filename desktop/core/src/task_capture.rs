@@ -141,10 +141,21 @@ pub enum DuePreset {
     Weekend,
     /// Next Monday.
     NextWeek,
+    /// Two weeks from today.
+    TwoWeeks,
+    /// The last day of this month (today when today is that day).
+    EndOfMonth,
 }
 
 impl DuePreset {
-    pub const ALL: [Self; 4] = [Self::Today, Self::Tomorrow, Self::Weekend, Self::NextWeek];
+    pub const ALL: [Self; 6] = [
+        Self::Today,
+        Self::Tomorrow,
+        Self::Weekend,
+        Self::NextWeek,
+        Self::TwoWeeks,
+        Self::EndOfMonth,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -152,6 +163,8 @@ impl DuePreset {
             Self::Tomorrow => "Tomorrow",
             Self::Weekend => "This weekend",
             Self::NextWeek => "Next week",
+            Self::TwoWeeks => "In 2 weeks",
+            Self::EndOfMonth => "End of month",
         }
     }
 
@@ -172,6 +185,15 @@ impl DuePreset {
             Self::Tomorrow => today + Duration::days(1),
             Self::Weekend => today + Duration::days(days_to(Weekday::Sat)),
             Self::NextWeek => today + Duration::days(days_to(Weekday::Mon)),
+            Self::TwoWeeks => today + Duration::days(14),
+            Self::EndOfMonth => {
+                let (y, m) = if today.month() == 12 {
+                    (today.year() + 1, 1)
+                } else {
+                    (today.year(), today.month() + 1)
+                };
+                NaiveDate::from_ymd_opt(y, m, 1).map_or(today, |first| first - Duration::days(1))
+            }
         }
     }
 }
@@ -242,6 +264,35 @@ pub fn captured_task(text: &str) -> CapturedTask {
         title: rough_title(text),
         details: Some(text.to_owned()),
         auto_title: true,
+    }
+}
+
+/// As `captured_task`, with a reason that came with the box rather than in
+/// it (a done card follow-up's why). With one, nothing is left for the
+/// runner to title: its title model reads the details, and would fold the
+/// reason in. Short text is the title as it stands and the reason the
+/// details; text that had to be cut keeps the rough title, with all of the
+/// text, a blank line and the reason as details. With none, as
+/// `captured_task`.
+pub fn captured_task_with_details(text: &str, why: Option<&str>) -> CapturedTask {
+    let Some(why) = why.map(str::trim).filter(|w| !w.is_empty()) else {
+        return captured_task(text);
+    };
+    let text = text.trim();
+    let title = if !text.contains('\n') && utf16_len(text) <= KEEP_AS_TITLE {
+        text.to_owned()
+    } else {
+        rough_title(text)
+    };
+    let details = if title == text {
+        why.to_owned()
+    } else {
+        format!("{text}\n\n{why}")
+    };
+    CapturedTask {
+        title,
+        details: Some(details),
+        auto_title: false,
     }
 }
 
@@ -369,6 +420,35 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_ups_reason_is_the_details_and_leaves_the_title_alone() {
+        let why = "Only main.ts was checked by hand; a lint rule keeps the other five sorted.";
+        let task =
+            captured_task_with_details("Turn on the lint rule that sorts imports", Some(why));
+        assert_eq!(task.title, "Turn on the lint rule that sorts imports");
+        assert_eq!(task.details.as_deref(), Some(why));
+        assert!(!task.auto_title);
+
+        // No reason, or an empty one: as the plain box saves it.
+        assert_eq!(
+            captured_task_with_details("Fix the login bug", Some("  ")),
+            captured_task("Fix the login bug")
+        );
+        assert_eq!(
+            captured_task_with_details("Fix the login bug", None),
+            captured_task("Fix the login bug")
+        );
+
+        // Long text: a rough title of its own, nothing left for the runner
+        // to title (it would read the reason), all of the text then the
+        // reason as details.
+        let said = "I need to register for the Acme drone photo offer so we can make some money from my pics.";
+        let long = captured_task_with_details(said, Some(why));
+        assert_eq!(long.title, "Register for the Acme drone photo offer");
+        assert_eq!(long.details, Some(format!("{said}\n\n{why}")));
+        assert!(!long.auto_title);
+    }
+
+    #[test]
     fn a_second_line_means_the_runner_titles_it() {
         let task = captured_task("Pick a venue\nSomewhere near the station");
         assert_eq!(task.title, "Pick a venue");
@@ -450,6 +530,15 @@ mod tests {
         assert_eq!(DuePreset::Weekend.date(d(12, 19)), d(12, 26));
         // On a Monday next week is the following Monday.
         assert_eq!(DuePreset::NextWeek.date(d(12, 21)), d(12, 28));
+        assert_eq!(DuePreset::TwoWeeks.date(wed), d(12, 30));
+        assert_eq!(DuePreset::EndOfMonth.date(wed), d(12, 31));
+        // On the last day of a month, end of month is today.
+        assert_eq!(DuePreset::EndOfMonth.date(d(12, 31)), d(12, 31));
+        let feb = NaiveDate::from_ymd_opt(2028, 2, 3).unwrap();
+        assert_eq!(
+            DuePreset::EndOfMonth.date(feb),
+            NaiveDate::from_ymd_opt(2028, 2, 29).unwrap()
+        );
         assert_eq!(due_label(d(12, 21), wed), "Mon 21 Dec");
         assert_eq!(due_label(d(12, 17), wed), "Tomorrow");
     }

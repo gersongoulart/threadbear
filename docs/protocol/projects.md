@@ -84,9 +84,9 @@ the backend; an older draining runner (no `creationGuard`) that asks
 `drain.projects` `find` gets the project as Full threads are told it, with
 no ceiling, since it would tell it to its threads as it is.
 
-With the Memory vault experiment on, sessions also carry vault memory, and a
-project joined mid-session sends its vault memory with the next message;
-`runner/src/experiments/memoryVault.md` says what goes and when.
+Sessions also carry vault memory, and a project joined mid-session sends
+its vault memory with the next message; settings.md, "Memory vault", says
+what goes and when.
 
 **The librarian** is the runner's own background job that keeps projects
 up to date, on the small model (`models.*`, feature `projects`, inside the
@@ -260,11 +260,17 @@ looks again a few seconds after a project is made or its folders change,
 and every hour at all of them, copying again when the file has changed or
 a better one has turned up. A project with no picture gets an SF Symbol:
 one small-model call (feature `projects`, in the budget, not while paused,
-never for a private folder) choosing from a fixed list. One Mike or an
-agent chose (`projects.setIcon`, `update_project`'s `icon`) is never
-swapped for another by the librarian, but a chosen picture is copied
-again on the hourly look when its file changes (still theirs), and keeps
-its last copy if the file goes.
+never for a private folder) choosing from a fixed list. One Mike chose
+(`projects.setIcon`) is never swapped for another by the librarian, but
+a chosen picture is copied again on the hourly look when its file
+changes (still his), and keeps its last copy if the file goes. One an
+agent chose (`update_project`'s `icon`) is the same until the repo gets
+a new icon of its own: the first look after the choice notes the best
+picture the folders have then (`repoBest`, kept in the runner), and a
+different one later, or that one changed, sends the project back to
+automatic and the librarian puts it in. So a picture made for a project
+with none gives way to the app icon it gets later, while a choice made
+over a picture the repo already had stays (Mike, 18 Dec 2026).
 
 **No fix threads.** From 30 Oct to 2 Nov 2026 a look could start a thread
 to fix a problem Mike mentioned with his tools. It was removed before going
@@ -312,10 +318,36 @@ read the same ones; the runner follows the table and keeps a copy in
 `tasks.json` in the data dir, which is the store itself with sync off or a
 backend before 122. The app only talks to its runner.
 
+From API 160 the runner follows only what changed: `sync:projectTasksSince
+{ key, runnerId, since? }` answers `{ tasks, newest?, more? }`, every task
+without `since`, else those written at or after it, oldest first. Every
+write stamps the row with Convex's time (`changedMs`, never sent out). The
+runner asks again from just past `newest`. A write's time is when it
+started, so one that started first can land second: 60 seconds after
+hearing writes it reads once more, in a query of its own, from before them
+(60 seconds before `newest` after every task), and only that answer moves
+where the next one starts. So a change is two reads of its row, not the
+whole list. `more` (more changed than one
+answer holds) sends it back to every task; twice in a row, or on the answer
+of every task (more tasks than one answer holds), and it stays on every
+task until it restarts. It reads every task when it starts, which is
+how anything gone from Convex goes from its copy: only the runner deletes
+its tasks (the main key acting for it could too, which nothing does, and
+this runner wouldn't hear it until it restarts). Ids it deleted are ignored
+from then on, as an answer on its way can still hold one. A Convex row
+heard while its own change was on its way is taken once that lands unless
+it's older, even at the rev of a refused write's answer (a scrub keeps the
+rev): the live query ends on the latest copy. Until some row has a time it stays on every task. Against an older
+backend it follows `sync:projectTasks`, the whole list, and moves over on
+its next 30-second check once the backend reaches 160.
+
 An explicit task reference in a desktop message is ordinary Markdown text,
 `[#41 Short title](task:t_1234567890)`. The ID after `task:` is the task
 tool's full ID. Numbers alone can repeat across projects. Readers without
-task chips keep the words. A reference never changes the task.
+task chips keep the words. A reference never changes the task. The note
+before an agent's turn names the tasks its message references, by ID, for
+the agent to read with `list_tasks`; Draft a thread puts only the chip in
+the draft, not the task's words.
 
 ```ts
 type ProjectTask = {
@@ -388,16 +420,70 @@ doesn't repeat a review within 7 days unless the task changes.
 | Method | Params | Reply |
 | --- | --- | --- |
 | `tasks.list` | `{ projectId? }` | `{ tasks: ProjectTask[], on: boolean }` |
-| `tasks.create` | `{ projectId, title, type?, state?, owner?, parentId?, details?, options?, due?, list?, priority?, kind?, links?, threadId?, autoTitle? }` | `{ task }` |
+| `tasks.create` | `{ projectId, title, type?, state?, owner?, parentId?, details?, options?, due?, list?, priority?, kind?, links?, threadId?, autoTitle?, autoFields? }` | `{ task }` |
 | `tasks.update` | `{ taskId, rev?, title?, type?, state?, owner?, parentId?, details?, answer?, options?, due?, list?, priority?, kind?, links?, addThread?, beforeId? }` | `{ task }` |
 | `tasks.delete` | `{ taskId }` | `{ deleted: string[] }` |
 
-`autoTitle: true` (the New task box, for anything longer than a short line)
-says `title` is a rough one and `details` is everything typed: after
-answering, the runner asks the small model for a short title from the
-details (`task-titles.ts`, feature `task-titles`) and sets it with `by:
-"librarian"`, unless the title changed meanwhile. No pool, no room or a
-private folder leaves the rough title. An older runner ignores the flag.
+`autoFields` (the New task box) lists the fields Mike left on automatic,
+from `title`, `list`, `priority`, `projects`, `tags`, `due` and `kind`;
+`autoTitle: true` is the older way to say `title` alone. `title` in it
+says `title` is a rough one and `details` is everything typed. After
+answering, the runner asks Opus once (`task-autofill.ts`, feature
+`task-titles`, `strong`) for those fields from the details (or the title,
+for a short line), with today's date, the live projects and the tags in
+use, each with up to three titles of the tasks that have it most
+recently (none from a private folder's project), so a tag that says when
+or where rather than what ("weekend") goes on tasks like those it's on.
+It sets the ones the words give a reason for with `by:
+"librarian"`: a list only Up next or Ideas, a due date not in the past,
+projects it knows, at most three short tags. A field changed meanwhile
+stays. No pool, no room, an unreadable answer or a private folder leaves
+the task as saved. A title that isn't being rewritten is read with the
+details. An older runner ignores `autoFields`.
+
+With runner.json's `tasks.alwaysDue` (off unless `true`; Mike's runners
+set it), an unfiled task with `due` asked for and none set always gets a
+date: the model is told to give the day the words name, else the soonest
+sensible one (today or tomorrow for a quick message, call or reply, the
+coming weekend for chores, errands and jobs at home), null only for an
+idea. When it gives none, or the model fails or answers unreadably, the
+runner sets the coming weekend in local time (`weekendDue`: Monday to
+Friday the Saturday, Saturday the Sunday, Sunday the next Saturday). Not
+for a task on Ideas or being put there, one the model files in a project,
+one closed meanwhile, or one whose due date was set meanwhile.
+
+The phone's New task box asks the same through Convex (`phone:createTask`'s
+`autoFields`, API 153, below): the row carries them as `autoFill`
+(`sync:projectTasks` gives it), and the runner that hears one, saved in the
+last 7 days (the Mac may have slept since) and not filled before, fills it
+by the same path as `tasks.create`: `autoFilling` until the model answers,
+then `autoFilled`. It keeps `autoFill` off its own copy, so its next write
+drops it from the row; when the model changes nothing, it writes the row
+back as it is once the model has answered, so the row stops asking.
+`tasks.json` keeps the ids it has filled (`autoFillHeard`, for 7 days), so a
+restart, a later snapshot or an older runner writing the row back as it
+heard it doesn't fill one twice. A fill still running when the runner stops
+is listed too (`autoFillRunning`, each id with the fields still to fill), and
+starts again when its row is first heard after the next start, on Convex's
+copy, for those fields less any the model filled before it stopped, any set
+elsewhere meanwhile (no longer in the row's `autoFill`, or changed) and any
+a change made here, still on its way, sets. A model answering while the
+runner hands over leaves it listed. A row heard while a change made here
+is still on its way isn't filled for the fields that change sets. An older runner leaves `autoFill` alone,
+and `sync:putProjectTasks` takes it back from one.
+
+Until the model answers (or gives up after 90 s), each task the runner
+sends also carries `autoFilling`, the fields it's still filling in
+(`title` only for long text), from the create reply and the first
+`tasks.updated` on; a field someone changes meanwhile drops out of it. Kept
+in memory on this runner only. The Mac app draws those fields as pulsing
+grey bars, the row with a turning arc for its status and a grey italic
+title while a better one is coming.
+
+Each task the runner sends carries `autoFilled`, the fields the model
+filled (and `projects` at once when one was sent to be checked), kept in
+`tasks.json` on this runner only. A field leaves it when anyone else
+changes it; the app shows "auto" beside those.
 
 `tasks.delete` removes a task for good, with its subtasks, comments and
 history, and answers every id it removed. Only the user's app calls it (the
@@ -421,9 +507,27 @@ rev, state: "todo" | "done" }` ticks one off or opens it again, from the
 `rev` the app showed: it answers `{ rev }`, or `null` when the task changed
 meanwhile (the app shows the newer one). The runner follows the table and
 takes the change. `phone:createTask { token, runnerId, projectId, title,
-type?, parentId? }` (API 126) adds one as Mike's (`by: "you"`), at the end of
+type?, parentId?, details?, threadId? }` (API 126) adds one as Mike's (`by: "you"`), at the end of
 its list or its parent's, numbered after the project's highest; a runner
-adding one at the same moment can give the same number. A sign-in may add 30
+adding one at the same moment can give the same number. Since API 147 it
+also takes `details` (up to 2,000 characters, blank is none) and `threadId`,
+the thread it was saved from: that thread must be on `runnerId`, or it's
+refused (`notFound`). Since API 153 it takes the New task box's fields too,
+only on a capture (`projectIds` or `tags` given, or `unfiled`; otherwise
+`badArgs`): `autoFields` (any of `title`, `list`, `priority`, `projects`,
+`tags`, `due`, `kind`, repeats dropped, anything else `badArgs`), kept on
+the row as `autoFill` for the runner's model (above), and the ones picked by
+hand, `list` (blank is Backlog, up to 40 characters), `priority` (`urgent`,
+`high`, `medium`, `low`), `due` (a real day as `YYYY-MM-DD`) and `kind`
+(`feature`, `bug`, `chore`). For long text the phone sends all of it as
+`details`, a title cut to 80 characters and `title` in `autoFields`; a short
+line gets no new title, as on the Mac. A phone sends them only to a backend
+of 153 or later. It goes on the created activity as its `threadId` (the
+task's history links back to it), not in `threadIds`, as the desktop's Save
+as task leaves it (task-workspace.md, "Follow-up suggestions"): a linked
+thread's work would show the task as doing. The Done card's Save as task on
+the iPhone and the website sends both, and only to a backend of 147 or
+later; the runner takes `details` with the rest of the row. A sign-in may add 30
 every ten minutes and 200 a day, and the deployment takes 60 and 400 in all
 (`TASK_ADD_LIMITS` in `convex/phone.ts`); past one it throws `rateLimited`,
 "Too many tasks added for now. Try again in N minutes" (or hours). A runner
@@ -433,6 +537,56 @@ them made by a job after its first add (`phone:countTasksOf`). A refused add
 writes nothing, and anything refused is refused before the project's tasks
 are read. On the iPhone the list is a sheet: tap the project in a
 thread's title, or a project under Projects in the Inbox's top bar.
+
+The phone's Tasks screen changes the rest of a task the same way (API 155):
+`phone:updateTask { token, runnerId, taskId, rev, patch }`, where `patch`
+holds any of `state` (all five), `list`, `priority`, `due` (a real day as
+`YYYY-MM-DD`), `details` (each of these `null` to clear), `projectIds` and
+`tags` (`[]` for none) and `title`. A field left out stays as it is. It
+writes the row as `tasks.update` would have: the title cleaned the same way,
+a blank list or details is none, repeated projects and tags dropped, closing
+sets `closedAt` and reopening takes it off, and dropping a task drops the
+open tasks anywhere under it (each its own history entry). Each changed task
+gets one history entry, `by: "you"`, in the runner's words for the same
+change ("To do → Waiting · priority none → high", `runner/src/task-changes.ts`).
+A field the patch names leaves the row's `autoFill`, so the runner's model
+doesn't fill it over Mike's choice; the runner, hearing the row, stops showing
+a field changed there as automatic, and a new state settles a closing note
+(task-workspace.md, "Closing on the done card"). It answers `{ rev }`, the same
+`rev` when nothing would change (nothing written), or `null` when the task
+changed meanwhile, as `setTaskState`. A missing task is `notFound`, a missing
+project `notFound`, anything else wrong `badArgs`; `projectIds` and `tags`
+need Tasks on that runner. With Tasks on a change also counts against
+`setTaskState`'s allowance (200 every ten minutes a sign-in, `SEND_LIMITS`),
+"Too many task changes for now". A phone calls it only on a backend of 155
+or later; `setTaskState` stays for older phones.
+
+### Adding tasks from a shortcut
+
+`POST /tasks/add` on the deployment's `.convex.site` adds a task from one of
+Mike's own shortcuts (an iPhone Shortcut, a script) while every Mac sleeps,
+with a key that can add tasks and nothing else (`convex/taskCapture.ts`). A
+phone token would work, but it reads every thread and runs out within a
+year. Send `Authorization: Bearer <key>` and JSON `{ title, details? }`; it
+answers `{ number, title, text }` (`text` is "Added #N: title", for the
+shortcut to show) or `{ error }` with 401 for a bad key, 400 for a bad
+title or details (text only, checked as `phone:createTask` checks them),
+413 past 8 KB, 429 past the limits, and a bare 500 for anything else. Other
+fields are ignored. A title past 80 characters (a dictated one) becomes
+its first words and an ellipsis, with the whole of it at the top of the
+details, as the New task box does. The task is unfiled, in Backlog, as Mike's (`by:
+"you"`), and the runner takes it as it takes a phone's: the row's `autoFill`
+is `list`, `priority`, `tags`, `due` and `kind` (never `projects`, so it
+stays unfiled), with `title` first only when the title was cut, so the
+model fills those in (above). The key counts
+against limits of its own the size of a sign-in's (keyed by the start of
+its hash, so a new key starts afresh), and the deployment's
+`TASK_ADD_LIMITS` beside the phones'.
+
+It's off unless the deployment has both `TASK_CAPTURE_RUNNER` (the
+runner's id) and `TASK_CAPTURE_KEY_SHA256` (the key's SHA-256 in hex). Only
+the hash is kept there; setting a new one turns the old key off at once.
+Tasks has to be on for that runner, or every add is refused.
 
 Agents get two tools: `list_tasks` (a project's tasks, open ones nested,
 done ones with `all`) and `update_tasks` (`add` and `edit` lists in one
@@ -457,7 +611,7 @@ restricted mutations until updated.
 A schedule sends a message at a set time, once (`at`) or over and over
 (`cron`), like Convex's scheduled functions and crons. It either sends to
 a thread that already exists or starts a new thread each time. They're
-kept in `schedules.json` in the data dir. With scheduleRunLog on, its
+kept in `schedules.json` in the data dir. Its
 top-level `history` holds recent outcomes by schedule id and creation time.
 Only `schedules.history` reads them for the desktop. They never go into the
 schedule records, sync writes or `schedules.updated`.
@@ -671,8 +825,11 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
   schedules stay the runner's own file as before.
   From backend API 48 a runner reads the table once with
   `sync:schedulesSince` and then only the rows written since, plus the ids
-  gone (`scheduleGone`, kept a day), asking again from 5 seconds before the
-  newest row it heard. A claim doesn't count as a write for this. An older
+  gone (`scheduleGone`, kept a day): after the whole table from 10 seconds
+  before it, then from just past the newest row heard, and 10 seconds after
+  hearing rows once more from before them, for a write that started first
+  and landed second. So a change is two reads of its row. A claim doesn't
+  count as a write for this. An older
   runner goes on using `sync:schedules`.
 - **Checks**. A schedule's `check` is a
   shell command run first, in its folder, each time it's due

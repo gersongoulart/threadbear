@@ -318,7 +318,13 @@ rest, and `tb <command> --help` explains one.
 - What `./check.sh` runs: `--quick` is the runner's typecheck and unit tests
   (about a minute), and the GPUI port's core and client tests and a `cargo
   check` of the GPUI app when `desktop/` changed; the full run adds a
-  `cargo check` of the whole workspace. It lints the code files a landing changed (everything
+  `cargo check` of the whole workspace. Either way, when `ios/` changed it
+  runs the iPhone kit's `swift test`, and when something the iPhone app
+  compiles changed (its targets' folders, the project, the local packages)
+  it builds the app for the simulator with `xcodebuild` ("iphone app
+  build": arm64 only, unsigned, no simulator booted, its derived data kept
+  in `~/.cache/threadbear-check/build/iphone-app` on a check host),
+  skipping with a note on a host with no Xcode or no iOS Simulator SDK. It lints the code files a landing changed (everything
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
@@ -402,7 +408,11 @@ rest, and `tb <command> --help` explains one.
   `~/.cache/threadbear-check` (longest unused first; any idle three days go
   anyway), so build into those only through `desktop/scripts/remote.sh`.
   A host that stops answering partway is dropped for the
-  next one; if none can be reached it runs here at low priority. `--e2e`
+  next one. If none can be reached, `tb land`'s check and the runner's
+  self-update wait and try again later, never running here; a bare
+  `./check.sh` you run yourself falls back to running here at low
+  priority. With no check host set at all, `tb land` checks each landing by
+  itself here, never in a group. `--e2e`
   always runs here, as it needs the claude login. A tool the checks need
   that a host's system lacks (ImageMagick on a Linux box, installed without
   sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
@@ -731,11 +741,15 @@ reason "Updating to main at <short>: <subject>". `launch.mjs`'s crash
 rollback covers a release that doesn't come up.
 
 - With a check host in `runner.json` (`checkHost`/`checkHosts`), the
-  typecheck and unit tests go there through `check.sh --quick`, the same
-  way a thread's checks do, and run on this Mac at low priority only when
-  no host answers. Mike, 9 Nov: six updates that morning each ran the
-  whole unit suite on his M5 for ten minutes. With no check host they run
-  in the clone as before.
+  typecheck and unit tests go there through `check.sh --runner`, the same
+  way a thread's checks do. When no host answers the update waits and
+  tries again later, keeping the release it has: an update nobody is
+  watching never runs the suite on this Mac (the fork-aware council, 20 Dec
+  2026). Mike, 9 Nov: six updates that morning each ran the whole unit
+  suite on his M5 for ten minutes. While it waits, the Updates panel and
+  `tb status` name the hosts it's waiting for and when it gives up
+  (`hostWait`); before 21 Dec they said up to date. With no check host they
+  run in the clone as before.
 - A commit that `tb land` checked on a check host isn't checked a second
   time. Main only moves to a commit a landing's check passed, and that
   check leaves a line in `threadbear-land-times.log`

@@ -4,6 +4,7 @@
 // mock runner, and raw calls. cli.ts hands these commands over; the
 // formatting and export functions are pure enough to test on their own.
 import { formatArchive } from './agent-archive.ts';
+import { formatArchiveSearch } from './archive-search.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -520,6 +521,7 @@ export function formatStatus(s: RunnerStatus, threads: ThreadSummary[], now: num
   if (s.sync) lines.push(formatSync(s.sync, now));
   if (s.sync?.scrub) lines.push(...formatSecrets(s.sync.scrub, s.secretCheck, now, s.sync.full));
   if (s.archive) lines.push(formatArchive(s.archive, now, duration));
+  if (s.archiveSearch) lines.push(formatArchiveSearch(s.archiveSearch));
   // Releases never touch the LaunchAgent (launch.mjs, the plist, Threadbear
   // Runner.app); only Mike's install-runner.sh does.
   if (u?.launcherChanged) lines.push(`${u.launcherReason ?? 'launch.mjs on main differs from the installed one.'} The runner stages it by itself for the next login; Update it in the app's Updates panel tries again after a failure.`);
@@ -611,8 +613,19 @@ function formatUpdate(u: NonNullable<RunnerStatus['update']>, now: number): stri
     case 'failed':
       return `${label}: the build of main${at} failed${checked}: ${u.reason ?? 'unknown error'}${u.logFile ? ` (output in ${u.logFile})` : ''}`;
     default:
-      return `${label}: up to date${at}${checked}`;
+      return u.hostWait ? `${label}: ${hostWaitWords(u.hostWait, u.commit)}` : `${label}: up to date${at}${checked}`;
   }
+}
+
+// Main's build waiting for a check host (update.ts hostWait), which read as
+// up to date for up to 6 hours before 21 Dec 2026.
+export function hostWaitWords(w: { since: string; until: string; hosts: string[] }, commit?: string): string {
+  const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const h = w.hosts;
+  const who = h.length === 0 ? 'a check host' : h.length === 1 ? h[0] : `${h.slice(0, -1).join(', ')} or ${h[h.length - 1]}`;
+  const none = h.length === 1 ? "it hasn't" : h.length === 2 ? 'neither has' : 'none has';
+  const at = commit ? ` at ${commit.slice(0, 7)}` : '';
+  return `waiting for ${who} to check main${at} (${none} been free since ${time(w.since)}; it keeps trying until ${time(w.until)}, then says the update failed)`;
 }
 
 // Mike's runner, when GitHub's checks keep main's tip from being today's

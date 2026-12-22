@@ -61,7 +61,15 @@ struct ThreadView: View {
     @State private var askNote = ""
     /// Follow-ups ticked on the done card, and the reply it's under.
     @State private var nextPicks: Set<Int> = []
+    /// Done card rows with Ask what this means on, for the card ticked on (nextPickedFor).
+    @State private var nextExplains: Set<Int> = []
     @State private var nextPickedFor: Int?
+    /// Save as task: the follow-up whose sheet is open, what each row of the
+    /// card saved as (for the card's life, under the reply at `seq`), and a
+    /// short "Saved #N to Backlog" after a save.
+    @State private var followUpToSave: FollowUpToSave?
+    @State private var savedFollowUps: (seq: Int?, rows: [Int: String]) = (nil, [:])
+    @State private var savedToast: String?
     /// A card's answer is on its way to the backend: it spins and can't be
     /// pressed again. Uploading first can take a while.
     @State private var sendingCard = false
@@ -138,6 +146,27 @@ struct ThreadView: View {
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(item: $followUpToSave) { followUp in
+            if let thread = detail?.thread {
+                SaveTaskSheet(thread: thread, followUp: followUp, projects: model.projectList.filter { $0.runnerId == thread.runnerId || $0.runnerId == nil }) { number, project in
+                    markSaved(followUp, number: number, project: project)
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if let savedToast {
+                Text(savedToast)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    // At the top, clear of the card it's about and the composer.
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .accessibilityAddTraits(.isStaticText)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: savedToast)
         .sheet(item: $projectShown) { target in
             ProjectSheet(target: target) { pushThread($0) }
         }
@@ -206,6 +235,46 @@ struct ThreadView: View {
                 for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
                 model.opensModelPickerAtLaunch = false
                 modelPickerShown = true
+            }
+            // For sim-shots.sh: Save as task on the card's first follow-up,
+            // its sheet open ("savetask"), or saved already ("savedtask").
+            let args = ProcessInfo.processInfo.arguments
+            if model.isFake, args.contains("-ThreadbearSaveTask") || args.contains("-ThreadbearSavedTask") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                // And its messages, which key the card.
+                try? await Task.sleep(for: .seconds(1))
+                if let thread = detail?.thread, let text = thread.next?.first {
+                    let seq = Turns.doneCardSeq(history.live != nil ? history.messages : detail?.messages ?? [])
+                    let followUp = FollowUpToSave(index: 0, seq: seq, text: text, why: thread.nextNote(0))
+                    if args.contains("-ThreadbearSavedTask"), let backend = model.backend,
+                       let made = try? await backend.createTask(runnerId: thread.runnerId, title: FollowUpTask.title(text), projectIds: [],
+                                                                details: FollowUpTask.details(text, why: thread.nextNote(0)), threadId: thread.threadId) {
+                        markSaved(followUp, number: made.number, project: nil)
+                    } else {
+                        followUpToSave = followUp
+                    }
+                }
+            }
+            // For sim-shots.sh: the done card's first ⋯ menu open
+            // ("done-menu"), or its rows ticked, asked about and started in
+            // a new thread ("done-states").
+            if model.isFake, args.contains("-ThreadbearDoneMenu") || args.contains("-ThreadbearDoneStates") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                try? await Task.sleep(for: .seconds(1.5))
+                if args.contains("-ThreadbearDoneStates"), let thread = detail?.thread, let next = thread.next, next.count > 2 {
+                    nextPickedFor = Turns.doneCardSeq(history.live != nil ? history.messages : detail?.messages ?? [])
+                    nextPicks = [0, 2]
+                    nextExplains = [1]
+                    carryOn(thread, card: nextPickedFor, index: 2)
+                }
+                #if DEBUG
+                if args.contains("-ThreadbearDoneMenu") {
+                    // With the states, the started row's: once it's made.
+                    let states = args.contains("-ThreadbearDoneStates")
+                    if states { try? await Task.sleep(for: .seconds(3)) }
+                    MenuOpener.open(row: states ? 2 : 0)
+                }
+                #endif
             }
             // For sim-shots.sh: a reply box with something typed in.
             if let text = model.draftText {
@@ -290,8 +359,21 @@ struct ThreadView: View {
                             MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
-                        case let .gap(gap): GapView(gap: gap)
-                        case let .note(note): LoginNoteView(text: note.text)
+                        case let .gap(gap): NoteRow(gap: gap)
+                        case let .note(note):
+                            let pill = NotePill(note: note)
+                            NoteRow(note: note,
+                                    buttons: NoteButton.buttons(for: pill, note: note, in: messages, thread: model.shown(thread),
+                                                                now: model.now, canSayShouldHaveShown: model.canSayShouldHaveShown,
+                                                                canMove: model.canChangeThreadSettings)) { button in
+                                // Move to… opens the composer's model picker; a
+                                // pick there moves the thread as the chip's does.
+                                if let change = button.change {
+                                    model.change(thread.threadId, change)
+                                } else if button == .moveTo {
+                                    modelPickerShown = true
+                                }
+                            }
                         }
                     }
                     ForEach(pins.trailing) { PinnedPicture(image: $0) }
@@ -340,19 +422,36 @@ struct ThreadView: View {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
                         // Already archived, its button takes it back to the inbox (26 Nov).
-                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [],
-                                 tasks: DoneTaskRows(next: thread.next ?? [], strip: thread.doneTasks, pickOne: thread.nextPick == "one" && (thread.next?.count ?? 0) > 1, pending: model.doneTaskTick(thread.threadId)),
+                        DoneCard(next: thread.next ?? [], nextNotes: (thread.next ?? []).indices.map { thread.nextNote($0) },
+                                 nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [],
+                                 tasks: DoneTaskRows(strip: thread.doneTasks, pending: model.doneTaskTick(thread.threadId)),
                                  tasksBusy: model.doneTaskBusy(thread.threadId), tick: { model.tickDoneTask(thread.threadId, $0) },
                                  openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
-                            sendCard(thread, lastSeq: messages.last?.seq)
+                            sendCard(thread, lastSeq: Turns.doneCardSeq(messages))
                         } archive: {
                             if thread.archivedAt != nil { change(.unarchive) } else { archive() }
                         }
-                        .onChange(of: messages.last?.seq, initial: true) {
+                        // A local struct's trailing closures fill send and archive, so these go by name after.
+                        .savingTasks(model.canSaveFollowUps(thread) ? { index in
+                            let next = thread.next ?? []
+                            guard next.indices.contains(index) else { return }
+                            followUpToSave = FollowUpToSave(index: index, seq: Turns.doneCardSeq(messages), text: next[index], why: thread.nextNote(index))
+                        } : nil, savedAs: savedFollowUps.seq == Turns.doneCardSeq(messages) ? savedFollowUps.rows : [:])
+                        .carryingOn(explained: $nextExplains, start: model.canCarryOn(thread) ? { index in
+                            carryOn(thread, card: Turns.doneCardSeq(messages), index: index)
+                        } : nil, state: { index in
+                            let next = thread.next ?? []
+                            guard next.indices.contains(index) else { return .none }
+                            return model.carryOnState(CarryOnRow(threadId: thread.threadId, card: Turns.doneCardSeq(messages), index: index, text: next[index]))
+                        })
+                        .onChange(of: Turns.doneCardSeq(messages), initial: true) {
                             // A new reply's card starts with nothing ticked.
-                            if nextPickedFor != messages.last?.seq { nextPicks = []; nextPickedFor = messages.last?.seq }
+                            if nextPickedFor != Turns.doneCardSeq(messages) { nextPicks = []; nextExplains = []; nextPickedFor = Turns.doneCardSeq(messages) }
                         }
                         .transition(Juice.cardGoes)
+                    }
+                    if let council = thread.council, thread.archivedAt == nil {
+                        CouncilBarView(council: council) { await sendCouncil($0, to: thread) }
                     }
                     if let note = sentNote {
                         Text(note).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
@@ -370,6 +469,20 @@ struct ThreadView: View {
             }
             .defaultScrollAnchor(.bottom)
             .scrollPosition($scrollPosition)
+            #if DEBUG
+            // -ThreadbearScrollTop (debug builds): the parity run's second
+            // look (scripts/parity/ios-shots.sh), for words a tall reply and
+            // its card pushed off the top of the screen.
+            .task {
+                guard ProcessInfo.processInfo.arguments.contains("-ThreadbearScrollTop") else { return }
+                // Again each second: a page of history landing late
+                // scrolls back to the newest (the onChange below).
+                for _ in 0..<30 {
+                    try? await Task.sleep(for: .seconds(1))
+                    scrollPosition.scrollTo(edge: .top)
+                }
+            }
+            #endif
             .onScrollPhaseChange { _, phase in
                 scrolling = phase.isScrolling
                 guard !scrolling else { return }
@@ -475,6 +588,20 @@ struct ThreadView: View {
             workLink = hit
         }
         return .handled
+    }
+
+    /// A follow-up saved as a task: its row says so for the card's life, and
+    /// a note at the bottom says so for a moment.
+    private func markSaved(_ followUp: FollowUpToSave, number: Int, project: String?) {
+        var rows = savedFollowUps.seq == followUp.seq ? savedFollowUps.rows : [:]
+        rows[followUp.index] = "Saved as #\(number)" + (project.map { " in \($0)" } ?? "")
+        savedFollowUps = (followUp.seq, rows)
+        let note = "Saved #\(number) to Backlog"
+        savedToast = note
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if savedToast == note { savedToast = nil }
+        }
     }
 
     /// "Waiting for the Mac" while a command sits in the queue, so a
@@ -764,7 +891,7 @@ struct ThreadView: View {
             // Waiting on its own work isn't done, as on the Mac.
             && thread.wait?.section != .running
             && Turns.lastShown(messages)?.role == .assistant && nothingOnItsWay
-            && (answeredDone == nil || answeredDone != messages.last?.seq)
+            && (answeredDone == nil || answeredDone != Turns.doneCardSeq(messages))
     }
 
     /// Which card is showing, so it's only that changing that animates.
@@ -796,6 +923,22 @@ struct ThreadView: View {
         }
     }
 
+    /// Start it in a new thread on a done card row: off the next message as
+    /// it's sent, so it never goes with it too; back on only if the runner
+    /// refuses, and only while it's still this card.
+    private func carryOn(_ thread: PhoneThread, card: Int?, index: Int) {
+        let next = thread.next ?? []
+        guard next.indices.contains(index) else { return }
+        let ours = nextPickedFor == card
+        let taken = ours ? CarryOnTaken.take(index, picked: &nextPicks, explained: &nextExplains) : nil
+        let pickOne = thread.nextPick == "one" && next.count > 1
+        let started = model.carryOn(CarryOnRow(threadId: thread.threadId, card: card, index: index, text: next[index])) {
+            guard let taken, nextPickedFor == card else { return }
+            taken.restore(picked: &nextPicks, explained: &nextExplains, pickOne: pickOne)
+        }
+        if !started, let taken { taken.restore(picked: &nextPicks, explained: &nextExplains, pickOne: pickOne) }
+    }
+
     /// Sends what's typed, with any answers picked on the card of asks
     /// before it (the Mac's one message: each picked ask, then the rest),
     /// or the follow-ups ticked on the done card.
@@ -806,14 +949,13 @@ struct ThreadView: View {
         let answers = AskAnswer.answers(asks: asks, picks: picks).map(\.answer)
         let next = thread.next ?? []
         // Only while the card they were ticked on is the last reply's.
-        let lastSeq = (history.live?.messages ?? detail?.messages)?.last?.seq
-        // Only rows still drawn as follow-ups: one ticked before the Tasks strip came is an offer now.
-        let shownFollowUps = DoneTaskRows(next: next, strip: thread.doneTasks, pickOne: thread.nextPick == "one" && next.count > 1).followUps
-        let followUps = nextPickedFor == lastSeq ? next.indices.filter { nextPicks.contains($0) && shownFollowUps.contains($0) }.map { next[$0] } : []
+        let lastSeq = Turns.doneCardSeq(history.live?.messages ?? detail?.messages ?? [])
+        let followUps = nextPickedFor == lastSeq ? next.indices.filter { nextPicks.contains($0) }.map { next[$0] } : []
+        let explain = nextPickedFor == lastSeq ? next.indices.filter { nextExplains.contains($0) }.map { next[$0] } : []
         // The card's Add details, then what's typed in the composer.
         let parts: [String] = [askNote, text].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let extra: String = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let message = !followUps.isEmpty ? AskAnswer.followUpMessage(followUps, extra: text)
+        let message = !followUps.isEmpty || !explain.isEmpty ? AskAnswer.followUpMessage(followUps, explain: explain, extra: text)
             : answers.isEmpty ? text : AskAnswer.message(asks: asks, picks: picks, extra: extra)
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty else { return false }
         do {
@@ -826,9 +968,26 @@ struct ThreadView: View {
             picks = [:]
             if !answers.isEmpty { askNote = "" }
             nextPicks = []
+            nextExplains = []
             return true
         } catch is CancellationError {
             return false
+        } catch {
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
+            model.report(error)
+            return false
+        }
+    }
+
+    /// Finish now or Stop on the council's stage bar: its message, as typing it would send.
+    private func sendCouncil(_ press: PhoneCouncil.Press, to thread: PhoneThread) async -> Bool {
+        let pairingEpoch = model.currentPairingEpoch
+        guard let backend = model.liveBackend(forPairing: pairingEpoch) else { return false }
+        do {
+            let id = try await backend.send(threadId: thread.threadId, text: press.command)
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
+            sent = (id, nil)
+            return true
         } catch {
             guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
             model.report(error)
@@ -960,6 +1119,11 @@ struct MessageView: View {
 
     var body: some View {
         switch message.role {
+        case .user where folds && message.isFromSchedule:
+            // A schedule's: a blue "Scheduled message" pill on a line, like a
+            // note's, that opens into a note's box with the message in it
+            // (Mike, 19 Dec 2026, option A of review 8e97aa7f).
+            NoteRow(scheduled: message)
         case .user where folds && !open:
             FoldedMessageLine(message: message) { open = true }
         case .user where message.agentHeader != nil:
@@ -1008,7 +1172,7 @@ struct MessageView: View {
         // Drawn by the thread as an item of its own (ThreadItem.note); here
         // only if one is ever handed a message view.
         case .note:
-            LoginNoteView(text: message.text)
+            NoteRow(note: message)
         }
     }
 
@@ -1169,34 +1333,28 @@ private struct CardTopLine<Content: View>: View {
     }
 }
 
-/// A message from a schedule or another thread's agent, folded to one line
-/// (Mike, 3 Dec 2026, as on the Mac: email doorbell checks and threads
-/// briefing each other each ran a card tall). The clock and the schedule's
-/// name, or the arrow and the sending thread, kept whole up to 40% of the
-/// line; then its gist (what a check found, or the first sentence),
-/// truncating; then a chevron. A tap opens the card, whose top line folds
-/// it again. `PhoneMessage.folds` says which messages fold.
+/// A message from another thread's agent, folded to one line (Mike, 3 Dec
+/// 2026, as on the Mac: threads briefing each other each ran a card tall).
+/// The arrow and the sending thread, kept whole up to 40% of the line; then
+/// its gist (its first sentence), truncating; then a chevron. A tap opens
+/// the card, whose top line folds it again. `PhoneMessage.folds` says which
+/// messages fold; a schedule's folds to a pill instead (NoteRow).
 struct FoldedMessageLine: View {
     var message: PhoneMessage
     var open: () -> Void
 
     var body: some View {
-        let schedule = message.isFromSchedule
         Button(action: open) {
             FoldedLineLayout {
-                Image(systemName: schedule ? "clock" : "arrow.turn.down.right")
+                Image(systemName: "arrow.turn.down.right")
                     .imageScale(.small)
                     .foregroundStyle(.tertiary)
-                if schedule {
-                    Text(scheduleName).lineLimit(1).foregroundStyle(.secondary)
-                } else {
-                    Text(senderName)
-                        .lineLimit(1)
-                        .foregroundStyle(.tint)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
+                Text(senderName)
+                    .lineLimit(1)
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text(message.gist).lineLimit(1).foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
             }
@@ -1207,11 +1365,6 @@ struct FoldedMessageLine: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityHint("Shows the whole message")
-    }
-
-    private var scheduleName: String {
-        guard let header = ScheduledHeader(message.text) else { return "Sent by a schedule" }
-        return header.title.isEmpty ? "Untitled" : header.title
     }
 
     private var senderName: String {

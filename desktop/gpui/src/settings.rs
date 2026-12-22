@@ -52,19 +52,47 @@ pub struct Saved {
     /// away, by `ScheduleSection`'s raw value. None means nothing saved yet
     /// (Done starts folded, as `storedCollapsedScheduleSections` makes it).
     pub collapsed_schedule_sections: Option<Vec<String>>,
+    /// Last confirmed calendar time, in Unix milliseconds. Local to this app.
+    pub last_hibernate_at_ms: Option<i64>,
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
     pub task_project_sort: Option<crate::task_workspace::ProjectSort>,
+    /// `taskViews`: the Tasks page's saved views (task_views.rs). None until
+    /// the starters are made, once the first task list has arrived; after
+    /// that whatever the user leaves it as, empty too. Only
+    /// `task_views.rs`'s `list_task_views` and `write_task_views` touch it.
+    #[serde(deserialize_with = "threadbear_core::task_views::read_list")]
+    pub task_views: Option<Vec<threadbear_core::task_views::TaskView>>,
+    /// `taskViewStarters`: the starter views have been made, so deleting
+    /// them all doesn't bring them back.
+    pub task_view_starters: Option<bool>,
+    /// `taskViewsBase`: the saved views as they were before this Mac first
+    /// changed them while they weren't synced (connecting, or the backend
+    /// not answering), kept until the backend's list is merged against it
+    /// (task_views.rs `take_server_task_views`), across a quit too.
+    #[serde(deserialize_with = "threadbear_core::task_views::read_list")]
+    pub task_views_base: Option<Vec<threadbear_core::task_views::TaskView>>,
     pub task_project_filter: Option<crate::task_workspace::ProjectFilter>,
     /// The Tasks page's sort. None is newest added first.
     pub task_sort: Option<threadbear_core::task_view::TaskSort>,
     /// The Tasks page's grouping. None groups nothing.
     pub task_group: Option<threadbear_core::task_view::TaskGroup>,
+    /// The Tasks page's layout: the list, status columns or a month. None
+    /// is the list.
+    pub task_layout: Option<threadbear_core::task_calendar::TaskLayout>,
     /// The Tasks page's filter switches: done and dropped tasks shown,
     /// subtasks as rows of their own, and tasks agents added hidden.
     pub task_show_closed: Option<bool>,
     pub task_subtask_rows: Option<bool>,
     pub task_hide_agent_added: Option<bool>,
+    /// `taskBadge`: what the old Tasks badge counted, rule to tone
+    /// (`task_badge::Rules`). Read only to move the retired built-in
+    /// Pressing view on (task_views.rs `move_old_pressing_on`); kept as it
+    /// was, never changed.
+    pub task_badge: Option<threadbear_core::task_badge::Rules>,
+    /// `leftBar`: which left-bar buttons show, and when (`left_bar::Rules`).
+    /// None shows them all.
+    pub left_bar: Option<threadbear_core::left_bar::Rules>,
     /// `inboxGroup`: `InboxGroup`'s name. None groups nothing.
     pub inbox_group: Option<String>,
     /// `expandedInboxGroups`: the Inbox's groups opened up, by group
@@ -389,6 +417,7 @@ mod tests {
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
         s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
+        s.saved.task_views = Some(vec![]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
@@ -407,6 +436,11 @@ mod tests {
         assert_eq!(
             read.section_order(),
             vec!["starred", "running", "inbox", "hibernating", "archived",]
+        );
+        assert_eq!(
+            read.saved.task_views,
+            Some(vec![]),
+            "an emptied list stays empty"
         );
         assert_eq!(
             read.saved.collapsed_sections,

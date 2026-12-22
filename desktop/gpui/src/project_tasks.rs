@@ -61,7 +61,10 @@ pub(crate) enum TaskMenuAction {
     FilterProjects(crate::task_workspace::ProjectFilter),
     SortTasks(threadbear_core::task_view::TaskSort),
     GroupTasks(threadbear_core::task_view::TaskGroup),
+    LayTasksOut(threadbear_core::task_calendar::TaskLayout),
     ToggleShown(crate::task_workspace::Shown),
+    /// A saved view's menu, or a chip of the draft (task_views.rs).
+    View(crate::task_views::ViewAction),
     ToggleProject {
         project_id: String,
         task_id: String,
@@ -133,8 +136,6 @@ pub(crate) struct TaskUndo {
 
 #[derive(Default)]
 pub(crate) struct TasksState {
-    /// Task offers on done cards being saved now: (thread id, row text).
-    pub(crate) offers_saving: HashSet<(String, String)>,
     pub(crate) activity: crate::task_activity::TaskActivityState,
     /// The runner has the experiment on (`tasks.list`'s `on`).
     pub(crate) on: bool,
@@ -143,6 +144,9 @@ pub(crate) struct TasksState {
     // Secondary project views never duplicate the authoritative storage groups.
     pub(crate) memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
     pub(crate) by_project: HashMap<String, Vec<ProjectTask>>,
+    /// Tasks whose Done card tick is on its way to the runner: a second
+    /// click waits for it (`set_task_closing`).
+    pub(crate) closing_going: HashSet<String>,
     /// Each project's new-task field, made the first time its page draws.
     pub(crate) adding: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Projects whose Done group is open on the page.
@@ -166,7 +170,8 @@ pub(crate) struct TasksState {
     pub(crate) title_edit: Option<TaskTitleEdit>,
     pub(crate) details_edit: Option<TaskDetailsEdit>,
     pub(crate) custom_list_input: Option<(String, Entity<InputState>, Subscription)>,
-    pub(crate) due_input: Option<(String, Entity<InputState>, Subscription)>,
+    pub(crate) due_picker: Option<crate::due_calendar::DuePicker>,
+    pub(crate) due_closed_outside: crate::due_calendar::ClosedOutside,
     pub(crate) link_input: Option<(String, Entity<InputState>, Subscription)>,
     pub(crate) subtask_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Resolution-note fields for open questions.
@@ -177,6 +182,9 @@ pub(crate) struct TasksState {
     pub(crate) last_undo: Option<TaskUndo>,
     next_undo: u64,
     pub(crate) generation: u64,
+    /// Each thread's most pressing open task, for the Inbox's rows and its
+    /// Priority first order (inbox_priority.rs), and what it was built from.
+    pub(crate) thread_index: crate::inbox_priority::ThreadIndexCache,
     list_generation: u64,
     updated_during_load: HashSet<String>,
     optimistic_during_load: HashMap<String, ProjectTask>,
@@ -300,6 +308,10 @@ impl Threadbear {
                             &updated,
                             &optimistic,
                         );
+                        if this.tasks.workspace {
+                            this.make_starter_views_once(cx);
+                            this.send_unsynced_task_views(cx);
+                        }
                     }
                     Err(_) => {
                         if updated.is_empty() {
@@ -468,12 +480,16 @@ impl Threadbear {
         state: State,
         cx: &mut Context<Self>,
     ) {
-        if task.id.starts_with("pending:") || task.state == state {
+        // Picking the status it already has still goes to the runner while
+        // it reads "Agent finished": that is how the user says it isn't.
+        if task.id.starts_with("pending:") || (task.state == state && !task.agent_finished()) {
             return;
         }
         let before = task.clone();
         let mut after = task.clone();
         after.state = state;
+        // Any state they set settles "Agent finished", as on the runner.
+        after.closing = None;
         self.tasks.generation += 1;
         let expected_gen = self.tasks.generation;
         self.replace_task_optimistic(after);
@@ -1083,7 +1099,7 @@ impl Threadbear {
             self.tasks.title_edit = None;
             self.tasks.details_edit = None;
             self.tasks.custom_list_input = None;
-            self.tasks.due_input = None;
+            self.tasks.due_picker = None;
             self.tasks.link_input = None;
             self.tasks.drawer_scroll.set_offset(Point::default());
         }
@@ -1104,7 +1120,7 @@ impl Threadbear {
         self.tasks.title_edit.is_some()
             || self.tasks.details_edit.is_some()
             || self.tasks.custom_list_input.is_some()
-            || self.tasks.due_input.is_some()
+            || self.tasks.due_picker.is_some()
             || self.tasks.link_input.is_some()
     }
 
@@ -1205,16 +1221,10 @@ impl Threadbear {
                 self.save_settings_soon(cx);
                 cx.notify();
             }
-            TaskMenuAction::SortTasks(sort) => {
-                self.settings.saved.task_sort = Some(sort);
-                self.save_settings_soon(cx);
-                cx.notify();
-            }
-            TaskMenuAction::GroupTasks(group) => {
-                self.settings.saved.task_group = Some(group);
-                self.save_settings_soon(cx);
-                cx.notify();
-            }
+            TaskMenuAction::SortTasks(sort) => self.choose_task_order(Some(sort), None, cx),
+            TaskMenuAction::GroupTasks(group) => self.choose_task_order(None, Some(group), cx),
+            TaskMenuAction::View(action) => self.run_view_action(action, window, cx),
+            TaskMenuAction::LayTasksOut(layout) => self.choose_task_layout(layout, cx),
             TaskMenuAction::ToggleShown(shown) => {
                 let saved = &mut self.settings.saved;
                 let switch = match shown {
@@ -1979,7 +1989,7 @@ impl Threadbear {
         if !compact {
             row = row
                 .child(div().flex_none().w(px(78.)).child("List"))
-                .child(div().flex_none().w(px(76.)).child("Status"));
+                .child(div().flex_none().w(px(STATUS_CELL_W)).child("Status"));
         }
         row = row
             .child(
@@ -2392,7 +2402,7 @@ impl Threadbear {
                 .id(SharedString::from(format!("task-tick-{}", task.id)))
                 .flex_none()
                 .cursor_pointer()
-                .child(status_icon(status, cx)),
+                .child(status_or_filling(task, status, cx)),
             if pending {
                 "Adding it"
             } else if closed {
@@ -2470,6 +2480,7 @@ impl Threadbear {
                     .truncate()
                     .text_size(px(style::size::LABEL))
                     .when(closed, |s| s.text_color(faint).line_through())
+                    .when(task.filling("title"), |s| s.text_color(faint).italic())
                     .child(task.title.clone()),
             )
             .child(
@@ -2592,27 +2603,31 @@ impl Threadbear {
                 .into_any_element(),
         };
 
-        let status_cell = h_flex()
-            .flex_none()
-            .w(px(76.))
-            .gap(px(5.))
-            .items_center()
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(status_color(status, cx)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(style::size::SMALL))
-                    .text_color(secondary)
-                    .child(status.heading()),
-            )
-            .into_any_element();
+        // An agent says it finished this task of the user's: the column says
+        // so, in Done's green, until they close it or set a state.
+        let status_cell = h_flex().flex_none().w(px(STATUS_CELL_W)).items_center();
+        let status_cell = if task.agent_finished() {
+            status_cell.child(agent_finished_mark(task, cx))
+        } else {
+            status_cell
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(status_color(status, cx)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(secondary)
+                        .child(status.heading()),
+                )
+        }
+        .into_any_element();
 
         let run_cell: AnyElement = match run_badge {
             Some((open_id, label, live)) => {
@@ -2736,6 +2751,36 @@ pub(crate) fn priority_color(priority: Priority, cx: &App) -> Hsla {
     }
 }
 
+/// The Status column's width: room for "Agent finished".
+const STATUS_CELL_W: f32 = 94.;
+
+/// What the mark's tooltip says, and its name for the app's scripts.
+pub(crate) const AGENT_FINISHED_TIP: &str =
+    "An agent says this is finished. Mark it done, or set its status if it isn't";
+
+/// "Agent finished", in Done's green with its dot: on a task of the user's
+/// an agent says it has finished, until they close it or set a state.
+pub(crate) fn agent_finished_mark(task: &ProjectTask, cx: &App) -> AnyElement {
+    let green = style::added_text(cx);
+    crate::highlights::tipped_as(
+        h_flex()
+            .id(SharedString::from(format!(
+                "task-agent-finished-{}",
+                task.id
+            )))
+            .flex_none()
+            .gap(px(5.))
+            .items_center()
+            .text_size(px(style::size::SMALL))
+            .text_color(green)
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(green))
+            .child("Agent finished"),
+        AGENT_FINISHED_TIP,
+        Role::GenericContainer,
+    )
+    .into_any_element()
+}
+
 pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {
     match status {
         Status::NeedsYou => style::needs_you(cx),
@@ -2743,6 +2788,46 @@ pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {
         Status::Waiting | Status::Todo | Status::Dropped => style::faint_text(cx),
         Status::Done => style::added_text(cx),
     }
+}
+
+/// A grey bar pulsing where a value will go while the runner's model fills
+/// it in (`ProjectTask::auto_filling`), as the sidebar's loading rows do.
+/// `look` is `filling_look(cx)`, taken before any closure that draws one.
+pub(crate) fn filling_bar(
+    id: impl Into<ElementId>,
+    width: f32,
+    (color, still): (Hsla, bool),
+) -> AnyElement {
+    let bar = div()
+        .flex_none()
+        .w(px(width))
+        .h(px(14.))
+        .rounded(px(5.))
+        .bg(color);
+    if still {
+        return bar.into_any_element();
+    }
+    bar.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1400))
+            .repeat()
+            .with_easing(bounce(ease_in_out)),
+        |el, delta| el.opacity(1. - delta * 0.6),
+    )
+    .into_any_element()
+}
+
+/// The bar's colour, and whether it holds still (Reduce motion).
+pub(crate) fn filling_look(cx: &App) -> (Hsla, bool) {
+    (style::primary_opacity(cx, 0.09), cx.reduce_motion())
+}
+
+/// The status mark, or a small turning arc while the model fills it in.
+pub(crate) fn status_or_filling(task: &ProjectTask, status: Status, cx: &App) -> AnyElement {
+    if task.auto_filling.is_empty() || task.state.closed() {
+        return status_icon(status, cx);
+    }
+    crate::spinner::TurningArc::new(12., style::secondary_text(cx)).into_any_element()
 }
 
 /// A task's status as a small mark: an empty ring to do, a half-filled one in

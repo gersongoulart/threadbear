@@ -201,6 +201,15 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a rule the agent proposed in place of an old one, as a Replace or Skip ask with the change in parts',
+    shows: ['I proposed the new Slack rule.', 'Replace this rule in your global rules: "- Run slack-read for Slack." with: "- For Slack, use the connector first."', 'Replace', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- For Slack, use the connector first.', ['- Run slack-read for Slack.']);
+      p.say('I proposed the new Slack rule.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     name: 'two asks, one with a link to look at',
     shows: ['Deploy the fix?', 'See the diff', 'Plug in the phone and say when.'],
     play: (p) => {
@@ -227,6 +236,27 @@ export const SCENARIOS: Scenario[] = [
     play: (p) => {
       p.say('Landed it.');
       p.endTurn({ needs: 'nothing', next: ['Make the phone show Stop on a running thread', 'Check the website draws the new card'] });
+    },
+  },
+  {
+    // Each row's why, the muted line under it (weekly step back, 21 Dec
+    // 2026), and a bare string from a session on the older schema beside it.
+    name: 'a done card with follow-ups and why each is suggested',
+    shows: ['Fixed the jump.', 'Ship the iPhone build with the fix', 'Fixed on the Mac; the phone still runs last week\'s build'],
+    play: (p) => {
+      p.say('Fixed the jump.');
+      p.endTurn({ needs: 'nothing', next: [{ text: 'Ship the iPhone build with the fix', why: 'Fixed on the Mac; the phone still runs last week\'s build' }, 'Look at the website too'] });
+    },
+  },
+  {
+    // The row's ⋯ menu's "Start it in a new thread" (21 Dec 2026): the card
+    // stays as it was, and a note says a thread was started from it.
+    name: 'a done card whose follow-up was started in a new thread',
+    shows: ['Fixed the jump.', 'Ship the iPhone build with the fix', 'Started a new thread from a follow-up'],
+    play: async (p) => {
+      p.say('Fixed the jump.');
+      p.endTurn({ needs: 'nothing', next: [{ text: 'Ship the iPhone build with the fix', why: "Fixed on the Mac; the phone still runs last week's build" }, 'Look at the website too'] });
+      await p.carryOn(0, 'Ship the iPhone build with the fix');
     },
   },
   {
@@ -363,6 +393,31 @@ export const SCENARIOS: Scenario[] = [
       p.send("Send it\n\nI edited your draft. Use my version below exactly as it is, not yours:\n\n```email\nHi Geoff,\n\nI don't think it came through. Can you send it again please?\n```");
       p.say('Sent your version.');
       p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // /council (experiment `council`): the runner writes the answer into
+    // the thread as a reply, in a turn of its own with no CLI, and ends
+    // that turn with a card of its own: what the thread's agent does with
+    // the answer is the user's pick.
+    name: "a council's answer arrives as a reply the runner wrote, with a card under it",
+    shows: ["Council's answer", 'Answer A is the base.', 'Write the plan', 'Test the disputed point'],
+    play: (p) => {
+      p.say('Two ways to do it.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilAnswered('### Decision\nAnswer A is the base.\n\n### Dissent\nB would keep the index on the phone.');
+    },
+  },
+  {
+    // While a council runs, every app draws its stage bar from the thread's
+    // row (ThreadSummary.council): the stage it's at, a line per model, and
+    // Finish now and Stop (Mike, 20 Dec 2026).
+    name: "a running council's stage bar shows where it is and what each model is doing",
+    shows: ['Measuring', 'Codex answered', 'Grok running Evidence 1', 'Finish now'],
+    play: (p) => {
+      p.say('Asking the council.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilMeasuring();
     },
   },
   {
