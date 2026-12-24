@@ -464,7 +464,8 @@ export const NETWORK_WAIT_API_VERSION = 34;
 // From this one a thread's row carries `council` (ThreadSummary.council), the
 // stage bar's state while a council runs, for the phone and the website. An
 // older backend's validator would turn the row down, so it goes without.
-export const COUNCIL_BAR_API_VERSION = 157;
+// (157 on Mike's backend; this fork's own 157 was conversation forks and refuses the field.)
+export const COUNCIL_BAR_API_VERSION = 158;
 // From this one an account's row carries its models (each with its effort
 // levels) and its own effort, for the phone's new thread pickers. An older
 // backend's validator would turn the list down, so it goes without.
