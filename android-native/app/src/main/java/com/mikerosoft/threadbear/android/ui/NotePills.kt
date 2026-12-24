@@ -85,8 +85,8 @@ import kotlin.math.sin
 // wait line between turns and a schedule's message are pills too; a
 // schedule's opens into the same box with its message in it (Mike, option A
 // of review 8e97aa7f, 19 Dec 2026). What can be done about a note (Wake now,
-// Should've shown me) sits bottom right in its box, the layout Mike picked
-// ("L3").
+// Should've shown me, an Out of note's Move to…) sits bottom right in its
+// box, the layout Mike picked ("L3").
 
 private val PILL_HEIGHT = 26.dp
 private val BOX_RADIUS = 14.dp
@@ -103,6 +103,7 @@ private fun noteTint(kind: NoteKind, warning: Boolean): Color {
         NoteKind.INBOX, NoteKind.MESSAGE -> pick(0xFF64B5FF, 0xFF1F6FD1)
         NoteKind.LOGIN -> pick(0xFF30D158, 0xFF248A3D)
         NoteKind.FOLDER -> pick(0xFF4CC9F0, 0xFF0B7FA3)
+        NoteKind.MODEL -> pick(0xFFFF6FB5, 0xFFC2307A)
         NoteKind.OUTSIDE, NoteKind.LIFTED -> pick(0xFFFFA36C, 0xFFB35A1F)
         NoteKind.LATER, NoteKind.ARCHIVE, NoteKind.SAVED, NoteKind.OTHER -> pick(0xFFA1A1A6, 0xFF6E6E73)
     }
@@ -118,6 +119,7 @@ private fun noteIcon(view: NoteView): ImageVector = if (view.warning && view.kin
     NoteKind.ARCHIVE -> Line.Archive
     NoteKind.INBOX -> Line.Inbox
     NoteKind.LOGIN -> Line.Key
+    NoteKind.MODEL -> Line.Cpu
     NoteKind.FOLDER -> Line.Folder
     NoteKind.OUTSIDE -> Line.ShieldAlert
     NoteKind.LIFTED -> Line.LockOpen
@@ -183,10 +185,12 @@ fun NoteLine(
             Modifier.padding(top = PILL_HEIGHT / 2).fillMaxWidth().heightIn(min = 1.dp)
                 .drawBehind { drawFrame(edge, fill, settled, BOX_RADIUS.toPx()) },
         ) {
-            if (boxes && t > 0.001f) NoteBox(view, body, buttons, press, tint, t, Modifier.revealed(t))
+            if (boxes && t > 0.001f) NoteBox(view, body, time, buttons, press, tint, t, Modifier.revealed(t))
         }
+        // Nearly the column's width, so a long note keeps more of its words
+        // (Mike's pick, 20 Dec 2026): just a stub of line shows at each end.
         BoxWithConstraints(Modifier.fillMaxWidth().height(PILL_HEIGHT), contentAlignment = Alignment.Center) {
-            NotePill(view, time, tint, settled, toggle != null, tap, if (boxes) expanded else null, toggle, Modifier.widthIn(max = maxWidth * 0.9f))
+            NotePill(view, time, tint, settled, toggle != null, tap, if (boxes) expanded else null, toggle, Modifier.widthIn(max = maxWidth - 8.dp))
         }
     }
 }
@@ -227,7 +231,11 @@ private fun DrawScope.drawFrame(edge: Color, fill: Color, settled: Float, radius
     drawPath(rest, edge.copy(alpha = edge.alpha * settled), style = Stroke(stroke))
 }
 
-/** The pill on the line: icon, headline, a few words, the time and a chevron. `settled` runs 0 (closed) to 1 (open). */
+/**
+ * The pill on the line: icon, headline, a few words and a chevron. `settled`
+ * runs 0 (closed) to 1 (open). A note that opens shows its time in the box
+ * instead, leaving the words more room; one that doesn't keeps it here.
+ */
 @Composable
 private fun NotePill(
     view: NoteView, time: String?, tint: Color, settled: Float, opens: Boolean, tap: String?, expanded: Boolean?,
@@ -269,7 +277,7 @@ private fun NotePill(
             },
             Modifier.weight(1f, fill = false), fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
-        if (time != null) Text("· $time", fontSize = 12.sp, lineHeight = 16.sp, color = faint, maxLines = 1, softWrap = false)
+        if (time != null && !opens) Text("· $time", fontSize = 12.sp, lineHeight = 16.sp, color = faint, maxLines = 1, softWrap = false)
         if (opens) Icon(Line.ChevronRight, null, Modifier.size(11.dp).rotate(90f * settled), tint = faint)
     }
 }
@@ -277,12 +285,12 @@ private fun NotePill(
 /**
  * What the opened box holds, left-aligned: the whole sentence (or a
  * message's own words, `body`), then what it names side by side, wrapping,
- * with the buttons bottom right. Fades in behind the spring (`shown`).
+ * with the time bottom left and the buttons bottom right. Fades in behind the spring (`shown`).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NoteBox(
-    view: NoteView, body: (@Composable () -> Unit)?, buttons: List<NoteButton>, press: (NoteButton) -> Unit, tint: Color,
+    view: NoteView, body: (@Composable () -> Unit)?, time: String?, buttons: List<NoteButton>, press: (NoteButton) -> Unit, tint: Color,
     shown: Float, modifier: Modifier,
 ) {
     val words = (shown - 0.2f).coerceIn(0f, 0.8f) / 0.8f
@@ -291,23 +299,29 @@ private fun NoteBox(
     val faint = LocalSignals.current.faint
     Column(modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = PILL_HEIGHT / 2 + 10.dp, bottom = 14.dp)) {
         val rise = Modifier.graphicsLayer { alpha = words; translationY = (words - 1f) * 4.dp.toPx() }
+        // A switch note's card can leave the box no sentence: its facts say it all.
+        val said = body != null || view.full.isNotBlank()
         if (body != null) Box(rise.fillMaxWidth()) { body() }
-        else Text(view.full, rise, fontSize = 12.5.sp, lineHeight = 19.sp, color = secondary)
-        if (view.facts.isNotEmpty() || buttons.isNotEmpty()) {
+        else if (said) Text(view.full, rise, fontSize = 12.5.sp, lineHeight = 19.sp, color = secondary)
+        if (view.facts.isNotEmpty() || time != null || buttons.isNotEmpty()) {
             Row(
-                Modifier.padding(top = 10.dp).fillMaxWidth().graphicsLayer { alpha = below; translationY = (below - 1f) * 4.dp.toPx() },
+                Modifier.padding(top = if (said) 10.dp else 0.dp).fillMaxWidth().graphicsLayer { alpha = below; translationY = (below - 1f) * 4.dp.toPx() },
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                FlowRow(
-                    Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(22.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    for (fact in view.facts) Column(Modifier.widthIn(max = 280.dp)) {
-                        Text(fact.label, fontSize = 10.5.sp, lineHeight = 14.sp, color = faint)
-                        Text(fact.value, fontSize = 12.sp, lineHeight = 17.sp, color = secondary)
+                // What it names, then the time bottom left (the closed pill
+                // leaves it out).
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (view.facts.isNotEmpty()) FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(22.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (fact in view.facts) Column(Modifier.widthIn(max = 280.dp)) {
+                            Text(fact.label, fontSize = 10.5.sp, lineHeight = 14.sp, color = faint)
+                            Text(fact.value, fontSize = 12.sp, lineHeight = 17.sp, color = secondary)
+                        }
                     }
+                    if (time != null) Text(time, fontSize = 10.5.sp, lineHeight = 14.sp, color = faint, maxLines = 1, softWrap = false)
                 }
                 if (buttons.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     buttons.forEachIndexed { i, button -> NoteBoxButton(button, first = i == 0, tint) { press(button) } }

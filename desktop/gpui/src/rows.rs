@@ -1132,8 +1132,7 @@ impl ThreadPane {
             .into_any_element()
     }
 
-    /// Where a forked conversation came from: always in view, with a link to
-    /// the thread it was forked from, so not a pill that opens.
+    /// Keep the link to the original conversation selectable.
     fn fork_note_row(&mut self, row: &Row, note: &str, cx: &mut Context<Self>) -> AnyElement {
         let quiet = style::quiet_text(cx);
         let doc = self.markdown_state(&row.id, note, cx);
@@ -1153,7 +1152,6 @@ impl ThreadPane {
                 .child(text),
         )
     }
-
     /// A failed turn's message in its pink box, and what to do about it when
     /// the runner said why.
     fn error_row(

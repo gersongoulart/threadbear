@@ -220,7 +220,7 @@ pub struct Threadbear {
     pub(crate) recipes: crate::recipes::RecipesState,
     /// The Live pages list and its views (live_pages_list.rs).
     pub(crate) live_pages: crate::live_pages_list::LivePagesState,
-    /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
+    /// The Memory Vault browser view (memory_vault.rs).
     pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
     /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
     pub(crate) agent_plugins_rev: u64,
@@ -1873,16 +1873,45 @@ impl Threadbear {
     /// Reads synced cross-device preferences from the runner (`userPrefs.get`).
     pub(crate) fn load_user_prefs(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        let connection = self.user_prefs_sync.connection();
         cx.spawn(async move |this, cx| {
             let res = call(client, "userPrefs.get", json!({})).await;
-            this.update(cx, |this, cx| {
-                if let Ok(v) = res {
-                    this.apply_user_prefs_snapshot(&v, cx);
-                }
+            this.update(cx, |this, cx| match res {
+                Ok(v) => this.apply_user_prefs_snapshot(&v, cx),
+                Err(_) => this.stop_asking_for_task_views(connection, cx),
             })
             .ok();
         })
         .detach();
+        // A runner whose backend never answers doesn't hold the starter
+        // views back for good: they're made here, and a synced list that
+        // comes later still replaces them.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(30))
+                .await;
+            this.update(cx, |this, cx| {
+                this.stop_asking_for_task_views(connection, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The saved views stay on this Mac for this connection, if it's still
+    /// the one asked on and nothing's been heard.
+    fn stop_asking_for_task_views(&mut self, connection: u64, cx: &mut Context<Self>) {
+        use threadbear_core::user_prefs::TaskViewsSync;
+        if self.user_prefs_sync.connection() != connection
+            || self.user_prefs_sync.task_views_sync() != TaskViewsSync::Asking
+        {
+            return;
+        }
+        self.user_prefs_sync
+            .set_task_views_sync(TaskViewsSync::Local);
+        if self.tasks.workspace {
+            self.make_starter_views_once(cx);
+        }
     }
 
     fn local_user_prefs_patch(&self) -> threadbear_core::user_prefs::UserPrefsPatch {
@@ -1901,12 +1930,22 @@ impl Threadbear {
             last_picker: (!last_picker.is_empty()).then_some(last_picker),
             accent: synced_accent,
             dictation_words: None,
+            // Not before the starters are made: this seeds an unset
+            // field, and the starters never replace a list that's there.
+            task_views: self
+                .settings
+                .saved
+                .task_views
+                .clone()
+                .filter(|_| self.settings.saved.task_view_starters == Some(true)),
         }
     }
 
     pub(crate) fn apply_user_prefs_snapshot(&mut self, value: &Value, cx: &mut Context<Self>) {
-        use threadbear_core::user_prefs::UserPrefsSnapshot;
+        use threadbear_core::user_prefs::{TaskViewsSync, UserPrefsSnapshot};
         let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(value);
+        self.user_prefs_sync
+            .set_task_views_sync(TaskViewsSync::from_envelope(value));
         let local = self.local_user_prefs_patch();
         let effect = self
             .user_prefs_sync
@@ -1917,6 +1956,13 @@ impl Threadbear {
         if let Some(save) = effect.send {
             self.send_user_prefs_save(save, cx);
         }
+        // Now it's known whether there's a synced list: one was adopted
+        // just above, else the starters can be made (and go up).
+        if self.tasks.workspace {
+            self.make_starter_views_once(cx);
+        }
+        // After the starters, so changes made before them go up with them.
+        self.send_unsynced_task_views(cx);
     }
 
     fn apply_user_prefs_patch(
@@ -1924,6 +1970,9 @@ impl Threadbear {
         patch: threadbear_core::user_prefs::UserPrefsPatch,
         cx: &mut Context<Self>,
     ) {
+        if let Some(list) = patch.task_views {
+            self.take_server_task_views(list, cx);
+        }
         let mut prefs_changed = false;
         if let Some(recent) = patch.recent_slash {
             if self.new_thread.prefs.recent_slash != recent {
@@ -1968,7 +2017,7 @@ impl Threadbear {
         }
     }
 
-    fn send_user_prefs_save(
+    pub(crate) fn send_user_prefs_save(
         &mut self,
         save: threadbear_core::user_prefs::PrefsSave,
         cx: &mut Context<Self>,
@@ -1983,6 +2032,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let res = call(client, "userPrefs.set", params).await;
             this.update(cx, |this, cx| {
+                let answered = matches!(&res, Ok(v) if UserPrefsSnapshot::decode_envelope(v).0);
                 let effect = match res {
                     Ok(v) => {
                         let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(&v);
@@ -2005,6 +2055,13 @@ impl Threadbear {
                 }
                 if let Some(next) = effect.send {
                     this.send_user_prefs_save(next, cx);
+                }
+                // Unsynced view changes still owed: one queued behind
+                // another save can be dropped. Only after a synced answer:
+                // a failure isn't tried again at once (the next snapshot
+                // does that).
+                if answered {
+                    this.send_unsynced_task_views(cx);
                 }
             })
             .ok();
@@ -2880,6 +2937,8 @@ impl Threadbear {
             // The box and its card locked while the thread moves, with what
             // the box says in place of its words.
             out["moving"] = json!(composer.moving_line(cx));
+            // A running council's stage bar over the box (council_bar.rs).
+            out["councilBar"] = composer.council_bar_dump(cx);
             // The refusal offer the box has over it (RefusalOffer), as its
             // button reads.
             let refused = composer.thread_id.is_some()

@@ -117,6 +117,102 @@ struct TaskPageTests {
         #expect(TaskFilter(storageKey: "project:") == .all)
     }
 
+    // MARK: Saved views
+
+    /// A synced list as the Mac writes it: Pressing, a priority view with
+    /// its own sort and grouping, one for done tasks and one for agents'.
+    func syncedViews() throws -> [SavedTaskView] {
+        let text = """
+        [{"id":"v_pressing","name":"Pressing","builtin":"pressing","filter":{"all":[]}},
+         {"id":"v_high","name":"High","sort":"due","group":"status","layout":"board",
+          "filter":{"all":[{"field":"priority","op":"is","values":["high","urgent"]}]}},
+         {"id":"v_done","name":"Done","filter":{"all":[{"field":"status","op":"is","values":["done"]}]}},
+         {"id":"v_agents","name":"From agents","filter":{"all":[{"field":"addedBy","op":"is","values":["agent"]}]}}]
+        """
+        return SavedTaskView.listViews(try JSONValue.decode(Data(text.utf8)))
+    }
+
+    @Test func aSyncedListReplacesTheFixedChips() throws {
+        let views = try syncedViews()
+        #expect(TaskFilter.listChips(views: nil) == TaskFilter.fixedFilters)
+        #expect(TaskFilter.listChips(views: []) == [.all], "an empty synced list still replaces them")
+        #expect(TaskFilter.listChips(views: views) == [.all, .view("v_pressing"), .view("v_high"), .view("v_done"), .view("v_agents")])
+        #expect(TaskFilter.view("v_high").findView(in: views)?.name == "High")
+        #expect(TaskFilter.view("v_gone").findView(in: views) == nil)
+        #expect(TaskFilter.pressing.findView(in: views) == nil)
+    }
+
+    @Test func savedViewChipsMatchAndCountAsTheFixedOnesDo() throws {
+        let views = try syncedViews()
+        let utc = TimeZone(identifier: "UTC")!
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-19T12:00:00Z"))
+        var agents = task(6)
+        agents.by = "agent"
+        let tasks = [
+            task(1, priority: "urgent"), // pressing and high
+            task(2, priority: "high"),
+            task(3, due: "2026-12-18"), // pressing
+            task(4, state: .done, priority: "high"), // closed: not counted
+            task(5),
+            agents,
+        ]
+        let chips = TaskFilter.listChips(views: views)
+        let counts = TaskFilters.countOpenTasks(pairs(tasks), filters: chips, today: today, timeZone: utc, views: views, now: now)
+        #expect(counts[.all] == 5)
+        #expect(counts[.view("v_pressing")] == 2, "the builtin is the badge's rule")
+        #expect(counts[.view("v_pressing")] == TaskFilters.countOpenTasks(pairs(tasks), filters: [.pressing], today: today, timeZone: utc)[.pressing])
+        #expect(counts[.view("v_high")] == 2)
+        #expect(counts[.view("v_done")] == 0, "open tasks only, as every chip counts")
+        #expect(counts[.view("v_agents")] == 1)
+        let done = pairs(tasks).filter { TaskFilter.view("v_done").matches($0.task, status: $0.status, today: today, timeZone: utc, views: views, now: now) }
+        #expect(done.map(\.task.number) == [4])
+        #expect(!TaskFilter.view("v_gone").matches(tasks[0], status: .todo, today: today, views: views, now: now))
+    }
+
+    @Test func aRememberedChipFallsBackWhenTheListChanges() throws {
+        let views = try syncedViews()
+        #expect(TaskFilter(storageKey: TaskFilter.view("v_high").storageKey) == .view("v_high"))
+        #expect(TaskFilter(storageKey: "view:") == .all)
+        #expect(TaskFilter.view("v_high").resolve(views: views) == .view("v_high"))
+        #expect(TaskFilter.view("v_gone").resolve(views: views) == .all, "a view deleted on the Mac")
+        #expect(TaskFilter.view("v_high").resolve(views: nil) == .all, "no synced list: only the fixed chips")
+        #expect(TaskFilter.pressing.resolve(views: views) == .view("v_pressing"))
+        #expect(TaskFilter.pressing.resolve(views: Array(views.dropFirst())) == .all)
+        #expect(TaskFilter.pressing.resolve(views: nil) == .pressing)
+        for f in [TaskFilter.needsYou, .upNext, .backlog, .noProject] {
+            #expect(f.resolve(views: views) == .all)
+            #expect(f.resolve(views: nil) == f)
+        }
+        #expect(TaskFilter.project("p1").resolve(views: views) == .project("p1"))
+        #expect(TaskFilter.all.resolve(views: []) == .all)
+    }
+
+    @Test func aViewAskingForDoneOrAgentsTasksShowsThemWhateverTheSwitches() throws {
+        let views = try syncedViews()
+        let off = TaskShow(closed: false, subtaskRows: true, agentAdded: false)
+        #expect(off.applying(nil) == off)
+        #expect(off.applying(views[1]) == off)
+        #expect(off.applying(views[2]) == TaskShow(closed: true, subtaskRows: true, agentAdded: false))
+        #expect(off.applying(views[3]) == TaskShow(closed: false, subtaskRows: true, agentAdded: true))
+        #expect(TaskShow(closed: true).applying(views[1]).closed, "a switch already on stays on")
+        #expect(views[1].sort == .due && views[1].group == .status)
+    }
+
+    @Test func userPrefsReadTheSyncedViewsLeniently() throws {
+        let row = """
+        {"accent":"blue","taskViews":[{"id":"v_a","name":"A","filter":{"all":[]}},{"name":"no id"}],"revs":{"accent":2,"taskViews":3}}
+        """
+        let prefs = try JSONDecoder().decode(UserPrefsSnapshot.self, from: Data(row.utf8))
+        #expect(prefs.taskViews?.map(\.id) == ["v_a"])
+        #expect(prefs.accent == "blue")
+        #expect(prefs.rev(for: "taskViews") == 3)
+        let none = try JSONDecoder().decode(UserPrefsSnapshot.self, from: Data(#"{"revs":{}}"#.utf8))
+        #expect(none.taskViews == nil)
+        let empty = try JSONDecoder().decode(UserPrefsSnapshot.self, from: Data(#"{"taskViews":[],"revs":{}}"#.utf8))
+        #expect(empty.taskViews == [])
+        #expect(try JSONDecoder().decode(UserPrefsSnapshot.self, from: JSONEncoder().encode(prefs)) == prefs)
+    }
+
     @Test func searchFindsEveryWordAnywhere() {
         var t = task(1)
         t.title = "Compare SQLite and plain files"
@@ -269,5 +365,16 @@ struct TaskPageTests {
         let counts = TaskFilters.countOpenTasks(pairs(tasks), filters: [.pressing], today: TaskDay(date: now))
         #expect(badge.count == counts[.pressing])
         #expect(badge.tone == "red")
+    }
+
+    /// docs/protocol/task-workspace.md, "The Tasks badge": the views' pills (API 164).
+    @Test func theViewsBadgesDecodeAndStackRedAmberBlue() throws {
+        let json = #"[{"runnerId":"m","name":"Mac","lastSeenAt":"2026-12-21T00:00:00.000Z","taskWorkspace":true,"taskBadge":{"count":3,"tone":"red"},"taskBadges":[{"color":"blue","count":5,"view":"Needs you","new":1},{"color":"green","count":1,"view":"G"},{"color":"red","count":2,"view":"Overdue"},{"color":"amber","count":0,"view":"None"}]},{"runnerId":"o","name":"Old","lastSeenAt":"2026-12-21T00:00:00.000Z","taskBadge":{"count":1,"tone":"amber"}}]"#
+        let runners = try JSONDecoder().decode([PhoneRunner].self, from: Data(json.utf8))
+        let pills = PhoneTaskBadgeCount.pills(try #require(runners[0].taskBadges))
+        #expect(pills.map(\.color) == ["red", "blue"])
+        #expect(PhoneTaskBadgeCount.spoken(pills) == "2 in Overdue, 5 in Needs you")
+        #expect(runners[1].taskBadges == nil)
+        #expect(PhoneTaskBadgeCount.pills([]).isEmpty)
     }
 }

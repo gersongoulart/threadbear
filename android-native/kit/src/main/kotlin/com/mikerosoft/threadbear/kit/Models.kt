@@ -217,10 +217,13 @@ data class PhoneThread(
     val next: List<String>? = null,
     val nextPick: String? = null,
     val nextSuggested: Double? = null,
+    val nextNotes: List<String>? = null,
     val needs: String? = null,
     val pendingReviews: Double? = null,
     val waitingForRoom: PhoneWaitingForRoom? = null,
     val waitingForNetwork: PhoneWaitingForNetwork? = null,
+    /** A running council's stage bar (backend API 157), gone once it ends. */
+    val council: PhoneCouncil? = null,
     val links: List<PhoneLink>? = null,
     /**
      * What the runner found still open on a thread whose last turn needs
@@ -253,6 +256,15 @@ data class PhoneThread(
 
     /** Whether the Done card follow-ups are mutually exclusive choices. */
     val nextPickOne: Boolean get() = nextPick == "one" && (next?.size ?: 0) > 1
+
+    /**
+     * Why the agent suggests follow-up `i` (backend API 163), or null for none.
+     * `nextNotes` runs parallel to `next`; a missing, blank or extra entry is no reason.
+     */
+    fun nextNote(i: Int): String? {
+        if (i !in (next ?: return null).indices) return null
+        return nextNotes?.getOrNull(i)?.trim()?.ifEmpty { null }
+    }
 
     /** Validated 0-based index for `nextSuggested` when `nextPick == "one"`. */
     val nextSuggestedIndex: Int?
@@ -332,10 +344,13 @@ data class PhoneThread(
             next = o.strings("next"),
             nextPick = o.str("nextPick"),
             nextSuggested = o.num("nextSuggested"),
+            // Kept in step with `next`: an entry that isn't a string is no reason, not a dropped one.
+            nextNotes = o.arr("nextNotes")?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: "" },
             needs = o.str("needs"),
             pendingReviews = o.num("pendingReviews"),
             waitingForRoom = o.obj("waitingForRoom")?.let { w -> w.str("until")?.let { PhoneWaitingForRoom(it, w.str("accountId")) } },
             waitingForNetwork = o.obj("waitingForNetwork")?.let { w -> w.str("since")?.let { PhoneWaitingForNetwork(it) } },
+            council = o.obj("council")?.let { runCatching { PhoneCouncil.read(it) }.getOrNull() },
             links = o.arr("links")?.lossy { val l = it as JsonObject; PhoneLink(l.needStr("title"), l.needStr("url"), l.str("icon")) },
             looseEnds = o.arr("looseEnds")?.lossy { PhoneLooseEnd.read(it as JsonObject) },
             // Lenient field by field: a ledger in a shape this phone doesn't know never stops the thread loading.
@@ -537,6 +552,12 @@ data class PhoneRunner(
     val usagePools: List<PhoneUsagePool>? = null,
     /** Default pool, login, models and efforts on this runner (backend API 107). */
     val defaults: PhoneRunnerDefaults? = null,
+    /**
+     * One thread's box on a virtual runner (convex runners.box), which runs
+     * that thread only and takes no new ones. Absent (every backend so far
+     * leaves it out) is a machine.
+     */
+    val box: Boolean = false,
 ) {
     fun isOnline(now: Instant): Boolean = now.toEpochMilli() - lastSeenAt.toEpochMilli() < OFFLINE_AFTER_MS
 
@@ -554,7 +575,17 @@ data class PhoneRunner(
             main = o.bool("main"),
             usagePools = o.arr("usagePools")?.lossy { PhoneUsagePool.read(it as JsonObject) },
             defaults = o.obj("defaults")?.let { runCatching { PhoneRunnerDefaults.read(it) }.getOrNull() },
+            box = o.bool("box") == true,
         )
+
+        /**
+         * Whether a done card's row can be started in a new thread from here:
+         * a backend with phone:carryOn (API 166), and the thread's runner
+         * listed and not a box on a virtual runner, which phone:carryOn
+         * always refuses. Not until the runners have loaded, as the website.
+         */
+        fun takesCarryOn(apiVersion: Int, runnerId: String, runners: List<PhoneRunner>): Boolean =
+            apiVersion >= BackendApi.CARRY_ON && runners.any { it.runnerId == runnerId && !it.box }
     }
 }
 
@@ -632,6 +663,12 @@ object BackendApi {
      * note's Should've shown me). Older backends: no button.
      */
     const val SHOULD_HAVE_SHOWN = 156
+    /**
+     * From 166 `phone:carryOn({ threadId, index, text })` starts a done
+     * card's follow-up in a new thread of its own (a done card row's Start
+     * it in a new thread). Older backends: no menu item.
+     */
+    const val CARRY_ON = 166
 }
 
 /** Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116). */

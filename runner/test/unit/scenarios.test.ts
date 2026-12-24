@@ -34,7 +34,7 @@ test('phone reads review previews and submits a revision-checked answer through 
 test('phone receives named questions and sends both choices in one review', () => phoneReviewScenario(true));
 
 type Route = 'relay' | 'phone';
-type Field = 'needs' | 'asks' | 'next' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState';
+type Field = 'needs' | 'asks' | 'next' | 'nextNotes' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState' | 'council';
 
 // Differences that are meant, each with why. A test below fails once one
 // of these stops being a difference, so the list can't outlive its reason.
@@ -52,10 +52,10 @@ function pick(v: View, field: Field): unknown {
     case 'origins':
       return v.messages.map((m) => m.origin ?? null);
     default:
-      return field === 'needs' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' ? (v[field] ?? null) : v[field];
+      return field === 'needs' || field === 'nextNotes' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' || field === 'council' ? (v[field] ?? null) : v[field];
   }
 }
-const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState'];
+const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextNotes', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState', 'council'];
 const known = (route: Route, field: Field) => KNOWN.find((k) => k.route === route && k.field === field);
 
 for (const s of SCENARIOS) {
@@ -118,19 +118,77 @@ test("the phone and the website get each note with the card the Mac draws it as"
   const { views, refused, backend: b, threadId } = await threeWays((p) => {
     p.say('Done.');
     p.endTurn({ needs: 'nothing' });
+    p.agentChangedModel();
     p.loginMoved();
     p.quietlyArchived('Only a status update.');
   });
   assert.deepEqual(refused, []);
-  assert.equal(views.here.notes.length, 2);
+  assert.equal(views.here.notes.length, 3);
+  assert.equal(noteCard(views.here.notes[0]!)?.headline, 'Model changed');
+  assert.ok(noteCard(views.here.notes[0]!)?.facts?.some(f => f.label === 'Who' && f.value === 'This thread’s agent'));
   const page = (await backendCall(b.ctx, load('phone').messages!, { token: 'phone-token', threadId, notes: true })) as { messages: { role: string; text: string; noteCard?: unknown }[] };
   const notes = page.messages.filter((m) => m.role === 'note');
   assert.deepEqual(notes.map((m) => m.text), views.here.notes);
   assert.deepEqual(notes.map((m) => m.noteCard), views.here.notes.map(noteCard));
-  assert.deepEqual(notes.map((m) => (m.noteCard as { kind: string }).kind), ['login', 'archive']);
+  assert.deepEqual(notes.map((m) => (m.noteCard as { kind: string }).kind), ['model', 'login', 'archive']);
   assert.equal(page.messages.some((m) => m.role !== 'note' && m.noteCard), false, 'only a note has a card');
   const relayed = (await backendCall(b.ctx, load('relay').remoteMessages!, { key: 'owner-key', threadId, notes: true })) as { messages: { role: string; text: string; noteCard?: unknown }[] };
   assert.deepEqual(relayed.messages.filter((m) => m.role === 'note').map((m) => m.noteCard), views.here.notes.map(noteCard));
+});
+
+// A usage limit (API 165): the provider's banner is never the reply on any
+// route, and the pool's one Out-of note carries its sentence (full) to the
+// phone and the website as the Mac reads it.
+test("a usage limit shows as one Out-of note everywhere, never the provider's banner", async () => {
+  const { views, refused, backend: b, threadId } = await threeWays((p) => {
+    p.say('Working on it.');
+    p.ranOut();
+    p.endTurn({ needs: 'nothing' });
+  });
+  assert.deepEqual(refused, []);
+  for (const v of Object.values(views)) {
+    assert.doesNotMatch(JSON.stringify(v.messages), /Third-party quota/);
+  }
+  assert.equal(views.here.notes.length, 1);
+  const card = noteCard(views.here.notes[0]!)!;
+  assert.equal(card.headline, 'Out of room');
+  assert.equal(card.warning, true);
+  assert.equal(card.kind, 'login');
+  assert.match(card.full ?? '', /^alex@example\.net hit its 5-hour limit\. The pool carried on with alex@example\.org/);
+  const page = (await backendCall(b.ctx, load('phone').messages!, { token: 'phone-token', threadId, notes: true })) as { messages: { role: string; text: string; noteCard?: unknown }[] };
+  assert.deepEqual(page.messages.filter((m) => m.role === 'note').map((m) => m.noteCard), [card]);
+  assert.doesNotMatch(JSON.stringify(page.messages), /Third-party quota/);
+});
+
+// A pinned thread that won't carry on by itself stops with the same amber
+// note, which reaches the phone and the website as the Mac reads it: before,
+// they had only the provider's banner, as the reply.
+test("a pinned thread stopped at its limit shows the Out-of note everywhere", async () => {
+  const { views, refused, backend: b, threadId } = await threeWays((p) => {
+    p.say('Working on it.');
+    p.ranOutStopped();
+    p.endTurn({ needs: 'nothing' });
+  });
+  assert.deepEqual(refused, []);
+  for (const v of Object.values(views)) assert.doesNotMatch(JSON.stringify(v.messages), /Third-party quota/);
+  const card = noteCard(views.here.notes.find((n) => n.startsWith('Out of'))!)!;
+  assert.equal(card.headline, 'Out of room');
+  assert.equal(card.warning, true);
+  assert.match(card.full ?? '', /It won't carry on by itself/);
+  const page = (await backendCall(b.ctx, load('phone').messages!, { token: 'phone-token', threadId, notes: true })) as { messages: { role: string; noteCard?: { headline: string } }[] };
+  assert.ok(page.messages.some((m) => m.role === 'note' && m.noteCard?.headline === 'Out of room'));
+});
+
+// A running council's stage bar (API 157): not only the same on every
+// route, but there at all on each.
+test("a running council's stage bar reaches another Mac, the phones and the website", async () => {
+  const { views, refused } = await threeWays((p) => {
+    p.say('Asking the council.');
+    p.endTurn({ needs: 'nothing' });
+    p.councilMeasuring();
+  });
+  assert.deepEqual(refused, []);
+  for (const v of Object.values(views)) assert.deepEqual(v.council, { stage: 'measuring', models: ['Codex answered', 'Grok running Evidence 1'], canFinish: true });
 });
 
 test('each known difference is still a difference, and says why', async () => {
@@ -241,6 +299,16 @@ test("an open PR's chip stays on this runner, and every route shows its words", 
   assert.deepEqual(refused, []);
   assert.deepEqual(runner.get(threadId).looseEnds?.ends, [OPEN_PR]);
   for (const view of Object.values(views)) assert.deepEqual(view.looseEnds, [OPEN_PR.text]);
+});
+
+test("each follow-up's why reaches every route, empty for a row without one", async () => {
+  const scenario = SCENARIOS.find((s) => s.name === 'a done card with follow-ups and why each is suggested')!;
+  const { views, refused } = await threeWays(scenario.play);
+  assert.deepEqual(refused, []);
+  for (const view of Object.values(views)) {
+    assert.deepEqual(view.next, ['Ship the iPhone build with the fix', 'Look at the website too']);
+    assert.deepEqual(view.nextNotes, ["Fixed on the Mac; the phone still runs last week's build", '']);
+  }
 });
 
 test('a missing verdict stays distinct from a pass on every route', async () => {
@@ -461,8 +529,8 @@ test('an agent adds subtasks with a why, and a top-level task only in the words 
   assert.equal(plain.get(question.id)!.answer, 'Yes');
   me = { projects: [] };
   // An agent closes its own subtask at once. The user's task it finishes
-  // waits for them: it closes when they archive the thread, and the agent
-  // is told to say so. Their own form is untouched.
+  // waits for them: it stays open until they tick it on the thread's done
+  // card, and the agent is told to say so. Their own form is untouched.
   const sub = store.list().find((t) => t.title === 'Check what changed since 1.0.3')!;
   assert.match((await call({ edit: [{ task: sub.id, state: 'done' }] })).content[0].text, /: done$/);
   me = { projects: [], provider: 'codex', model: 'gpt-6.2', modelInUse: 'gpt-6.2-sol' };
@@ -472,24 +540,35 @@ test('an agent adds subtasks with a why, and a top-level task only in the words 
   const said = (await store.activity({ taskId: mine.id })).items.findLast((i) => i.kind === 'comment')!;
   assert.deepEqual([said.by, said.provider, said.model], ['agent', 'codex', 'gpt-6.2-sol']);
   me = { projects: [] };
-  assert.match(waits.content[0].text, /closes when they archive this thread/);
+  assert.match(waits.content[0].text, /stays open until they tick it on this thread's done card/);
   assert.equal(store.get(mine.id)!.state, 'todo');
-  assert.deepEqual(store.pendingCloses('source').map((t) => t.id), [mine.id]);
-  assert.deepEqual(store.closeWith('source').map((t) => [t.id, t.state]), [[mine.id, 'done']]);
+  assert.deepEqual(store.awaitingTick('source').map((t) => t.id), [mine.id]);
+  assert.equal(store.setClosing(mine.id, true, 'source').state, 'done');
+  store.forgetClosingWith('source');
   assert.equal(store.create({ title: 'Logged by hand', by: 'you', projectId: 'unfiled', state: 'done' }).state, 'done');
   // Asked this turn to close it, the agent closes it there and then, with
   // their words in asked. Without them it's told how; with words they
   // didn't say it waits as before.
   const errand = store.create({ title: 'Go into Jaycar', by: 'you', projectId: 'unfiled' });
   log = [{ seq: 1, turnId: 'e', type: 'user.message', text: "Okay, I've gone and done all those things. You can tick them all off now." }, { seq: 2, turnId: 'e', type: 'turn.started' }];
-  assert.match((await call({ edit: [{ task: errand.id, state: 'done' }] })).content[0].text, /closes when they archive this thread.*with their words in asked/);
-  assert.match((await call({ edit: [{ task: errand.id, state: 'done', asked: 'please mark the Jaycar one finished' }] })).content[0].text, /closes when they archive this thread.*asked isn't in what they said/);
+  assert.match((await call({ edit: [{ task: errand.id, state: 'done' }] })).content[0].text, /stays open until they tick it.*with their words in asked/);
+  assert.match((await call({ edit: [{ task: errand.id, state: 'done', asked: 'please mark the Jaycar one finished' }] })).content[0].text, /stays open until they tick it.*asked isn't in what they said/);
   assert.equal(store.get(errand.id)!.state, 'todo');
-  assert.deepEqual(store.pendingCloses('source').map((t) => t.id), [errand.id]);
+  assert.deepEqual(store.awaitingTick('source').map((t) => t.id), [errand.id]);
   assert.match((await call({ edit: [{ task: errand.id, state: 'done', asked: 'You can tick them all off now' }] })).content[0].text, /: done$/);
   assert.equal(store.get(errand.id)!.state, 'done');
-  assert.deepEqual(store.pendingCloses('source'), []);
+  assert.deepEqual(store.awaitingTick('source'), []);
   assert.equal(store.waitingWhy('source'), undefined);
+  // Dropping a task of theirs is theirs too: refused the same way, with
+  // the rest of the edit kept, until the agent has their words for it.
+  const bike = store.create({ title: 'Get the bike brakes fixed', by: 'you', projectId: 'unfiled' });
+  log = [{ seq: 1, turnId: 'd', type: 'user.message', text: "Forget the bike brakes one, I'll sort it myself." }, { seq: 2, turnId: 'd', type: 'turn.started' }];
+  const kept = await call({ edit: [{ task: bike.id, state: 'dropped', priority: 'low' }] });
+  assert.equal(kept.isError, undefined);
+  assert.match(kept.content[0].text, /dropping it is theirs\. Not dropped\..*asked this turn to drop it/);
+  assert.deepEqual([store.get(bike.id)!.state, store.get(bike.id)!.priority], ['todo', 'low']);
+  assert.equal(store.doneTasks('source'), undefined);
+  assert.match((await call({ edit: [{ task: bike.id, state: 'dropped', asked: 'Forget the bike brakes one' }] })).content[0].text, /: dropped$/);
   // A question from before the rule can still be answered and closed.
   const before = store.create({ title: 'Ship the popup in 1.1?', type: 'question', by: 'librarian', projectId: 'unfiled' });
   const reply = (text: string) => {
@@ -660,10 +739,13 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
       threads: () => store.doneTaskThreads(),
       on: () => tasksOn,
       setClosing: (id: string, taskId: string, on: boolean) => store.setClosing(taskId, on, id),
+      settle: (id: string, taskId: string) => store.settleClosing(taskId, id),
+      agentFinished: () => store.agentFinished(),
     },
+    taskWorkspace: () => tasksOn,
   }));
   publish = (n) => h.runner.publish(n as never);
-  (h.runner as unknown as { closeTasksWith: (id: string) => string[] }).closeTasksWith = (id) => store.closeWith(id).map((t) => `#${t.number} ${t.title}`);
+  (h.runner as unknown as { forgetTaskRowsWith: (id: string) => void }).forgetTaskRowsWith = (id) => store.forgetClosingWith(id);
   const id = ids[0]!;
   const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
   await b.ctx.db.insert('tokens', { hash: await sha256('phone-token'), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
@@ -676,17 +758,21 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
     await sync.flushNow();
   };
   assert.equal(await strip(), undefined, 'a "Track: " row is only a follow-up');
-  // The agent finishes the user's task here: it waits on the archive, ticked.
+  // The agent finishes the user's task here: it waits for a tick, unticked.
   store.update(mine.id, { state: 'done', by: 'agent', addThread: id });
   await sync.flushNow();
-  assert.deepEqual(await strip(), { closes: [{ taskId: mine.id, number: mine.number, title: 'Release notes page', on: true }] });
+  assert.deepEqual(await strip(), { closes: [{ taskId: mine.id, number: mine.number, title: 'Release notes page', on: false }] });
   // An older phone's tick on a "Track: " row is refused, adding nothing.
   await tick({ trackOffer: row });
   assert.deepEqual(store.list({ all: true }).map((t) => t.title), ['Release notes page']);
-  // Unticked, then ticked again, on the phone.
-  await tick({ taskClosing: { taskId: mine.id, on: false } });
-  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, false);
+  // Ticked on the phone it closes there and then, and the row stays, ticked;
+  // unticked it opens again.
   await tick({ taskClosing: { taskId: mine.id, on: true } });
+  assert.equal(store.get(mine.id)!.state, 'done');
+  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, true);
+  await tick({ taskClosing: { taskId: mine.id, on: false } });
+  assert.equal(store.get(mine.id)!.state, 'todo');
+  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, false);
   // Tasks switched off in Settings: the strip goes; on again, it's back.
   const switched = async (on: boolean) => {
     tasksOn = on;
@@ -696,12 +782,31 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
   await switched(false);
   assert.equal(await strip(), undefined);
   await switched(true);
-  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, true);
-  // Archived on the phone: it closes, as the card said, and the row has no strip.
+  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, false);
+  // Archived on the phone without a tick: nothing closes, the row has no
+  // strip, and no note says a task closed.
   await tick({ archive: true });
-  assert.equal(store.get(mine.id)!.state, 'done');
+  assert.equal(store.get(mine.id)!.state, 'todo');
   assert.equal(await strip(), undefined);
+  assert.equal(store.doneTasks(id), undefined);
   const notes = (h.runner.events(id, {}).events as { type: string; text?: string }[]).filter((e) => e.type === 'system.note').map((e) => e.text);
-  assert.ok(notes.includes('Closed with this thread: #1 Release notes page.'));
+  assert.ok(!notes.some((n) => n?.startsWith('Closed with this thread')));
+  // The phone's Tasks hears of it from the heartbeat (backend API 161), and
+  // the phone saying it isn't finished drops the note, changing nothing else.
+  const listed = async () => {
+    (sync as unknown as { heartbeat(): void }).heartbeat();
+    for (let i = 0; i < 50; i++) {
+      const runners = (await backendCall(b.ctx, mods.phone.runners!, { token: 'phone-token' })) as { runnerId: string; agentFinished?: unknown }[];
+      const seen = runners.find((r) => r.runnerId === 'mini0000001')?.agentFinished;
+      if (JSON.stringify(seen) === JSON.stringify(store.agentFinished().length ? store.agentFinished() : undefined)) return seen;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.fail('the heartbeat never brought the list');
+  };
+  assert.deepEqual(await listed(), [{ taskId: mine.id, threadId: id }]);
+  await tick({ taskClosing: { taskId: mine.id, on: false, settle: true } });
+  assert.equal(store.get(mine.id)!.state, 'todo');
+  assert.deepEqual(store.agentFinished(), []);
+  assert.equal(await listed(), undefined);
   await sync.stop();
 });

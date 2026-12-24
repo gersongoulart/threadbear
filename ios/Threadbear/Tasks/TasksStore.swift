@@ -63,7 +63,12 @@ final class TasksStore {
     /// Why the last change was put back. Cleared after a while by the page.
     var editNote: String?
 
+    /// The chip picked, as remembered; `activeFilter` is what it comes to
+    /// with the saved views there are.
     var filter: TaskFilter { didSet { save(filter.storageKey, "taskFilter"); recompute() } }
+    /// The Mac's saved views (nil: it has synced none). With them the chips
+    /// are All, then each view, in place of the fixed ones. Read only here.
+    var savedViews: [SavedTaskView]? { didSet { if savedViews != oldValue { adoptViews() } } }
     var layout: TasksLayout { didSet { save(layout.rawValue, "taskLayout") } }
     var sort: TaskSort { didSet { save(sort.rawValue, "taskSort"); recompute() } }
     var group: TaskGroup { didSet { save(group.rawValue, "taskGroup"); recompute() } }
@@ -80,6 +85,15 @@ final class TasksStore {
     var projects: [ProjectName] = [] { didSet { if projects != oldValue { recompute() } } }
     /// From backend API 155 anything can change; before, only ticking off.
     var canEdit = false
+    /// The open tasks an agent says it finished, by task, with the thread
+    /// whose Done card it waits on (the runner's heartbeat, backend API 161).
+    var agentFinished: [String: String] = [:] {
+        didSet { if agentFinished != oldValue { settling.formIntersection(agentFinished.keys) } }
+    }
+    /// From 161 the user can say one isn't finished; before, only a new status settles it.
+    var canSettle = false
+    /// Said isn't finished here, till the runner's list drops it.
+    private(set) var settling: Set<String> = []
 
     // Month
     /// The first of the month shown.
@@ -107,7 +121,20 @@ final class TasksStore {
 
     private var show: TaskShow { TaskShow(closed: showClosed, subtaskRows: subtaskRows, agentAdded: agentAdded) }
     var isCustomized: Bool { sort != .added || group != TaskGroup.none || show != TaskShow() }
-    var openCount: Int { counts[filter] ?? 0 }
+    var openCount: Int { counts[activeFilter] ?? 0 }
+
+    var activeFilter: TaskFilter { filter.resolve(views: savedViews) }
+    /// The saved view picked, if one is.
+    var activeView: SavedTaskView? { activeFilter.findView(in: savedViews) }
+    var chips: [TaskFilter] { TaskFilter.listChips(views: savedViews) }
+    /// A saved view's own sort and grouping hold while it's picked, as on the Mac.
+    var shownSort: TaskSort { activeView?.sort ?? sort }
+    var shownGroup: TaskGroup { activeView?.group ?? group }
+    private var shownShow: TaskShow { show.applying(activeView) }
+
+    func title(of chip: TaskFilter) -> String {
+        chip.findView(in: savedViews)?.name ?? chip.title
+    }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var ready = false
@@ -130,6 +157,18 @@ final class TasksStore {
     }
 
     private func save(_ value: Any, _ key: String) { defaults.set(value, forKey: key) }
+
+    /// A new list of views: a choice it no longer has falls back (to All, or
+    /// Pressing to its view) and is remembered so. With no list yet, the
+    /// remembered one waits, as the list may still be on its way.
+    private func adoptViews() {
+        let resolved = filter.resolve(views: savedViews)
+        if savedViews != nil, resolved != filter {
+            filter = resolved
+        } else {
+            recompute()
+        }
+    }
 
     func findTask(_ id: String) -> PhoneTask? { tasksById[id] }
 
@@ -157,6 +196,7 @@ final class TasksStore {
             self.runnerId = runnerId
             serverTasks = nil
             pending = [:]
+            ownSteps = [:]
             recompute()
         }
         loadNote = nil
@@ -180,6 +220,10 @@ final class TasksStore {
     private struct PendingEdit {
         var id = UUID()
         var edits: [TaskEdit]
+        /// The rev of the copy it was made on: a sheet left open while
+        /// another device changed the task sends from it, and is refused
+        /// rather than writing over that change.
+        var baseRev: Int
         /// The rev the server answered with; shown until the list has it.
         var landedRev: Int?
     }
@@ -187,6 +231,11 @@ final class TasksStore {
     @ObservationIgnored private var pending: [String: [PendingEdit]] = [:]
     /// Each task's changes go one after another, each from the rev the last one made.
     @ObservationIgnored private var chains: [String: Task<Void, Never>] = [:]
+    /// Each task's changes from here that landed, by the rev each went from
+    /// to the rev it made. A change goes from the rev it was made on, moved
+    /// on only through these, so one made before an earlier one landed still
+    /// goes, and one made on a copy another device has since changed doesn't.
+    @ObservationIgnored private var ownSteps: [String: [Int: Int]] = [:]
     /// Ticked off just now: kept in sight a moment, ticked, before going.
     private var lingering: Set<String> = []
 
@@ -194,9 +243,14 @@ final class TasksStore {
     func change(_ task: PhoneTask, _ edits: [TaskEdit], backend: (any Backend)?) {
         guard let backend, let runnerId, !edits.isEmpty else { return }
         guard canEdit || edits.allSatisfy(\.isTick) else { return }
-        let entry = PendingEdit(edits: edits)
+        let entry = PendingEdit(edits: edits, baseRev: task.rev)
         pending[task.id, default: []].append(entry)
-        if edits.contains(where: { if case let .state(s) = $0 { s == .done || s == .dropped } else { false } }), !showClosed {
+        // A new status settles "Agent finished": gone now, not when the
+        // runner's next heartbeat says so (put back if the change is).
+        if agentFinished[task.id] != nil, edits.contains(where: { if case .state(_) = $0 { true } else { false } }) {
+            settling.insert(task.id)
+        }
+        if edits.contains(where: { if case let .state(s) = $0 { s == .done || s == .dropped } else { false } }), !shownShow.closed {
             lingering.insert(task.id)
             Task {
                 try? await Task.sleep(for: .milliseconds(1400))
@@ -213,14 +267,35 @@ final class TasksStore {
         }
     }
 
+    /// Whether the row says "Agent finished": an open task the runner lists,
+    /// with no new status on its way from here (any status settles it).
+    func isAgentFinished(_ task: PhoneTask) -> Bool {
+        !task.isClosed && agentFinished[task.id] != nil && !settling.contains(task.id)
+    }
+
+    /// The status it already has, picked again: the user says it isn't
+    /// finished, as on the Mac. The runner drops its note; the mark goes at once.
+    func notFinished(_ task: PhoneTask, backend: (any Backend)?) {
+        guard canSettle, let backend, let threadId = agentFinished[task.id], !settling.contains(task.id) else { return }
+        settling.insert(task.id)
+        Task {
+            do {
+                _ = try await backend.update(threadId: threadId, change: .taskNotFinished(taskId: task.id))
+            } catch {
+                settling.remove(task.id)
+                editNote = error.localizedDescription
+            }
+        }
+    }
+
     func tick(_ task: PhoneTask, backend: (any Backend)?) {
         change(task, TaskEdits.listTickEdits(task), backend: backend)
     }
 
     private func send(_ entryId: UUID, taskId: String, runnerId: String, backend: any Backend, canEdit: Bool) async {
         guard let entry = pending[taskId]?.first(where: { $0.id == entryId }) else { return }
-        let server = serverTasks?.first { $0.id == taskId }
-        let rev = max(server?.rev ?? 0, pending[taskId]?.compactMap(\.landedRev).max() ?? 0)
+        var rev = entry.baseRev
+        while let next = ownSteps[taskId]?[rev], next > rev { rev = next }
         do {
             let answer: Int?
             if canEdit {
@@ -230,10 +305,13 @@ final class TasksStore {
                 answer = try await backend.setTaskState(runnerId: runnerId, taskId: taskId, rev: rev, done: done)
             }
             guard let answer else {
+                // Every change after it too: one made while it was on its
+                // way was made on top of it (a tag list, say).
                 putBack(taskId, note: "That task changed on another device. Here's how it is now.")
                 return
             }
             if let i = pending[taskId]?.firstIndex(where: { $0.id == entryId }) { pending[taskId]?[i].landedRev = answer }
+            ownSteps[taskId, default: [:]][rev] = answer
             prune()
             recompute()
         } catch {
@@ -245,6 +323,7 @@ final class TasksStore {
     /// the server has it.
     private func putBack(_ taskId: String, note: String) {
         pending[taskId] = nil
+        settling.remove(taskId)
         lingering.remove(taskId)
         editNote = note
         recompute()
@@ -279,21 +358,27 @@ final class TasksStore {
             }
             return (t, status(t))
         }
-        counts = TaskFilters.countOpenTasks(all, filters: TaskFilter.fixedFilters + (filter.projectId == nil ? [] : [filter]), today: today)
+        let filter = activeFilter
+        let views = savedViews ?? []
+        let now = Date.now
+        counts = TaskFilters.countOpenTasks(all, filters: chips + (filter.projectId == nil ? [] : [filter]), today: today,
+                                            views: views, now: now)
         var perProject: [String: Int] = [:]
         for (t, s) in all where s != .done && s != .dropped {
             for id in TaskView.memberships(t) { perProject[id, default: 0] += 1 }
         }
         projectCounts = perProject
         let today = today
-        let filter = filter
         let query = query
-        let matching = all.filter { filter.matches($0.task, status: $0.status, today: today) && TaskFilters.matchesSearch($0.task, query: query) }
-        lines = TaskView.lines(matching, all: all, show: show, sort: sort)
+        let matching = all.filter {
+            filter.matches($0.task, status: $0.status, today: today, views: views, now: now) && TaskFilters.matchesSearch($0.task, query: query)
+        }
+        let show = shownShow
+        lines = TaskView.lines(matching, all: all, show: show, sort: shownSort)
         var every = show
         every.subtaskRows = true
-        everyLines = TaskView.lines(matching, all: all, show: every, sort: sort)
-        hiddenClosedCount = showClosed ? 0 : matching.filter { $0.status == .done || $0.status == .dropped }.count
+        everyLines = TaskView.lines(matching, all: all, show: every, sort: shownSort)
+        hiddenClosedCount = show.closed ? 0 : matching.filter { $0.status == .done || $0.status == .dropped }.count
         columns = TaskFilters.listBoardColumns(lines)
         recomputeRows()
         recomputeMonth()
@@ -302,7 +387,8 @@ final class TasksStore {
     private func recomputeRows() {
         guard ready else { return }
         let names = projects.map { (id: $0.id, title: $0.title) }
-        sections = TaskView.sections(lines, group: group, projects: names).map { section in
+        let show = shownShow
+        sections = TaskView.sections(lines, group: shownGroup, projects: names).map { section in
             TaskSectionRows(section: section, rows: TaskView.rows(section.lines, all: all, unfolded: unfolded, show: show, now: .now))
         }
     }
