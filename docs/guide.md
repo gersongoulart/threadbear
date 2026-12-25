@@ -557,6 +557,8 @@ In the desktop app, select part of a reply and press ⌘C (Ctrl+C on Windows
 and Linux), or choose **Copy** on the selection bar or right-click menu.
 All three copy just the selected excerpt as Markdown, including link
 destinations, bold, inline code, list markers and paragraph breaks.
+**Copy** over words selected in a pull request's description or comments,
+in its panel, does the same.
 
 On a Mac, selected words offer Look Up, Translate, Services and, where the
 Mac supports it, Writing Tools. The app menu's Services uses the selection

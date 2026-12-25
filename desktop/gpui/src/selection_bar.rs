@@ -305,7 +305,7 @@ pub(crate) fn selection_now(
     })
 }
 
-pub(crate) fn plain_for_copy(raw: &str, source: &str) -> String {
+fn plain_for_copy(raw: &str, source: &str) -> String {
     if source == raw {
         return raw.to_owned();
     }

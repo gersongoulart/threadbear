@@ -5,14 +5,12 @@
 
 use crate::highlights::SidePane;
 use crate::selection_bar::{
-    bar_divider, bar_frame, bar_item, bar_spot, float_bar, painted_ends, plain_for_copy,
-    put_on_clipboard,
+    bar_divider, bar_frame, bar_item, bar_spot, float_bar, painted_ends, put_on_clipboard,
 };
 use crate::style;
 use gpui_kit::base::{SelectionFormat, TextSelection, TextViewState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use threadbear_core::selection_copy::selection_html;
 
 /// A press in a PR's words: whose (none for the description), and where.
 pub(super) struct Press {
@@ -25,10 +23,8 @@ pub(super) struct Press {
 pub(super) struct Bar {
     url: String,
     entry: Option<String>,
-    /// The Markdown they came from, as the reply box takes Markdown.
+    /// The Markdown they came from, as the reply box and Copy take Markdown.
     source: String,
-    words: String,
-    html: String,
     first: Point<Pixels>,
     last: Point<Pixels>,
     drawn: Option<Bounds<Pixels>>,
@@ -89,7 +85,7 @@ impl SidePane {
                 bar_item("pr-selection-copy", "Copy", "doc.on.doc", "Copy", cx).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         if let Some(bar) = this.prs.bar.take() {
-                            put_on_clipboard(&bar.words, &bar.html, cx);
+                            put_on_clipboard(&bar.source, cx);
                         }
                         cx.notify();
                     }),
@@ -221,8 +217,6 @@ fn selection_ended(
         this.prs.bar = Some(Bar {
             url: press.url,
             entry: press.entry,
-            words: plain_for_copy(&raw, &source),
-            html: selection_html(&source),
             source: if source.is_empty() { raw } else { source },
             first,
             last,
