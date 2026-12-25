@@ -76,8 +76,8 @@ Then('the fork chooser disables a separate worktree', async function (this: Thre
   assert.equal((await this.app.dump()).forkSheet?.workspace, 'same');
 });
 
-Then('the fork remains on bruce', async function (this: ThreadbearWorld) {
-  assert.match((await this.app.dump()).selection?.runner ?? '', /bruce/);
+Then('the fork remains on mac-mini', async function (this: ThreadbearWorld) {
+  assert.match((await this.app.dump()).selection?.runner ?? '', /mac-mini/);
 });
 
 When('I request a fork of the busy conversation', async function (this: ThreadbearWorld) {

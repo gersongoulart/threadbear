@@ -351,7 +351,10 @@ pub(crate) fn dead_file_links(text: &str, local: bool) -> std::borrow::Cow<'_, s
 /// Undo display-only links in both reconstructed runs and whole blocks
 /// copied from the decorated source. Leave literal examples in code alone.
 pub(crate) fn for_copy(text: &str) -> String {
-    if !text.contains("](tb") && !text.contains("](work:") {
+    if !["](tb", "](<tb", "](work:"]
+        .iter()
+        .any(|l| text.contains(l))
+    {
         return text.to_owned();
     }
     rewrite_links(text, |url, label, source| {
@@ -360,6 +363,13 @@ pub(crate) fn for_copy(text: &str) -> String {
             "tbpr" | "tbmark" if label == "\u{2060}" => Some(String::new()),
             "tbchip" if target.ends_with("?code") => Some(format!("`{label}`")),
             "tbchip" | "tbtask" => Some(label.to_owned()),
+            // A PR's pill (`with_pr_marks`), back to the link the agent wrote,
+            // as pr_pills.rs has it when only its words are selected.
+            "tbprpill" => Some(if unescaped(label) == target {
+                target.to_owned()
+            } else {
+                format!("[{}]({target})", pill_words(label))
+            }),
             // The renderer can put emphasis inside the generated link.
             "tbpath" if target.starts_with("?p=") && label.contains('`') => Some(label.to_owned()),
             "work" if label.ends_with("\u{2009}↑") => {
@@ -369,6 +379,32 @@ pub(crate) fn for_copy(text: &str) -> String {
         }
     })
     .unwrap_or_else(|| text.to_owned())
+}
+
+/// Markdown's words without the backslashes before punctuation.
+fn unescaped(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(next) if c == '\\' && next.is_ascii_punctuation() => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A pill's words with only the punctuation escaped that would otherwise be
+/// read as Markdown (`with_pr_marks` escapes all of it).
+fn pill_words(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for c in unescaped(label).chars() {
+        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Rewrite only parsed links, retaining the label's original Markdown.
@@ -988,6 +1024,18 @@ mod tests {
         assert_eq!(super::for_copy(paths), "*`a.rs`* ~~`b.rs`~~");
         let explicit = "[`a.rs`](https://example.com/a) `[#67](tbtask:67)` [↑](work:test)";
         assert_eq!(super::for_copy(explicit), explicit);
+        // PR pills, each made by the marks a reply is drawn with.
+        for written in [
+            "See [PR 12](https://github.com/o/r/pull/12) now",
+            "[#72](https://github.com/o/r/pull/72/files)",
+            "[Fix \\[a\\] b\\_c #72](https://github.com/o/r/pull/72)",
+            "Try https://github.com/o/r/pull/77 now",
+            "[fixed in this PR](https://github.com/o/r/pull/72)",
+        ] {
+            let drawn = threadbear_core::pull_requests::with_pr_marks(written);
+            assert_ne!(drawn, written);
+            assert_eq!(super::for_copy(&drawn), written);
+        }
     }
 
     #[test]

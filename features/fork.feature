@@ -56,7 +56,7 @@ Feature: Fork a conversation
     When I open the fork chooser with the slash command
     And I create the fork
     Then the idle fork "Check the photo library backup (fork)" opens
-    And the fork remains on bruce
+    And the fork remains on mac-mini
 
   @threads.fork
   Scenario: A busy source explains why it cannot be forked yet
