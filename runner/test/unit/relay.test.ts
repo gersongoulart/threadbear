@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MAX_CARDS, MAX_HELD, MAX_RELAY_SEQ, PICTURE_WAIT_MS, Relay, SCALE, isRelaySeq, mergeTail, relayEvents, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
+import { convexPoster } from '../../src/sync.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { RemoteThread, RemoteThreads } from '../../src/thread-index.ts';
@@ -94,7 +95,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing'; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
+type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing' | Error; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; replyPicture?: () => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -124,6 +125,7 @@ function harness(opts: HarnessOpts = {}) {
       post: async (kind, fn, args) => {
         calls.push({ kind, fn, args });
         if (fn === 'relay:picturesAtSeqs') return opts.pictures?.(args) ?? [];
+        if (fn === 'relay:replyPicture') return opts.replyPicture?.() ?? null;
         if (fn === 'sync:remoteBody') return opts.remoteBody?.(args) ?? null;
         if (fn === 'relay:remoteThread') return opts.row?.() ?? idle;
         if (fn === 'relay:remoteMessages' && opts.readMessages) return opts.readMessages(args);
@@ -142,6 +144,7 @@ function harness(opts: HarnessOpts = {}) {
         if (fn === 'relay:remoteMessages') return { messages: opts.rows ?? rows, hasMore: false };
         if (fn === 'relay:queueCommand') {
           if (opts.queueFails === 'missing') throw Object.assign(new Error('queue failed'), { data: { kind: 'notFound', message: 'no such thread' } });
+          if (opts.queueFails instanceof Error) throw opts.queueFails;
           if (opts.queueFails) throw new Error('Convex is away');
           return `cmd${++commandN}`;
         }
@@ -837,6 +840,53 @@ test("pictures uploaded for a command that couldn't be queued are discarded", as
   assert.deepEqual(h.calls.find((c) => c.fn === 'relay:discardPictures')!.args, { key: 'owner', storageIds: ['st1', 'st2'] });
 });
 
+// 22 Dec 2026: the other Mac had the message, and the app said it couldn't be reached.
+test('a send whose confirmation was lost says it may have arrived, and one that was refused or never left does not', async () => {
+  const coded = (code: string, syscall?: string) => Object.assign(new Error(code), { code, ...(syscall ? { syscall } : {}) });
+  const drops = (cause: unknown) => async (): Promise<Response> => { throw new TypeError('fetch failed', { cause }); };
+  const stalled = (status: number) => new Response(new ReadableStream({ start: (c) => c.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError')) }), { status });
+  const cases: { name: string; fetch: () => Promise<Response>; unsure: boolean }[] = [
+    { name: 'timed out', fetch: async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); }, unsure: true },
+    { name: 'reset while waiting', fetch: drops(coded('ECONNRESET', 'read')), unsure: true },
+    { name: 'socket closed', fetch: drops(coded('UND_ERR_SOCKET')), unsure: true },
+    { name: 'reply cut short', fetch: async () => new Response('{"status":"succ', { status: 200 }), unsure: true },
+    { name: 'reply without a status', fetch: async () => Response.json(null), unsure: true },
+    { name: "a proxy's gateway page", fetch: async () => new Response('<html>', { status: 504 }), unsure: true },
+    { name: 'a reply with garbled headers', fetch: drops(coded('HPE_INVALID_HEADER_TOKEN')), unsure: true },
+    { name: 'a reply with too many headers', fetch: drops(coded('UND_ERR_HEADERS_OVERFLOW')), unsure: true },
+    { name: "a proxy's own JSON error", fetch: async () => Response.json({ status: 'error', message: 'upstream timeout' }, { status: 504 }), unsure: true },
+    { name: 'the secure connection cut off', fetch: drops(coded('ERR_SSL_UNEXPECTED_EOF_WHILE_READING')), unsure: true },
+    // The status said no: a body that then never comes doesn't change that.
+    { name: 'not found, its body stalled', fetch: async () => stalled(404), unsure: false },
+    { name: "the backend's own failure, its body stalled", fetch: async () => stalled(560), unsure: false },
+    { name: 'a good answer, its body stalled', fetch: async () => stalled(200), unsure: true },
+    { name: 'no such host', fetch: drops(coded('ENOTFOUND', 'getaddrinfo')), unsure: false },
+    { name: 'refused at the door', fetch: drops(coded('ECONNREFUSED', 'connect')), unsure: false },
+    // Node gives the AggregateError its first error's code, with no syscall.
+    { name: 'no address connected', fetch: drops(Object.assign(new AggregateError([coded('ETIMEDOUT', 'connect'), coded('EHOSTUNREACH', 'connect')]), { code: 'ETIMEDOUT' })), unsure: false },
+    { name: 'connect timed out', fetch: drops(coded('UND_ERR_CONNECT_TIMEOUT')), unsure: false },
+    { name: 'the backend threw', fetch: async () => Response.json({ status: 'error', errorMessage: 'Server Error' }), unsure: false },
+    { name: 'the backend threw, as a 560', fetch: async () => Response.json({ status: 'error', errorMessage: 'Server Error' }, { status: 560 }), unsure: false },
+    { name: 'not found', fetch: async () => new Response('<html>', { status: 404 }), unsure: false },
+  ];
+  for (const c of cases) {
+    // Through the real poster, so what it does to the failure is tested too.
+    const queueFails = await convexPoster('https://x.convex.cloud', c.fetch as typeof fetch)('mutation', 'relay:queueCommand', {}).then(
+      () => assert.fail(`${c.name}: should have failed`),
+      (e: unknown) => e as Error,
+    );
+    const h = harness({ queueFails });
+    await assert.rejects(h.relay.call(T, 'threads.send', { threadId: T, text: 'Go' }), (e: RpcError) => {
+      assert.deepEqual(e.data, c.unsure ? { mayHaveArrived: true } : undefined, c.name);
+      assert.match(e.message, c.unsure ? /mac-mini may still get it/ : /^Couldn't reach mac-mini through Convex: /, c.name);
+      return true;
+    });
+    assert.equal(h.calls.filter((x) => x.fn === 'relay:queueCommand').length, 1, `${c.name}: never queued again`);
+    // Only what would be made twice: a stop, or a read, is fine to ask again.
+    await assert.rejects(h.relay.call(T, 'threads.interrupt', { threadId: T }), (e: RpcError) => e.data === undefined && /^Couldn't reach mac-mini/.test(e.message), c.name);
+  }
+});
+
 test("a change answers with the thread, as the app decodes any runner's threads.update", async () => {
   // It answered {} and the app's archive failed with "Key 'thread' not found".
   const h = harness();
@@ -1325,6 +1375,87 @@ test("hibernating in words goes as an update with the words, and answers the row
   await assert.rejects(h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: '  ' }), /Say when/);
 });
 
+test('Not it, keep waiting on another runner\'s thread is its own update, and the row says whose reply it was until then', async () => {
+  const h = harness();
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  const watch = h.subs.get('relay:remoteThread')![0]!;
+  type Told = { params: { thread: { keepWaiting?: unknown; wakeWhen?: unknown } } };
+  const updates = () => h.published.filter((event) => (event as { method: string }).method === 'thread.updated') as unknown as Told[];
+  const from = { id: 'm1', from: 'Priya', app: 'Slack' };
+  watch.onUpdate({ ...idle, keepWaiting: from });
+  assert.deepEqual(updates().at(-1)?.params.thread.keepWaiting, from);
+  const listed = () => (h.relay.overlay(h.remote).threads[0] as unknown as { keepWaiting?: unknown }).keepWaiting;
+  assert.deepEqual(listed(), from, 'the sidebar list keeps it');
+  await assert.rejects(h.relay.call(T, 'threads.keepWaiting', { threadId: T }), /id must be/);
+  const p = h.relay.call(T, 'threads.keepWaiting', { threadId: T, id: 'm1' });
+  await new Promise((r) => setImmediate(r));
+  // Put away as it's pressed, so there's nothing to press again.
+  assert.equal(listed(), undefined);
+  assert.deepEqual(h.calls.find((c) => c.fn === 'relay:queueCommand')!.args, { key: 'owner', runnerId: 'mac-mini', threadId: T, kind: 'update', args: { keepWaiting: 'm1' } });
+  h.remote.threads[0]!.snoozedUntil = at(3600);
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  const { thread } = (await p) as { thread: Record<string, unknown> };
+  assert.deepEqual([thread.id, thread.snoozedUntil, thread.keepWaiting], [T, at(3600), undefined]);
+  // Its row says whom it waits for, for the waiting card, while it's asleep.
+  const wait = { said: 'until Priya sends the test files', person: 'Priya to send the test files', agent: true as const, watched: true as const };
+  watch.onUpdate({ ...idle, wakeWhen: wait });
+  assert.deepEqual(updates().at(-1)?.params.thread.wakeWhen, wait);
+  const waits = () => (h.relay.overlay(h.remote).threads[0] as unknown as { wakeWhen?: unknown }).wakeWhen;
+  assert.deepEqual(waits(), wait, 'the sidebar list keeps it');
+  delete h.remote.threads[0]!.snoozedUntil;
+  assert.equal(waits(), undefined, 'awake there since');
+});
+
+test('Not it, keep waiting for a wait with no latest time is answered as soon as the row shows it asleep, and a wake after that shows', async () => {
+  // A wait with no latest time has the same far-off time as an interim one,
+  // which hibernateWhen waits past for its model's answer.
+  const h = harness();
+  const NO_LATEST = '9999-12-31T00:00:00.000Z';
+  const p = h.relay.call(T, 'threads.keepWaiting', { threadId: T, id: 'm1' });
+  await new Promise((r) => setImmediate(r));
+  h.remote.threads[0]!.snoozedUntil = NO_LATEST;
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  // Without the clock moving on: it isn't looked at over and over.
+  const { thread } = (await Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('still waiting')), 1000))])) as { thread: Record<string, unknown> };
+  assert.equal(thread.snoozedUntil, NO_LATEST);
+  const listed = () => (h.relay.overlay(h.remote).threads[0] as { snoozedUntil?: unknown }).snoozedUntil;
+  assert.equal(listed(), NO_LATEST);
+  delete h.remote.threads[0]!.snoozedUntil;
+  assert.equal(listed(), undefined, 'the next match wakes it at once');
+  // Done before the row has it: looked for briefly, as before.
+  const late = harness();
+  const q = late.relay.call(T, 'threads.keepWaiting', { threadId: T, id: 'm1' });
+  await new Promise((r) => setImmediate(r));
+  late.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await new Promise((r) => setImmediate(r));
+  late.remote.threads[0]!.snoozedUntil = NO_LATEST;
+  late.clock.advance(1000);
+  assert.equal(((await q) as { thread: Record<string, unknown> }).thread.snoozedUntil, NO_LATEST);
+});
+
+test('Not it, keep waiting for a thread its next message has woken before any row showed it asleep: that row shows as it is', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.keepWaiting', { threadId: T, id: 'm1' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  for (let i = 0; i < 10; i++) {
+    await new Promise((r) => setImmediate(r));
+    h.clock.advance(1000);
+  }
+  const { thread } = (await p) as { thread: Record<string, unknown> };
+  const row = h.relay.overlay(h.remote).threads[0] as { snoozedUntil?: unknown };
+  assert.deepEqual([thread.snoozedUntil, row.snoozedUntil], [undefined, undefined], 'not put away over it for a minute more');
+});
+
+test("Not it, keep waiting refused on another runner says why, and the thread is awake again", async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.keepWaiting', { threadId: T, id: 'm1' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'failed', note: "That message isn't the one that woke this thread any more." });
+  await assert.rejects(p, /isn't the one that woke this thread any more/);
+  assert.equal((h.relay.overlay(h.remote).threads[0] as { snoozedUntil?: unknown }).snoozedUntil, undefined);
+});
+
 test('hibernating in words: done before the row has its time still answers it as put away', async () => {
   // Codex's review: done can beat the row, and the app then put an awake row over its guess.
   const h = harness();
@@ -1599,13 +1730,14 @@ test('a watch from before the backend had login notes asks for them once it does
   assert.equal(tails()[1]!.args.notes, true);
   assert.equal(h.subs.get('relay:remoteThread')!.at(-1)!.closed, false);
   // The note in the new watch's tail shows, and nothing watches a third time.
-  const moved: RelayRow = { seq: 15, role: 'note', text: 'Moved to alex@example.org: alex@example.net hit its 5-hour limit.', at: at(30) };
+  const moved: RelayRow = { seq: 15, role: 'note', text: 'Moved to alex@example.org: alex@example.net hit its 5-hour limit.', startedThreadId: 'th_new', at: at(30) };
   tails()[1]!.onUpdate({ messages: [...rows.slice(-2), moved], hasMore: true });
   await new Promise((r) => setImmediate(r));
   assert.equal(tails().length, 2);
-  const { events } = (await h.relay.call(T, 'threads.events', { threadId: T })) as { events: { type: string; text?: string; login?: boolean }[] };
+  const { events } = (await h.relay.call(T, 'threads.events', { threadId: T })) as { events: { type: string; text?: string; login?: boolean; startedThreadId?: string }[] };
   const note = events.find((e) => e.type === 'system.note');
   assert.equal(note?.text, moved.text);
+  assert.equal(note?.startedThreadId, 'th_new', "a follow-up's note still opens its thread");
   assert.equal(note?.login, true);
 });
 
@@ -1737,6 +1869,54 @@ test('a backend from before API 87 is never asked, and messages stay as their wo
   assert.equal(h.subs.get('relay:picturesAtSeqs'), undefined);
   await assert.rejects(h.relay.readFile('mac-mini', '/Users/b/inbox/p3-1.png'), /kept there for now/);
   await assert.rejects(h.relay.readFile('mac-mini', place(3, 1).path), /kept there for now/);
+});
+
+// A picture an agent shows in its reply there: asked for by the thread, the
+// reply's row and the address as written.
+const replyPlace = (seq: number, src: string, id = T) => `threadbear-relay:${id}/${seq}/Reply ${src}`;
+const replyReads = (h: ReturnType<typeof harness>) => h.calls.filter((c) => c.fn === 'relay:replyPicture');
+
+test("files.read answers a reply's picture on another runner by its reply and address", async () => {
+  const h = harness({ apiVersion: PICTURES, replyPicture: () => ({ url: 'https://files.example/chart', mediaType: 'image/png' }) });
+  const path = replyPlace(5, '/Users/b/my shots/chart.png');
+  const read = await h.relay.readFile('mac-mini', path);
+  assert.equal(Buffer.from(read.data, 'base64').toString(), 'bytes at https://files.example/chart');
+  assert.deepEqual([read.path, read.mediaType, read.truncated], [path, 'image/png', false]);
+  assert.deepEqual(replyReads(h).map((c) => c.args), [{ key: 'owner', threadId: T, seq: 5, src: '/Users/b/my shots/chart.png' }]);
+  // Only of a thread that runner has.
+  await assert.rejects(h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/chart.png', 'other')), /kept there for now/);
+  await assert.rejects(h.relay.readFile('elsewhere', path), /kept there for now/);
+  assert.equal(replyReads(h).length, 1);
+});
+
+test("a new reply's picture is waited for while it goes up; an old one that never went says so at once", async () => {
+  const text = '![c](/Users/b/c.png)';
+  const said: RelayRow[] = [{ seq: 3, role: 'assistant', text, turn: 'aaaa1111', at: ago(3600) }, { seq: 5, role: 'assistant', text, turn: 'aaaa1111', at: ago(5) }];
+  let up: unknown = null;
+  const h = harness({ apiVersion: PICTURES, rows: said, replyPicture: () => up });
+  await h.relay.call(T, 'threads.events', { threadId: T });
+  await assert.rejects(h.relay.readFile('mac-mini', replyPlace(3, '/Users/b/c.png')), /didn't reach Convex from mac-mini/);
+  assert.equal(replyReads(h).length, 1);
+  const pass = async () => {
+    await settle();
+    h.clock.advance(2_000);
+    await settle();
+  };
+  const reading = h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/c.png'));
+  await pass();
+  up = { url: 'https://files.example/late', mediaType: 'image/png' };
+  await pass();
+  assert.equal(Buffer.from((await reading).data, 'base64').toString(), 'bytes at https://files.example/late');
+  // One that never comes is given up on.
+  up = null;
+  const never = assert.rejects(h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/c.png')), /didn't reach Convex from mac-mini/);
+  for (let i = 0; i < 11; i++) await pass();
+  await never;
+});
+
+test("a reply's picture says why when Convex can't be asked", async () => {
+  const h = harness({ apiVersion: PICTURES, replyPicture: () => { throw new Error('fetch failed'); } });
+  await assert.rejects(h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/c.png')), /Couldn't get that picture from Convex: fetch failed/);
 });
 
 test('messages without pictures cost no read', async () => {
@@ -2363,6 +2543,26 @@ test('the Mac still hears a slow cloud wake succeed or fail after a normal send 
   }
   await Promise.all([failure, success]);
   assert.equal(subs.length, 2);
+});
+
+test("a watched remote thread's own work reaches the app, and goes when it's over", async () => {
+  const h = harness();
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  const watch = h.subs.get('relay:remoteThread')![0]!;
+  type Sent = { waitingForWork?: { what: string } };
+  const updates = () => h.published.filter((event) => (event as { method: string }).method === 'thread.updated') as unknown as { params: { thread: Sent } }[];
+  h.remote.threads[0]!.waitState = 'job';
+  watch.onUpdate({ ...idle, waitState: 'job', working: 'Waiting for the YouTube upload' });
+  assert.deepEqual(updates().at(-1)?.params.thread.waitingForWork, { what: 'the YouTube upload' });
+  assert.deepEqual((h.relay.overlay(h.remote).threads[0] as Sent).waitingForWork, { what: 'the YouTube upload' }, 'the sidebar list keeps it');
+  // A job its CLI runs has its own words.
+  watch.onUpdate({ ...idle, waitState: 'job', working: 'npm run build' });
+  assert.equal(updates().at(-1)?.params.thread.waitingForWork, undefined);
+  watch.onUpdate({ ...idle, waitState: 'job', working: 'Waiting for the YouTube upload' });
+  h.remote.threads[0]!.waitState = 'done';
+  watch.onUpdate({ ...idle, waitState: 'done' });
+  assert.equal(updates().at(-1)?.params.thread.waitingForWork, undefined);
+  assert.equal((h.relay.overlay(h.remote).threads[0] as Sent).waitingForWork, undefined);
 });
 
 test("a watched remote thread's council stage bar reaches the app as it changes, and goes when it ends", async () => {

@@ -209,12 +209,25 @@ export const ACCESS: Record<string, Access> = {
   textThread: 'own',
   discardText: 'own',
   allowTextUploads: 'owner',
+  listRunnerArchives: 'owner',
+  clearRunnerArchive: 'owner',
   // An index segment's part, the runner's live segments and its put (stage
-  // 3, piece B): the owner's until stage 4 lets a runner key put its own
-  // runner's segments.
-  indexUploadUrl: 'owner',
-  liveSegments: 'owner',
-  putSegment: 'owner',
+  // 3, piece B): a runner's own, a runner key's (API 179) only once the owner
+  // allows it, as its text. Never a box's.
+  indexUploadUrl: 'own',
+  liveSegments: 'own',
+  putSegment: 'own',
+  // Whether a runner shares is its own to say: nothing of a thread moved to one that hasn't is shown (archiveGuard.ts).
+  indexReport: 'own',
+  movedIn: 'own',
+  // The archive's search (API 178): every runner's text, so a runner key's
+  // only once the owner lets its agents search (API 182, allowSearch;
+  // archiveSearch.ts searchGate). Never a box's.
+  search: 'own',
+  // A thread's text there, and which other computers have any (API 181): the same.
+  readText: 'own',
+  others: 'own',
+  allowSearch: 'owner',
   // The archive's limits (API 152): the owner's alone to see and set.
   textLimits: 'owner',
   setLimits: 'owner',
@@ -323,6 +336,8 @@ export const ACCESS: Record<string, Access> = {
   remoteBody: 'owner',
   // The pictures pasted into another runner's messages, with their URLs (API 87).
   picturesAtSeqs: 'owner',
+  // One picture another runner's agent shows in its reply, with its URL.
+  replyPicture: 'owner',
   // Another runner's design review stills, clips, sounds and HTML files (API 131).
   reviewImages: 'owner',
   // Asking another runner (relay.ts): a runner key files and reads back its
@@ -368,6 +383,11 @@ export const ACCESS: Record<string, Access> = {
   // Deleting an archived thread on a virtual runner, from the Mac app.
   deleteThread: 'owner',
   boxSaved: 'own',
+  // cloudHost.ts (docs/cloud-runner.md): the owner's cloud runner is the
+  // main Mac's to make and delete. cloudHost:exchange takes a boot token.
+  setUpCloud: 'owner',
+  removeCloud: 'owner',
+  cloud: 'owner',
 };
 
 // A runner name as lists show it, for a runner key's heartbeat: folded to
@@ -501,7 +521,7 @@ export function holdThreadTimes(t: Record<string, any>, ok: (value: unknown) => 
     t.lastActivityAt = new Date(Number.isFinite(ms) && ms >= 0 && ms <= 8.64e15 ? ms : Date.now()).toISOString();
   }
   if (!ok(t.createdAt)) t.createdAt = t.lastActivityAt;
-  for (const f of ['snoozedUntil', 'archivedAt', 'starredAt']) if (t[f] !== undefined && !ok(t[f])) delete t[f];
+  for (const f of ['snoozedUntil', 'archivedAt', 'starredAt', 'turnStartedAt']) if (t[f] !== undefined && !ok(t[f])) delete t[f];
   if (t.woke && !ok(t.woke.at)) delete t.woke;
   else if (t.woke?.since !== undefined && !ok(t.woke.since)) t.woke = { at: t.woke.at };
 }

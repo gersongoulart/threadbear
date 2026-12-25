@@ -158,6 +158,8 @@ export class CallerGate {
     if (method === 'artifacts.data' || method === 'artifacts.watchData') throw new RpcError(ErrorCode.notAllowed, 'Open the page\'s Data view in Threadbear.');
     if (method === 'artifacts.accessRequests' || method === 'artifacts.resolveAccessRequest') throw new RpcError(ErrorCode.notAllowed, 'Page access requests are answered in Threadbear.');
     if (method === 'artifacts.list' || method === 'artifacts.preview' || method === 'artifacts.recordOpen' || method === 'artifacts.forget') throw new RpcError(ErrorCode.notAllowed, 'The Live pages list is kept in Threadbear.');
+    // Looking at the quilt is the user's, and so is the count its squares go by.
+    if (method.startsWith('quilt.')) throw new RpcError(ErrorCode.notAllowed, 'The quilt is the user\'s, in Threadbear.');
     const known = this.authority(threadId);
     // Any agent's move, Full's too: it never starts a turn by itself
     // (Runner.update's carry-on after a limit is Mike's pick from the menu).
@@ -177,6 +179,9 @@ export class CallerGate {
     // startedBy, so it neither nests nor goes in the quiet inbox): a thread
     // asking would pass for him, Full access or not. Agents have create_thread.
     if (method === 'threads.carryOn') throw new RpcError(ErrorCode.notAllowed, "Starting a follow-up in a new thread is the user's to do, from the follow-up's menu on the Done card. To start one yourself, use the create_thread tool.");
+    // "Not it, keep waiting" says a stranger's message isn't what the user
+    // waits for: theirs to judge, Full access or not. An agent snoozes itself.
+    if (method === 'threads.keepWaiting') throw new RpcError(ErrorCode.notAllowed, "Putting a thread back to waiting is the user's to do, from the message that woke it. To go back to sleep yourself, end your turn with snooze.");
     // His pick in a design review is his writing in that thread: it lifts
     // outside content's hold there and reads as his latest word, on this
     // runner or another (runner/reviews.ts, byOwner). Never a thread's,
@@ -207,6 +212,11 @@ export class CallerGate {
     // where the user's rules and notes are copied: only the user's switch
     // in Settings > Runners, Full access or not.
     if (method === 'runners.setMemoryAccess') throw new RpcError(ErrorCode.notAllowed, "Choosing which computers get this Mac's memory is the user's to do: Get this Mac's memory in the app's Settings > Runners.");
+    // A computer's threads sent to Convex for search, its agents let search
+    // everyone else's, or what it sent taken out (archive-access.ts): only the user's own terminal, Full access or not.
+    if (method === 'runners.setArchiveAccess') throw new RpcError(ErrorCode.notAllowed, "Choosing which computers share their threads for search is the user's to do: tb runner archive in a terminal of their own.");
+    if (method === 'runners.setArchiveSearch') throw new RpcError(ErrorCode.notAllowed, "Choosing which computers' agents may search the others' threads is the user's to do: tb runner archive in a terminal of their own.");
+    if (method === 'runners.clearArchive') throw new RpcError(ErrorCode.notAllowed, "Clearing what a computer sent for search is the user's to do: tb runner archive in a terminal of their own.");
     // Approving or dismissing Tier-1 Memory Vault rule proposals is strictly
     // the user's click in the Memory panel, Full access or not.
     if (method === 'memoryVault.approveProposal' || method === 'memoryVault.dismissProposal') {
@@ -226,6 +236,9 @@ export class CallerGate {
     // A login's cloud token, and threads on a virtual runner (a box billed by
     // the hour, holding a year-long token), are the user's own, from the app.
     if (method.startsWith('cloudTokens.')) throw new RpcError(ErrorCode.notAllowed, "A login's cloud token is the user's to set, from the card in the app.");
+    // Nor is a cloud runner, which someone pays for.
+    if (method.startsWith('cloudRunner.')) throw new RpcError(ErrorCode.notAllowed, "Setting up or deleting the cloud runner is the user's to do, from Runs on in the app.");
+    if (method === 'threads.cloudStart' || (method === 'threads.create' && p.cloud !== undefined)) throw new RpcError(ErrorCode.notAllowed, 'Starting a thread on Cloud is the user\'s to do, from Runs on in the app.');
     if (method === 'threads.create' && p.serviceId !== undefined) throw new RpcError(ErrorCode.notAllowed, 'Starting a thread on a virtual runner is the user\'s to do, from Runs on in the app.');
     // A schedule's ceiling, and Run now's presser (schedules.ts, "Ceilings"),
     // are the caller's, never what it says: Full's is none.

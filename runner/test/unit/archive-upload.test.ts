@@ -11,20 +11,25 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { tmpDir } from '../helpers/tmp.ts';
-import { ArchiveIndex, maskedEpoch, type ScanCursor } from '../../src/archive-index.ts';
+import { ArchiveIndex, maskedEpoch, type ScanCursor, type UploadState } from '../../src/archive-index.ts';
 import { Looks, MAX_WAITS } from '../../src/archive-looks.ts';
 import { formatArchiveLimits, parseSize } from '../../src/archive-limits.ts';
 import { DatabaseSync } from 'node:sqlite';
-import { blockText, inflateRaw, packFiles, readHeader } from '../../src/archive-format.ts';
-import { ArchiveSearch, formatArchiveSearch, type IndexedThread } from '../../src/archive-search.ts';
+import { inflateRaw, packFiles, readHeader, toolName } from '../../src/archive-format.ts';
+import { endWorker, startWorker } from '../../src/worker-end.ts';
+import { ArchiveSearch, FolderPrivacy, formatArchiveSearch, type IndexedThread } from '../../src/archive-search.ts';
 import { buildExit, formatBuild, type BuildResult } from '../../src/archive-build.ts';
-import { periodOf, plan } from '../../src/archive-periods.ts';
+import { periodOf, periodSpan, plan } from '../../src/archive-periods.ts';
 import { partsReader, SegmentReader } from '../../src/archive-segment.ts';
-import { ArchiveUploader, IndexStopped, formatArchiveUpload, type AddText, type AddTextAnswer, type ArchiveTextBackend, type BuiltChunk, type DropAnswer, type TextMark, type TextSource, type TextThreadAnswer } from '../../src/archive-upload.ts';
+import { ArchiveUploader, IndexStopped, formatArchiveUpload, type ArchiveTextBackend, type ArchiveUsage, type BuiltChunk, type TextSource, type UploadStatus } from '../../src/archive-upload.ts';
+import { foundIn, reportOf } from '../../src/archive-report.ts';
 import { applySpans, clipSpans, KnownValues, unionSpans } from '../../src/secret-values.ts';
 import { redactSecrets, SCRUB_RULES_VERSION } from '../../src/redaction.ts';
-import { nullLogger } from '../../src/log.ts';
+import { nullLogger, type Logger } from '../../src/log.ts';
 import { failWords } from '../../src/archive-fail-words.ts';
+import type { PutAnswer, SegmentBackend } from '../../src/archive-put.ts';
+import { blocksOf, FakeBackend, textsOf } from '../helpers/archive-text-backend.ts';
+import { convexSegments, type ConvexSegments } from '../helpers/segment-backend.ts';
 
 const T0 = Date.parse('2026-12-01T00:00:00Z');
 const A = '11111111-aaaa-4000-8000-000000000001';
@@ -138,21 +143,6 @@ function scanAll(index: ArchiveIndex, known: KnownValues, maxMs = 60_000): numbe
 }
 const stateOf = (index: ArchiveIndex, id: string) => index.uploadState().find((s) => s.id === id);
 
-// Every block of a stretch's files, as Convex would read them back.
-function blocksOf(files: Uint8Array[]) {
-  return files.flatMap((f) => {
-    const h = readHeader(f);
-    assert.ok('header' in h);
-    return h.blocks.map((b) => ({ seq: b.seq, piece: b.piece, kind: b.kind, tool: b.tool, text: blockText(f.subarray(b.start, b.end)) }));
-  });
-}
-// An event's text in the files, its pieces joined, by seq.
-const textsOf = (files: Uint8Array[]) => {
-  const out = new Map<number, string>();
-  for (const b of blocksOf(files)) out.set(b.seq, (out.get(b.seq) ?? '') + b.text);
-  return out;
-};
-
 // ---- what the index says can go
 
 test('a stretch is settled up to the oldest tool still running; a turn\'s end lets a stuck one go', () => {
@@ -245,177 +235,6 @@ test('what changes after it was in is marked to redo: a tool withheld at last, a
 
 // ---- the uploader, against a backend that behaves as convex/archive.ts
 
-// As convex/archive.ts has it: a page of files a dropText, stretches whole.
-const DROP_ROWS = 200;
-
-type Row = { threadId: string; fromSeq: number; toSeq: number; part: number; storageId: string; sha256: string };
-type Mark = TextMark & { holes?: { from: number; to: number }[] };
-// What a 151 backend answers: no `high`, a drop to nothing deletes the mark, no re-send tickets.
-// A re-send, as archiveFiles.ts isResendOf has it: past what's held, up to `high`.
-const isResend = (m: Mark | undefined, toSeq: number) => Boolean(m && toSeq > m.throughSeq && toSeq <= (m.high ?? -1));
-
-class FakeBackend {
-  files = new Map<string, Uint8Array>();
-  rows: Row[] = [];
-  stored = new Map<string, Mark>();
-  urls: string[] = [];
-  calls: string[] = [];
-  fail?: string;
-  // Threads no longer this runner's (dropText refuses them), and whether the owner allows it at all.
-  notMine = new Set<string>();
-  allowed = true;
-  // An upload the route turns away for good (413), by the bytes.
-  refuseUpload?: (bytes: Uint8Array) => boolean;
-  // Uploads no stretch named, deleted by discard.
-  discarded: string[] = [];
-  // API 152 (high, keep, resend, the limit); false: as 151 answers.
-  v152 = true;
-  // The deployment's text and its limit, as usage says them; `full`: new text refused (at the limit).
-  total = 0;
-  limit = 700;
-  full = false;
-  // Tickets asked as re-sends, and those Convex took as such (by its own mark).
-  resends: string[] = [];
-  // Each stretch stored adds its bytes to the deployment's total.
-  grow = false;
-  // The route turning away every upload's body as over (a 429, finishTextUpload's 'later').
-  routeFull = false;
-  // Sizes said with tickets (152).
-  sizes: (number | undefined)[] = [];
-  private n = 0;
-  rev = 0;
-  async uploadUrl(resend?: { threadId: string; toSeq: number }, bytes?: number): Promise<string> {
-    this.calls.push(resend ? 'uploadUrl resend' : 'uploadUrl');
-    this.sizes.push(bytes);
-    if (!this.allowed) throw Object.assign(new Error('not allowed'), { data: { kind: 'forbidden' } });
-    if (this.fail === 'later') throw Object.assign(new Error('at the cap'), { data: { kind: 'retryLater' } });
-    if (this.fail === 'rateLimited') throw Object.assign(new Error('600 an hour'), { data: { kind: 'rateLimited' } });
-    const m = resend && this.v152 ? this.stored.get(resend.threadId) : undefined;
-    const again = isResend(m, resend?.toSeq ?? -1);
-    if (again) this.resends.push(`${resend!.threadId} ${resend!.toSeq}`);
-    if (this.full && !again) throw Object.assign(new Error('at the limit'), { data: { kind: 'retryLater' } });
-    const url = `https://site.example/archive/upload?ticket=${++this.n}`;
-    this.urls.push(url);
-    return url;
-  }
-  async upload(url: string, bytes: Uint8Array): Promise<string> {
-    this.calls.push('upload');
-    if (this.fail === 'network') throw new Error('fetch failed');
-    if (this.routeFull) throw Object.assign(new Error('upload refused: HTTP 429'), { data: { kind: 'retryLater' } });
-    if (this.refuseUpload?.(bytes)) throw Object.assign(new Error('upload refused: HTTP 413'), { data: { kind: 'tooMany' } });
-    const id = `s${url.split('=')[1]}`;
-    this.files.set(id, bytes);
-    return id;
-  }
-  async addText(a: AddText): Promise<AddTextAnswer> {
-    this.calls.push(`addText ${a.fromSeq}${a.gap ? ' gap' : ''}`);
-    const discard = () => a.files.forEach((f) => this.files.delete(f.storageId));
-    if (!this.allowed) return (discard(), { notAllowed: true });
-    if (this.closedAdd) return (discard(), { closed: true });
-    if (this.notMine.has(a.threadId)) return (discard(), { refused: "not this runner's thread" });
-    const m = this.stored.get(a.threadId);
-    const expected = (m?.throughSeq ?? -1) + 1;
-    const overlaps = this.rows.some((r) => r.threadId === a.threadId && r.toSeq >= a.fromSeq);
-    if ((m && a.fromSeq < expected) || (a.fromSeq > expected && !a.gap) || overlaps) return (discard(), { stale: true, throughSeq: m?.throughSeq ?? -1, ...(m ? { rev: m.rev ?? 0, holes: m.holes ?? [] } : {}) });
-    if (this.full && a.files.length && !(this.v152 && isResend(m, a.toSeq))) return (discard(), { over: true });
-    for (const [part, f] of a.files.entries()) this.rows.push({ threadId: a.threadId, fromSeq: a.fromSeq, toSeq: a.toSeq, part, storageId: f.storageId, sha256: f.sha256 });
-    const holes = a.fromSeq > expected ? [...(m?.holes ?? []), { from: expected, to: a.fromSeq - 1 }] : m?.holes;
-    if (this.grow) this.total += a.files.reduce((n, f) => n + (this.files.get(f.storageId)?.length ?? 0), 0);
-    const high = a.files.length ? Math.max(m?.high ?? -1, a.toSeq) : m?.high;
-    const h = this.v152 && high !== undefined ? { high } : {};
-    // The deployment's revision, one more a stretch (stage 3).
-    const rev = ++this.rev;
-    this.stored.set(a.threadId, { threadId: a.threadId, throughSeq: a.toSeq, rules: a.rules, rev, ...(holes ? { holes } : {}), ...h });
-    return { ok: true, throughSeq: a.toSeq, rev, holes: holes ?? [], ...h, usage: this.usage() };
-  }
-  usage() {
-    return { bytes: 0, files: this.rows.length, total: this.total, ...(this.v152 ? { textTotal: this.total, limit: this.limit } : {}), cap: this.limit, allowance: this.limit };
-  }
-  async dropText(threadId: string, fromSeq: number, keep?: boolean): Promise<DropAnswer> {
-    this.calls.push(`dropText ${fromSeq}`);
-    if (keep) this.kept.push(threadId);
-    if (this.notMine.has(threadId)) return { refused: "not this runner's thread" };
-    const mine = this.rows.filter((r) => r.threadId === threadId && r.toSeq >= fromSeq).sort((x, y) => y.fromSeq - x.fromSeq || y.part - x.part);
-    let low = Infinity;
-    let more = false;
-    let last: number | undefined;
-    let top = -1;
-    const gone = new Set<Row>();
-    for (const r of mine) {
-      if (gone.size >= DROP_ROWS && r.fromSeq !== last) {
-        more = true;
-        break;
-      }
-      top = Math.max(top, r.toSeq);
-      gone.add(r);
-      this.files.delete(r.storageId);
-      low = Math.min(low, r.fromSeq);
-      last = r.fromSeq;
-    }
-    this.rows = this.rows.filter((r) => !gone.has(r));
-    const m = this.stored.get(threadId);
-    if (!m) return { throughSeq: -1, more };
-    const through = Math.max(-1, Math.min(m.throughSeq, low - 1, more ? Infinity : fromSeq - 1));
-    const top2 = Math.max(m.high ?? -1, top);
-    if (through < 0 && !(keep && this.v152 && top2 >= 0)) {
-      this.stored.delete(threadId);
-      return { throughSeq: -1, more };
-    }
-    const high = this.v152 && top2 >= 0 ? { high: top2 } : {};
-    this.stored.set(threadId, { ...m, throughSeq: through, ...high });
-    // The mark's own, as markOut gives them (stage 3).
-    return { throughSeq: through, more, ...high, ...(m.rev !== undefined ? { rev: m.rev, holes: m.holes ?? [] } : {}) };
-  }
-  // Threads dropped with `keep`.
-  kept: string[] = [];
-  marksCalls = 0;
-  async marksPage(): Promise<{ marks: TextMark[]; usage: { bytes: number; files: number; cap: number; allowance: number } }> {
-    this.marksCalls++;
-    return { marks: [...this.stored.values()].map((m) => ({ threadId: m.threadId, throughSeq: m.throughSeq, ...(m.rules !== undefined ? { rules: m.rules } : {}), ...(this.v152 && m.high !== undefined ? { high: m.high } : {}), ...(m.rev !== undefined ? { rev: m.rev } : {}) })), usage: this.usageAlone() };
-  }
-  usageCalls = 0;
-  usageAlone() {
-    return { ...this.usage(), files: 0, allowance: this.allowed ? this.limit : 0 };
-  }
-  // Every thread closed (being cleared): asked about, and never uploaded.
-  closedAll = false;
-  // Closed only to addText (cleared after the question).
-  closedAdd = false;
-  asked: string[] = [];
-  async thread(threadId: string): Promise<TextThreadAnswer> {
-    this.calls.push('thread');
-    this.asked.push(threadId);
-    if (this.closedAll) return { closed: true };
-    if (this.notMine.has(threadId)) return { refused: "not this runner's thread" };
-    const m = this.stored.get(threadId);
-    return { throughSeq: m?.throughSeq ?? -1, ...(m?.rules !== undefined ? { rules: m.rules } : {}), ...(m?.high !== undefined && this.v152 ? { high: m.high } : {}) };
-  }
-  async discard(ids: string[]): Promise<void> {
-    this.calls.push('discard');
-    for (const id of ids) {
-      if (this.rows.some((r) => r.storageId === id)) continue;
-      this.files.delete(id);
-      this.discarded.push(id);
-    }
-  }
-  get api(): ArchiveTextBackend {
-    return {
-      uploadUrl: (r, n) => this.uploadUrl(r, n),
-      upload: (u, b) => this.upload(u, b),
-      addText: (a) => this.addText(a),
-      dropText: (t, f, k) => this.dropText(t, f, k),
-      marks: () => this.marksPage(),
-      thread: (t) => this.thread(t),
-      discard: (ids) => this.discard(ids),
-      ...(this.v152 ? { usage: async () => (this.usageCalls++, this.usageAlone()) } : {}),
-    };
-  }
-  // The text Convex holds of a thread, by seq.
-  texts(threadId: string): Map<number, string> {
-    return textsOf(this.rows.filter((r) => r.threadId === threadId).sort((a, b) => a.fromSeq - b.fromSeq || a.part - b.part).map((r) => this.files.get(r.storageId)!));
-  }
-}
-
 // An index of its own as the uploader's source, as the worker answers.
 function source(index: ArchiveIndex, excluded?: () => string[]): TextSource {
   return {
@@ -423,8 +242,10 @@ function source(index: ArchiveIndex, excluded?: () => string[]): TextSource {
     state: async () => {
       const ex = excluded ? excluded() : index.excludedIds();
       const holdMs = index.holdLeft();
-      return { threads: index.uploadState(), excluded: ex, uncleared: excluded ? ex : index.unclearedIds(), ...(holdMs !== undefined ? { holdMs } : {}) };
+      return { threads: index.uploadState(), excluded: ex, uncleared: excluded ? ex : index.unclearedIds(), ...(holdMs !== undefined ? { holdMs } : {}), named: index.namedLeft() };
     },
+    findNamed: async (after) => index.findNamed(after, 0),
+    takeNamed: async (most, not) => index.takeNamed(most, new Set(not)),
     refusal: async (id, r) => index.noteRefusal(id, r),
     chunk: async (a) => {
       const c = index.chunk(a.threadId, a.from, a.to, { maxChars: a.maxChars, maxBlock: a.maxBlock, maxBytes: a.maxFile, maxEvent: a.maxEvent });
@@ -442,17 +263,18 @@ function source(index: ArchiveIndex, excluded?: () => string[]): TextSource {
 }
 
 type Limits = { chunkChars?: number; maxFile?: number; maxEvent?: number };
-function uploader(o: { index: ArchiveIndex; backend: () => ArchiveTextBackend | 'tooOld' | undefined; on?: () => boolean; clock?: { t: number }; excluded?: () => string[]; limits?: Limits; isPrivate?: (id: string) => boolean; mine?: () => Set<string>; source?: TextSource }) {
+function uploader(o: { index: ArchiveIndex; backend: () => ArchiveTextBackend | 'tooOld' | undefined; on?: () => boolean; clock?: { t: number }; excluded?: () => string[]; limits?: Limits; isPrivate?: (id: string) => boolean; packed?: () => boolean; mine?: () => Set<string>; source?: TextSource; log?: Logger }) {
   const clock = o.clock ?? { t: T0 };
   return new ArchiveUploader({
     on: o.on ?? (() => true),
     backend: o.backend,
     source: o.source ?? source(o.index, o.excluded),
     sha256: (b) => crypto.createHash('sha256').update(b).digest('hex'),
-    log: nullLogger,
+    log: o.log ?? nullLogger,
     now: () => clock.t,
     ...(o.limits ? { limits: o.limits } : {}),
     ...(o.isPrivate ? { isPrivate: o.isPrivate } : {}),
+    ...(o.packed ? { packed: o.packed } : {}),
     ...(o.mine ? { mine: o.mine } : {}),
   });
 }
@@ -514,6 +336,22 @@ test('a failed upload leaves the mark, and after a sleep goes again with a fresh
   clock.t += 20 * 60_000;
   await u.run();
   assert.equal(be.stored.get(A)!.throughSeq, 3);
+  // Its limit raised: at once, not once the pause is over. Still over: paused again.
+  t.add(user('four'));
+  index.catchUp(A);
+  be.fail = 'later';
+  await u.run();
+  clock.t += 60_000;
+  u.limitSet();
+  await u.run();
+  assert.deepEqual([u.status().state, be.stored.get(A)!.throughSeq], ['over', 3]);
+  be.fail = undefined;
+  await u.run();
+  assert.equal(be.stored.get(A)!.throughSeq, 3, 'paused');
+  u.limitSet();
+  await u.run();
+  await until(() => be.stored.get(A)!.throughSeq === 4, 'sent');
+  assert.equal(u.status().state, 'up');
 });
 
 test("a look cut off by the index stopped on purpose (a handover, closing) isn't a failure: no warning, no backoff, the marks read again; the index lost still is", async () => {
@@ -685,7 +523,7 @@ test('a thread being worked on holds its text up to five minutes, unless its tur
   u.close();
 });
 
-test("a thread's file gone: a part-read one's read fails; a whole one with a cut added has it applied to the rows it holds, and one with a cut taken back fails, rather than saying done with it unapplied; neither is clean for a build", () => {
+test("a thread's file gone: a part-read one's read fails; a whole one with a cut added has it applied to the rows it holds, and one with a cut taken back fails, rather than saying done with it unapplied", () => {
   const { threadsDir, index, dbFile } = setup();
   const t = new Thread(threadsDir, A);
   // Seq 3 says zebracut.
@@ -693,15 +531,11 @@ test("a thread's file gone: a part-read one's read fails; a whole one with a cut
   t.add(turnEnd);
   index.catchUp(A, [], 0);
   assert.ok(!index.uploadState().find((x) => x.id === A)!.whole, 'part read');
-  assert.equal(index.cleanForEnd(A, '[]'), false, 'part read: not clean for a build');
   fs.renameSync(t.file, `${t.file}.away`);
   assert.throws(() => index.catchUp(A));
   fs.renameSync(`${t.file}.away`, t.file);
   assert.ok(index.catchUp(A, [], 60_000).done);
-  assert.equal(index.cleanForEnd(A, '[]'), true);
-  assert.equal(index.cleanForEnd(A, '[{"from":3,"to":3}]'), false, 'other cuts');
   fs.renameSync(t.file, `${t.file}.away`);
-  assert.equal(index.cleanForEnd(A, '[]'), false, 'gone');
   assert.ok(index.catchUp(A).done, 'whole, gone, the cuts it was read with: nothing to do');
   const rows = () => {
     const db = new DatabaseSync(dbFile, { readOnly: true });
@@ -721,23 +555,25 @@ test("a thread's file gone: a part-read one's read fails; a whole one with a cut
   assert.ok(index.catchUp(A, [{ from: 3, to: 3 }]).done, 'then nothing to do');
   assert.throws(() => index.catchUp(A, []), 'a cut taken back: not done with it unapplied');
   assert.throws(() => index.catchUp(A, [{ from: 3, to: 4 }]), 'a cut widened: its old range is taken back');
+  assert.equal(rows(), had - 2, 'what it adds is applied at once');
   assert.throws(() => index.catchUp(A, [{ from: 2, to: 3 }]), 'two cuts merged: the same');
+  assert.equal(rows(), had - 3);
   // The file back: read on from where it was, the cut row not made again.
   fs.renameSync(`${t.file}.away`, t.file);
   assert.ok(index.catchUp(A, [{ from: 3, to: 3 }], 60_000).done);
   assert.equal(found(), 0, 'not back');
-  assert.equal(rows(), had - 1);
+  assert.equal(rows(), had - 3);
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
     // There but unreadable: an added cut is applied, and the read fails (tried again later).
     fs.chmodSync(t.file, 0o000);
     try {
       assert.throws(() => index.catchUp(A, [{ from: 3, to: 3 }, { from: 5, to: 5 }]), /EACCES/);
-      assert.equal(rows(), had - 2, 'the added cut applied first');
+      assert.equal(rows(), had - 4, 'the added cut applied first');
       // Tried again, still unreadable: nothing applied twice.
       const x = index as unknown as { removals: number };
       const [redo, removals] = [stateOf(index, A)!.redo, x.removals];
       assert.throws(() => index.catchUp(A, [{ from: 3, to: 3 }, { from: 5, to: 5 }]), /EACCES/);
-      assert.deepEqual([stateOf(index, A)!.redo, x.removals, rows()], [redo, removals, had - 2]);
+      assert.deepEqual([stateOf(index, A)!.redo, x.removals, rows()], [redo, removals, had - 4]);
       fs.chmodSync(t.file, 0o644);
       assert.ok(index.catchUp(A, [{ from: 3, to: 3 }, { from: 5, to: 5 }], 60_000).done, 'readable again: read');
     } finally {
@@ -824,6 +660,72 @@ test('the runner side uploads what its index holds, read back the same: never a 
   }
 });
 
+// The worst this could do (docs/archive-search-plan.md, stage 4): a computer
+// newly allowed to share sends everything it holds at once, so what's
+// private there is kept back from its first word on.
+test('a computer newly allowed to share: a thread in one of its private folders never goes up, nor its id or title', async () => {
+  const home = tmpDir();
+  const threadsDir = path.join(home, 'threads');
+  const kept = path.join(home, 'code', 'secret-plans');
+  fs.mkdirSync(path.join(kept, 'deep'), { recursive: true });
+  const PLAIN = '33333333-cccc-4000-8000-000000000003';
+  const MOVED = '44444444-dddd-4000-8000-000000000004';
+  new Thread(threadsDir, A).add(user('shared words here'), agent('noted'), turnEnd);
+  new Thread(threadsDir, B).add(user('kept back aubergine'), agent('noted aubergine'), turnEnd);
+  new Thread(threadsDir, PLAIN).add(user('more shared words'), agent('noted'), turnEnd);
+  new Thread(threadsDir, MOVED).add(user('kept back marzipan'), agent('noted marzipan'), turnEnd);
+  // Its records as main.ts has them, and its folders' own rule (archive-search.ts FolderPrivacy).
+  const recs = new Map([
+    { ...meta(A), title: 'Shared one', cwd: path.join(home, 'code', 'open') },
+    { ...meta(B), title: 'Aubergine plans', cwd: path.join(kept, 'deep') },
+    { ...meta(PLAIN), title: 'Shared two', cwd: path.join(home, 'code', 'secret-plans-not') },
+    // Started in the private folder, and in an open one now.
+    { ...meta(MOVED), title: 'Marzipan plans', cwd: path.join(home, 'code', 'open'), wasPrivate: true },
+  ].map((r) => [r.id, r]));
+  const privacy = new FolderPrivacy({ folders: () => [kept], mainCheckout: (d) => d });
+  const isPrivate = (id: string) => privacy.thread(recs.get(id) as unknown as Parameters<FolderPrivacy['thread']>[0]);
+  const be = new FakeBackend();
+  be.allowed = false;
+  const segments = await convexSegments();
+  // Every word that leaves: each call's arguments, and each file as it's read back.
+  const out: string[] = [];
+  const told = <T extends object>(o: T): T => new Proxy(o, { get: (t, k) => ((f) => (typeof f !== 'function' ? f : (...a: unknown[]) => (out.push(`${String(k)} ${JSON.stringify(a, (_k, v: unknown) => (v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : v))}`), (f as (...x: unknown[]) => unknown).apply(t, a))))(Reflect.get(t, k) as unknown) });
+  const api = told({ ...be.api, runnerId: 'laptop000001', nums: async (ids: string[]) => ids.map((threadId, i) => ({ threadId, num: i + 1 })), report: async () => ({ at: 1 }), movedIn: async () => {}, segments: told(segments.api) }) as ArchiveTextBackend;
+  const s = new ArchiveSearch({
+    home,
+    log: nullLogger,
+    on: () => true,
+    known: new KnownValues({ env: {}, folders: false }),
+    scrub: (t) => t,
+    threads: () => [...recs.values()].filter((t) => !isPrivate(t.id)),
+    thread: (id) => (recs.has(id) && !isPrivate(id) ? recs.get(id) : undefined),
+    isPrivate,
+    ids: () => [...recs.keys()],
+    text: { backend: () => api, sha256: (x) => crypto.createHash('sha256').update(x).digest('hex') },
+    limits: { tickMs: 3_600_000 },
+  });
+  try {
+    s.start();
+    await until(async () => (await s.search(A, { query: 'shared' }).catch(() => '')).includes('33333333'), 'indexed');
+    await s.uploadNow();
+    assert.equal(s.status()?.upload?.state, 'notAllowed');
+    assert.deepEqual([...be.stored.keys()], [], 'nothing before the owner says so');
+    be.allowed = true;
+    (s as unknown as { uploader: { pausedUntil: number } }).uploader.pausedUntil = 0;
+    await until(async () => (await s.uploadNow(), be.stored.has(A) && be.stored.has(PLAIN)), 'the open ones went up');
+    for (let i = 0; i < 3; i++) await s.uploadNow();
+    const built = await s.build({ upload: true } as Parameters<ArchiveSearch['build']>[0]);
+    assert.match(formatBuild(built), /put/);
+  } finally {
+    await s.close();
+  }
+  const sent = [...out, ...[...be.files.values()].flatMap((f) => [...textsOf([f]).values()])].join('\n');
+  assert.match(sent, /shared words/);
+  assert.ok(sent.includes(A) && sent.includes(PLAIN));
+  for (const word of [B, MOVED, 'ubergine', 'arzipan', 'secret-plans/']) assert.ok(!sent.includes(word), `${word} never leaves`);
+  assert.deepEqual([...be.stored.keys()].sort(), [A, PLAIN].sort());
+});
+
 test("a handover under an upload in flight: the index stopped on purpose, nothing said of it", async () => {
   const home = tmpDir();
   const threadsDir = path.join(home, 'threads');
@@ -898,11 +800,11 @@ test('tb archive build: against a 153 backend nothing is built and status says w
       await s.uploadNow();
       return (be.stored.get(A)?.throughSeq ?? -1) >= 3;
     }, 'uploaded');
-    assert.equal(s.status()?.segments, 'tooOld');
-    assert.match(formatArchiveSearch(s.status()!), /archive index segments: none built: the Convex backend is older than API 154/);
+    assert.deepEqual(s.status()?.index, { none: 'tooOld' });
+    assert.match(formatArchiveSearch(s.status()!), /search index in Convex: none from this computer: the Convex backend is too old for it/);
     await assert.rejects(s.build(), /older than API 154/);
     api = { ...be.api, runnerId: 'laptop000001', nums: async (ids) => (asked.push(ids), ids.map((threadId) => ({ threadId, num: 7 }))) };
-    assert.equal(s.status()?.segments, undefined);
+    assert.deepEqual(s.status()?.index, { none: 'tooOld' }, 'numbers, but no segments yet (API 154 to 168)');
     const keep = path.join(tmpDir(), 'kept');
     const r = await s.build({ keep });
     assert.ok('periods' in r, JSON.stringify(r));
@@ -922,7 +824,7 @@ test('tb archive build: against a 153 backend nothing is built and status says w
   }
 });
 
-test("tb archive build masks with the values the main thread knows and leaves out threads private as it starts and as it ends; one build at a time; a failed one leaves nothing behind", async () => {
+test("tb archive build masks with the values the main thread knows and leaves out threads private as it starts; one build at a time; a failed one leaves nothing behind", async () => {
   const home = tmpDir();
   const threadsDir = path.join(home, 'threads');
   const V1 = 'Vq1mR8pX2qL7wN5tZ9bJ';
@@ -942,9 +844,6 @@ test("tb archive build masks with the values the main thread knows and leaves ou
       return ids.map((threadId) => ({ threadId, num: threadId === A ? 1 : threadId === B ? 2 : 3 }));
     },
   };
-  // Each of a build's two looks for private threads (as it starts, as it ends), counted by the calls for A.
-  let looks = 0;
-  let atEnd: (() => void) | undefined;
   let privateNow = new Set<string>();
   const s = new ArchiveSearch({
     home,
@@ -954,10 +853,7 @@ test("tb archive build masks with the values the main thread knows and leaves ou
     scrub: (t) => t,
     threads: () => [...recs.values()],
     thread: (id) => recs.get(id),
-    isPrivate: (id) => {
-      if (id === A && ++looks % 2 === 0) atEnd?.();
-      return privateNow.has(id);
-    },
+    isPrivate: (id) => privateNow.has(id),
     ids: () => [...recs.keys()],
     text: { backend: () => api, sha256: (x) => crypto.createHash('sha256').update(x).digest('hex') },
     limits: { tickMs: 3_600_000 },
@@ -996,19 +892,14 @@ test("tb archive build masks with the values the main thread knows and leaves ou
     }, 'uploaded');
     // Learned on the main thread a moment ago, not yet sent to the worker: masked all the same.
     known.adopt([V1]);
-    looks = 0;
     let keep = path.join(tmpDir(), 'one');
     assert.deepEqual(maybeA(await words(await s.build({ keep }), keep, 'alpha', V1.toLowerCase(), V2.toLowerCase(), 'bravo'), V2.toLowerCase()), { [V1.toLowerCase()]: [], bravo: [2] });
     await settled(V1);
     keep = path.join(tmpDir(), 'one again');
     assert.deepEqual(await words(await s.build({ keep }), keep, 'alpha', V1.toLowerCase(), V2.toLowerCase(), 'bravo'), { alpha: [1], [V1.toLowerCase()]: [], [V2.toLowerCase()]: [1], bravo: [2] });
-    // Learned after the last slice, and B made private then: that build is thrown away, and the next one has neither.
-    atEnd = () => {
-      atEnd = undefined;
-      known.adopt([V1, V2]);
-      privateNow = new Set([B]);
-    };
-    looks = 0;
+    // Learned, and B made private, on the main thread only: the build's start sends the one and sweeps for the other.
+    known.adopt([V1, V2]);
+    privateNow = new Set([B]);
     keep = path.join(tmpDir(), 'two');
     assert.deepEqual(maybeA(await words(await s.build({ keep }), keep, 'alpha', V2.toLowerCase(), 'bravo')), { [V2.toLowerCase()]: [], bravo: [] });
     await settled(V1, V2);
@@ -1227,10 +1118,10 @@ function patchedWorker(patch: string): URL {
 // `stale`: the runner's record of a thread made private is still returned
 // for a while (main.ts's lists catch up after the folder's look), so only
 // isPrivate says it's private: the fallbacks that check it are what's tested.
-type SideExtra = Partial<ConstructorParameters<typeof ArchiveSearch>[0]> & { stale?: boolean };
+type SideExtra = Partial<ConstructorParameters<typeof ArchiveSearch>[0]> & { stale?: boolean; segments?: SegmentBackend; segmentsOwnerOnly?: true };
 function sideWith(home: string, recs: Map<string, IndexedThread>, be: FakeBackend, privateNow: Set<string>, extra: SideExtra = {}) {
   const known = extra.known ?? new KnownValues({ env: {}, folders: false });
-  const api: ArchiveTextBackend = { ...be.api, runnerId: 'laptop000001', nums: async (ids) => ids.map((threadId) => ({ threadId, num: threadId === A ? 1 : 2 })) };
+  const api: ArchiveTextBackend = { ...be.api, runnerId: 'laptop000001', nums: async (ids) => ids.map((threadId) => ({ threadId, num: threadId === A ? 1 : 2 })), ...(extra.segments ? { segments: extra.segments } : {}), ...(extra.segmentsOwnerOnly ? { segmentsOwnerOnly: true as const } : {}) };
   const s = new ArchiveSearch({
     home,
     log: extra.log ?? nullLogger,
@@ -1245,7 +1136,7 @@ function sideWith(home: string, recs: Map<string, IndexedThread>, be: FakeBacken
     text: { backend: () => api, sha256: (x) => crypto.createHash('sha256').update(x).digest('hex') },
     limits: { tickMs: 3_600_000, ...extra.limits },
     ...(extra.script ? { script: extra.script } : {}),
-    ...(extra.kept ? { kept: extra.kept } : {}),
+    ...(extra.handingOver ? { handingOver: extra.handingOver } : {}),
   });
   type Side = { ready: boolean; valuesKey: string; worker?: unknown; send: (ask: { kind: string }, ms: number) => Promise<unknown>; stop: (why: string) => Promise<void>; call: <T>(ask: unknown, ms: number) => Promise<T> };
   const inner = s as unknown as { index: Side; query: Side; exclude: (id: string) => void; ensure: () => Promise<void>; sendValues: () => void; notify: ArchiveSearch['notify']; flush: () => Promise<void> };
@@ -1365,46 +1256,6 @@ test("each worker's values key is its own: a send while the index worker is down
   }
 });
 
-test("a withhold the main thread has heard of but not yet sent on (FLUSH_MS) is in before a build's last check: that build is thrown away", async () => {
-  const home = tmpDir();
-  const threadsDir = path.join(home, 'threads');
-  const a = new Thread(threadsDir, A);
-  a.add(user('alpha words'), call('p1', 'apply_patch', { patch: 'add moosevalue' }), turnEnd);
-  new Thread(threadsDir, B).add(user('bravo words'), turnEnd);
-  const recs = new Map<string, IndexedThread>([[A, meta(A)], [B, meta(B)]]);
-  const be = new FakeBackend();
-  const { s, inner, known } = sideWith(home, recs, be, new Set());
-  try {
-    s.start();
-    await until(async () => {
-      await s.uploadNow();
-      return (be.stored.get(A)?.throughSeq ?? -1) >= 3 && (be.stored.get(B)?.throughSeq ?? -1) >= 1;
-    }, 'uploaded');
-    // Heard after the last slice, as the end's values settle: the patch was of a secret file.
-    let armed = true;
-    const settled = known.settled.bind(known);
-    let ends = 0;
-    known.settled = async (ms) => {
-      if (inner.index.ready && armed && ++ends === 2) {
-        armed = false;
-        a.add(diff('p1', '/repo/.env', 'SECRET=moosevalue'), result('p1', 'patched'));
-        for (const seq of [4, 5]) inner.notify({ method: 'thread.event', params: { threadId: A, event: { seq, type: seq === 4 ? 'edit.diff' : 'tool.result' } } });
-      }
-      return settled(ms);
-    };
-    const keep = path.join(tmpDir(), 'kept');
-    const r = await s.build({ keep });
-    assert.ok(!armed, 'heard at the end');
-    assert.ok('periods' in r, JSON.stringify(r));
-    const p = r.periods.find((x) => !x.empty)!;
-    const seg = await SegmentReader.open(partsReader(async (part, start, end) => new Uint8Array(fs.readFileSync(path.join(keep, `${p.t0}.${part}`)).subarray(start, end))));
-    assert.deepEqual([...((await seg.lookup('moosevalue'))?.hi ?? [])], [], 'withheld by the end');
-    assert.deepEqual([...((await seg.lookup('bravo'))?.hi ?? [])], [2]);
-  } finally {
-    await s.close();
-  }
-});
-
 // ---- A4 part 2: a build fit to run unattended
 
 test("the workers' young generation is held to a few MiB, and nothing else is: what lives is never cut short", async () => {
@@ -1430,12 +1281,12 @@ test("the workers' young generation is held to a few MiB, and nothing else is: w
 test('tb archive build: each period is its own build, its slices in calls that each answer in time; what changes under one period costs only that period; the total line', async () => {
   const home = tmpDir();
   const threadsDir = path.join(home, 'threads');
-  new Thread(threadsDir, A).add({ ...user('october words'), ts: '2026-10-15T12:00:00Z' }, { ...turnEnd, ts: '2026-10-15T12:01:00Z' });
-  new Thread(threadsDir, B).add(user('december words'), turnEnd);
+  new Thread(threadsDir, A).add(user('december words'), turnEnd);
+  new Thread(threadsDir, B).add({ ...user('october words'), ts: '2026-10-15T12:00:00Z' }, { ...turnEnd, ts: '2026-10-15T12:01:00Z' });
   const recs = new Map<string, IndexedThread>([[A, meta(A)], [B, meta(B)]]);
   const be = new FakeBackend();
   const privateNow = new Set<string>();
-  const { s, inner, known } = sideWith(home, recs, be, privateNow, { limits: { buildAnswerMs: 0, buildSliceMs: 0 } });
+  const { s, inner } = sideWith(home, recs, be, privateNow, { limits: { buildAnswerMs: 0, buildSliceMs: 0 } });
   try {
     s.start();
     await until(async () => {
@@ -1444,13 +1295,17 @@ test('tb archive build: each period is its own build, its slices in calls that e
     }, 'uploaded');
     const kinds: string[] = [];
     const call = inner.index.call.bind(inner.index);
-    inner.index.call = (ask, ms) => (kinds.push((ask as { kind: string }).kind), call(ask, ms));
-    // B made private as the second period ends (each try looks twice): that period is built again, the first kept.
-    const settled = known.settled.bind(known);
-    let looks = 0;
-    known.settled = async (ms) => {
-      if (kinds.includes('buildPlan') && ++looks === 4) privateNow.add(B);
-      return settled(ms);
+    // B made private and taken out after the second period's snapshot: that period is built again, the first kept.
+    inner.index.call = async (ask, ms) => {
+      const kind = (ask as { kind: string }).kind;
+      kinds.push(kind);
+      if (kind === 'buildRun' && kinds.filter((k) => k === 'buildRun').length === 2) {
+        privateNow.add(B);
+        await (s as unknown as { sweepForBuild: () => Promise<void> }).sweepForBuild();
+        // Taken out of the index (its rows gone) before the run goes on: a removal under it.
+        await until(async () => (await call<{ excluded: string[] }>({ kind: 'uploadState' }, 10_000)).excluded.includes(B), 'B out');
+      }
+      return call(ask, ms);
     };
     const keep = path.join(tmpDir(), 'kept');
     const r = await s.build({ keep });
@@ -1458,7 +1313,7 @@ test('tb archive build: each period is its own build, its slices in calls that e
     const count = (k: string) => kinds.filter((x) => x === k).length;
     assert.equal(count('buildPlan'), 1);
     assert.equal(count('buildStart'), 3, 'one a period, and the second again');
-    assert.equal(count('buildEnd'), 3);
+    assert.equal(count('buildEnd'), 2, 'the second stopped at a slice, before its end');
     assert.ok(count('buildMore') >= 3, `${count('buildMore')} calls that went on`);
     assert.deepEqual(
       r.periods.map((p) => [Boolean(p.empty), p.threads]),
@@ -1584,39 +1439,7 @@ async function wordIn(keep: string, r: BuildResult, word: string): Promise<numbe
   return [...((await seg.lookup(word))?.hi ?? [])];
 }
 
-test("(d) a withhold for a thread whose reads are failing is pending at the build's end: it's left out, never built from the rows the read never changed", async () => {
-  const c = await twoUploaded();
-  try {
-    c.mark('throw');
-    c.withholdA();
-    await until(() => (c.s.status()?.failed ?? 0) >= 1, 'A failed');
-    const r = await c.s.build({ keep: c.keep });
-    assert.deepEqual(await wordIn(c.keep, r, 'moosevalue'), []);
-    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
-  } finally {
-    await c.s.close();
-  }
-});
-
-test('(d) a withhold written while the index worker was down, its thread in the backfill after the restart: left out', async () => {
-  const c = await twoUploaded();
-  try {
-    c.mark('stall');
-    await c.inner.index.stop('a test');
-    c.withholdA({ notify: false });
-    await until(async () => {
-      await c.inner.ensure();
-      return c.inner.index.ready;
-    }, 'started again');
-    const r = await c.s.build({ keep: c.keep });
-    assert.deepEqual(await wordIn(c.keep, r, 'moosevalue'), []);
-    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
-  } finally {
-    await c.s.close();
-  }
-});
-
-test('(d) a period whose end aborts three times is given up, and the others still build', async () => {
+test('a period whose end aborts three times is given up, and the others still build', async () => {
   const home = tmpDir();
   const threadsDir = path.join(home, 'threads');
   new Thread(threadsDir, A).add(user('alpha words'), turnEnd);
@@ -1630,30 +1453,21 @@ test('(d) a period whose end aborts three times is given up, and the others stil
       await s.uploadNow();
       return (be.stored.get(A)?.throughSeq ?? -1) >= 2 && (be.stored.get(B)?.throughSeq ?? -1) >= 2;
     }, 'uploaded');
-    // A value learned at every end of December's period: each try changed under it.
+    // A value learned just before every end of December's period: each try changed under it.
     let period = 0;
-    let last = '';
+    let learned = 0;
     const callWorker = inner.index.call.bind(inner.index);
-    inner.index.call = (ask, ms) => {
+    inner.index.call = async (ask, ms) => {
       const x = ask as { kind: string; t0?: number };
       if (x.kind === 'buildStart') period = x.t0!;
-      last = x.kind;
+      if (x.kind === 'buildEnd' && period > T0 - 31 * 86_400_000) await learnNow({ known, inner }, `Lq${++learned}x7wP2mK9vR4tN8zB${learned}`);
       return callWorker(ask, ms);
-    };
-    const settled = known.settled.bind(known);
-    let learned = 0;
-    known.settled = async (ms) => {
-      if (period > T0 - 31 * 86_400_000 && last === 'buildSettle') {
-        known.add(`Lq${++learned}x7wP2mK9vR4tN8zB${learned}`);
-        last = 'learned';
-      }
-      return settled(ms);
     };
     const r = await s.build();
     assert.ok('periods' in r, JSON.stringify(r));
     assert.deepEqual(r.periods.map((p) => new Date(p.t0).toISOString().slice(0, 7)), ['2026-10']);
     assert.equal(r.gaveUp?.length, 1);
-    assert.match(formatBuild(r), /not built, the secret values, the private threads or what Convex holds changed during the build \(changed under it three times, or tried eight/);
+    assert.match(formatBuild(r), /not built, the secret values, the private threads or what Convex holds changed during the build \(changed under it three times; the next build tries again\)/);
     assert.equal(r.total!.retried, 2);
     assert.equal(learned, 3);
     assert.equal(buildExit(r), 0, 'October was built');
@@ -1695,11 +1509,14 @@ function poke(home: string, sql: string, ...args: (string | number)[]): void {
   }
 }
 
-// A was left out of the period's build and the period built: B's text in its segment, none of A's.
-async function leftOutA(c: Awaited<ReturnType<typeof twoUploaded>>, r: BuildResult): Promise<void> {
-  assert.ok('periods' in r && !r.gaveUp && r.total!.retried >= 1, JSON.stringify(r));
-  assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], "none of A's");
-  assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2], "B's");
+// A held (its folder's secrets unread): what the main thread's flush leaves it as.
+async function holdA(c: Awaited<ReturnType<typeof twoUploaded>>): Promise<void> {
+  const folderRead = c.known.folderRead.bind(c.known);
+  c.known.folderRead = (cwd) => (cwd === '/tmp/held' ? false : folderRead(cwd));
+  c.recs.set(A, { ...meta(A), cwd: '/tmp/held' });
+  heardA(c);
+  await c.inner.flush();
+  assert.ok((c.inner as unknown as { held: Set<string> }).held.has(A), 'held');
 }
 
 // Heard (a thread.event said), with nothing new in the file: only the main thread knows.
@@ -1707,275 +1524,54 @@ function heardA(c: Awaited<ReturnType<typeof twoUploaded>>): void {
   c.inner.notify({ method: 'thread.event', params: { threadId: A, event: { seq: 3, type: 'assistant.text' } } });
 }
 
-// ---- the end checks, it doesn't read (the rule's (d)): each clause of the clean test, a thread
-// left out by it alone, and the period built without it.
-
-test('(d) unsure, dirty: heard after the end\'s flush, not yet posted', async () => {
-  const c = await twoUploaded();
-  try {
-    c.before.set('buildSettle', () => heardA(c));
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-  } finally {
-    await c.s.close();
-  }
-});
-
-test("(d) unsure, held: its folder unread when the end's flush took it", async () => {
-  const c = await twoUploaded();
-  try {
-    const folderRead = c.known.folderRead.bind(c.known);
-    c.before.set('buildSettle', async () => {
-      c.known.folderRead = (cwd) => (cwd === '/tmp/held' ? false : folderRead(cwd));
-      c.recs.set(A, { ...meta(A), cwd: '/tmp/held' });
-      heardA(c);
-      await c.inner.flush();
-      assert.ok((c.inner as unknown as { held: Set<string> }).held.has(A), 'held');
-    });
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-  } finally {
-    await c.s.close();
-  }
-});
-
-test('(d) unsure, taken: a flush under way has it and hasn\'t posted it as the end goes', async () => {
-  const c = await twoUploaded();
-  try {
-    let gate = false;
-    const settled = c.known.settled.bind(c.known);
-    c.known.settled = async (ms) => {
-      if (gate) {
-        // The flush's wait on the folders, till the end's gone.
-        gate = false;
-        await until(() => c.kinds.includes('buildEnd'), 'the end sent');
-      }
-      return settled(ms);
-    };
-    c.before.set('buildSettle', () => {
-      heardA(c);
-      gate = true;
-      void c.inner.flush();
-      assert.ok((c.inner as unknown as { taken: Set<string> }).taken.has(A), 'taken');
-    });
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-  } finally {
-    await c.s.close();
-  }
-});
-
-for (const how of ['made private in the sweep after its own check', 'moved away, its drop not sent yet'] as const) {
-  test(`(d) unlisted: ${how}`, async () => {
-    const c = await twoUploaded();
-    try {
-      let armed = false;
-      c.before.set('buildSettle', () => (armed = true));
-      c.privateNow.has = (id) => {
-        // The end's sweep, at B, after A's check said it wasn't private: A goes now, no exclude or drop sent.
-        if (armed && id === B) {
-          armed = false;
-          c.recs.delete(A);
-        }
-        return false;
-      };
-      if (how === 'made private in the sweep after its own check') {
-        // Its folder private: all() leaves it out; the next sweep excludes it.
-        const has = c.privateNow.has;
-        c.privateNow.has = (id) => has(id) || (id === A && !c.recs.has(A));
-      }
-      await leftOutA(c, await c.s.build({ keep: c.keep }));
-    } finally {
-      await c.s.close();
-    }
-  });
+// A value the main thread learned, sent to the worker now, and the worker past it.
+async function learnNow(c: { known: { add: (v: string) => void }; inner: unknown }, v: string): Promise<void> {
+  c.known.add(v);
+  (c.inner as { sendValuesNow: () => void }).sendValuesNow();
+  await (c.inner as { index: { call: <T>(ask: unknown, ms: number) => Promise<T> } }).index.call({ kind: 'status' }, 10_000);
 }
 
-test('(d) in a queue, live: still being read when the wait to end ran out (answered {settled: false}, and the end goes on)', async () => {
-  const c = await twoUploaded({ limits: { buildSettleMs: 300 } });
-  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
-  const answers: unknown[] = [];
-  const callWorker = c.inner.index.call.bind(c.inner.index);
-  c.inner.index.call = <T,>(ask: unknown, ms: number): Promise<T> => {
-    const p = callWorker<T>(ask, ms);
-    return (ask as { kind: string }).kind === 'buildSettle' ? p.then((v) => (answers.push(v), v)) : p;
-  };
+// ---- S5: the text-bounded snapshot (archive-build.ts, the invariant). Nothing pending is
+// waited for or left out at the end: a build takes, of each thread, what Convex holds of it,
+// and its end finishes if nothing was taken away and no value changed under it (guard 3).
+
+test('S5: a held thread (its folder\'s secrets unread) is left out at the snapshot; the period built on the first try', async () => {
+  const c = await twoUploaded();
   try {
-    c.before.set('buildSettle', () => {
-      c.mark('stall');
-      side.post({ kind: 'update', threads: [{ id: A, cuts: [] }] });
-    });
-    // Let go at the retry (a live thread that never gets on would hold up its slices).
-    c.before.set('buildEnd', () => c.before.set('buildStart', () => c.unmark('stall')));
+    await holdA(c);
     const r = await c.s.build({ keep: c.keep });
-    await leftOutA(c, r);
-    assert.deepEqual(answers[0], { settled: false });
-    assert.ok(c.kinds.filter((k) => k === 'buildEnd').length >= 2, 'the end went on, then the try again');
-  } finally {
-    c.unmark('stall');
-    await c.s.close();
-  }
-});
-
-test('(d) in a queue, failed: its read threw since the snapshot', async () => {
-  const c = await twoUploaded();
-  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
-  try {
-    c.before.set('buildSettle', () => {
-      c.mark('throw-once');
-      side.post({ kind: 'update', threads: [{ id: A, cuts: [] }] });
-    });
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
+    assert.ok('periods' in r && !r.gaveUp && r.total!.retried === 0, JSON.stringify(r));
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], "none of A's");
+    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2], "B's");
   } finally {
     await c.s.close();
   }
 });
 
-test('(d) in a queue, the backfill: and the wait to end doesn\'t wait for it', async () => {
-  const c = await twoUploaded();
-  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
-  try {
-    let t0 = 0;
-    c.before.set('buildSettle', () => {
-      c.mark('stall');
-      // Reconcile's list, with cuts for A the index hasn't read it with: in the backfill, and stuck there.
-      side.post({ kind: 'threads', threads: [{ id: A, cuts: [{ from: 2, to: 2 }] }, { id: B, cuts: [] }] });
-      t0 = Date.now();
-    });
-    const r = await c.s.build({ keep: c.keep });
-    assert.ok(Date.now() - t0 < 5000, `${Date.now() - t0} ms: not the 10 s wait`);
-    await leftOutA(c, r);
-  } finally {
-    c.unmark('stall');
-    await c.s.close();
-  }
-});
-
-test('(d) in a queue, urgent: read_thread asking for it as the wait to end ran out', async () => {
-  const c = await twoUploaded({ limits: { buildSettleMs: 300 } });
-  let asked: Promise<unknown> | undefined;
-  try {
-    c.before.set('buildSettle', () => {
-      c.mark('stall');
-      asked = c.inner.index.call({ kind: 'catchUp', threadId: A, cuts: [], maxMs: 2000 }, 10_000);
-    });
-    c.before.set('buildEnd', () => c.before.set('buildStart', () => c.unmark('stall')));
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-  } finally {
-    c.unmark('stall');
-    await asked;
-    await c.s.close();
-  }
-});
-
-for (const how of ['a withheldSeqs cut', 'a rewind', 'read_thread having read it with newer cuts than the list (the reverse)'] as const) {
-  test(`(d) read with other cuts than the list: ${how}, made after the end's flush`, async () => {
-    const c = await twoUploaded();
-    try {
-      c.before.set('buildSettle', async () => {
-        if (how === 'a withheldSeqs cut') c.recs.set(A, { ...meta(A), withheldSeqs: [2] });
-        else if (how === 'a rewind') c.recs.set(A, { ...meta(A), rewinds: [{ from: 2, to: 3 }] });
-        // Read with cuts the runner's list doesn't have (as an urgent read with newer ones would leave it).
-        else await c.inner.index.call({ kind: 'catchUp', threadId: A, cuts: [{ from: 2, to: 2 }], maxMs: 3000 }, 10_000);
-      });
-      await leftOutA(c, await c.s.build({ keep: c.keep }));
-    } finally {
-      await c.s.close();
-    }
-  });
-}
-
-test('(d) part read', async () => {
+test('S5: a period whose every thread is held writes no segment, says it is empty, and stays dirty', async () => {
   const c = await twoUploaded();
   try {
-    c.before.set('buildSettle', () => poke(c.home, 'UPDATE threads SET size = -1 WHERE id = ?', A));
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-  } finally {
-    await c.s.close();
-  }
-});
-
-for (const col of ['redo', 'again'] as const) {
-  test(`(d) owing Convex a ${col}, set during the build`, async () => {
-    const c = await twoUploaded();
-    try {
-      c.before.set('buildSettle', () => poke(c.home, `UPDATE threads SET ${col} = 1 WHERE id = ?`, A));
-      await leftOutA(c, await c.s.build({ keep: c.keep }));
-    } finally {
-      await c.s.close();
-    }
-  });
-}
-
-for (const how of ['gone', 'a retract written, not heard (edit.diff of a secret file)', 'a "Moved from" note written, not heard', 'longer, its mtime as read', 'replaced (a new inode), its size and mtime as read', 'touched (a new mtime)'] as const) {
-  test(`(d) its file not as read: ${how}`, async () => {
-    const c = await twoUploaded();
-    try {
-      c.before.set('buildSettle', () => {
-        const was = fs.statSync(c.a.file);
-        if (how === 'gone') fs.renameSync(c.a.file, `${c.a.file}.away`);
-        else if (how === 'a retract written, not heard (edit.diff of a secret file)') c.withholdA({ notify: false });
-        else if (how === 'a "Moved from" note written, not heard') c.a.add({ type: 'system.note', text: 'Moved from Laptop to Mini, in /x.' });
-        else if (how === 'longer, its mtime as read') {
-          c.a.add(agent('more alpha'));
-          poke(c.home, 'UPDATE threads SET mtime = ? WHERE id = ?', fs.statSync(c.a.file).mtimeMs, A);
-        } else if (how === 'replaced (a new inode), its size and mtime as read') {
-          replaceFile(c.a.file, fs.readFileSync(c.a.file));
-          assert.equal(fs.statSync(c.a.file).size, was.size);
-          poke(c.home, 'UPDATE threads SET mtime = ? WHERE id = ?', fs.statSync(c.a.file).mtimeMs, A);
-        } else fs.utimesSync(c.a.file, new Date(), new Date(Date.now() + 5000));
-      });
-      await leftOutA(c, await c.s.build({ keep: c.keep }));
-    } finally {
-      if (fs.existsSync(`${c.a.file}.away`)) fs.renameSync(`${c.a.file}.away`, c.a.file);
-      await c.s.close();
-    }
-  });
-}
-
-test("(d) a withhold heard after the end's flush (unsure and its file grown) isn't built; nor is a \"Moved from\" note", async () => {
-  for (const what of ['withhold', 'note'] as const) {
-    const c = await twoUploaded();
-    try {
-      c.before.set('buildSettle', () => {
-        if (what === 'withhold') c.withholdA();
-        else {
-          const seq = c.a.add({ type: 'system.note', text: 'Moved from Laptop to Mini, in /x.' });
-          c.inner.notify({ method: 'thread.event', params: { threadId: A, event: { seq, type: 'system.note' } } });
-        }
-      });
-      await leftOutA(c, await c.s.build({ keep: c.keep }));
-    } finally {
-      await c.s.close();
-    }
-  }
-});
-
-test("(d) a cut on a thread reconcile held, released into dirty after the end's flush: left out", async () => {
-  const c = await twoUploaded();
-  try {
-    type Inner = { reconcile: () => Promise<void>; held: Set<string>; mark: (id: string) => void };
-    const x = c.inner as unknown as Inner;
+    await idle(c);
     const folderRead = c.known.folderRead.bind(c.known);
-    let unread = false;
-    c.known.folderRead = (cwd) => (unread && cwd === '/tmp/repo-a' ? false : folderRead(cwd));
-    c.before.set('buildRun', async () => {
-      // The patch's call held back while A's folder can't be read, and the 10 minutes' reconcile then.
-      unread = true;
-      c.recs.set(A, { ...meta(A), cwd: '/tmp/repo-a', withheldSeqs: [2] });
-      await x.reconcile();
-      assert.ok(x.held.has(A), 'held');
-      unread = false;
-    });
-    c.before.set('buildSettle', () => {
-      // The minute's tick, after the end's flush: held ones back to dirty.
-      for (const id of x.held) x.mark(id);
-      x.held.clear();
-    });
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
+    c.known.folderRead = (cwd) => (cwd === '/tmp/held' ? false : folderRead(cwd));
+    for (const id of [A, B]) {
+      c.recs.set(id, { ...meta(id), cwd: '/tmp/held' });
+      c.inner.notify({ method: 'thread.event', params: { threadId: id, event: { seq: 2, type: 'assistant.text' } } });
+    }
+    await c.inner.flush();
+    const r = await c.s.build({ keep: c.keep });
+    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
+    const p = r.periods.find((x) => x.t0 <= T0 && (x.t1 === null || T0 < x.t1));
+    assert.ok(p?.empty, JSON.stringify(r));
+    assert.ok(!fs.existsSync(path.join(c.keep, `${p.t0}.0`)), 'no segment');
+    const dirty = await c.inner.index.call<{ t0: number }[]>({ kind: 'buildPlan' }, 10_000);
+    assert.ok(dirty.some((x) => x.t0 === p.t0), 'still to build');
   } finally {
     await c.s.close();
   }
 });
 
-test("(d) a thread written to all through the build is left out, the period built; once quiet a later build has it", async () => {
+test('S5: a thread written to all through the build is built on the first try, to what Convex holds of it as the snapshot is taken', async () => {
   const c = await twoUploaded({ limits: { buildAnswerMs: 0, buildSliceMs: 0 } });
   const stream = () => {
     const seq = c.a.add(agent('more streamed words'));
@@ -1984,128 +1580,43 @@ test("(d) a thread written to all through the build is left out, the period buil
   const busy = setInterval(stream, 3);
   try {
     const r = await c.s.build({ keep: c.keep });
-    assert.ok('periods' in r && !r.gaveUp, JSON.stringify(r));
-    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), []);
+    assert.ok('periods' in r && !r.gaveUp && r.total!.retried === 0, JSON.stringify(r));
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
+    assert.deepEqual(await wordIn(c.keep, r, 'streamed'), [], 'past what Convex held');
     assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
-    clearInterval(busy);
-    // Quiet, read and uploaded: the next build has it.
-    await until(async () => {
-      await c.inner.flush();
-      await c.s.uploadNow();
-      return (await c.inner.index.call<{ pending: number }>({ kind: 'status' }, 10_000)).pending === 0;
-    }, 'caught up');
-    const keep2 = path.join(tmpDir(), 'kept2');
-    const r2 = await c.s.build({ keep: keep2 });
-    assert.deepEqual(await wordIn(keep2, r2, 'alpha'), [1]);
   } finally {
     clearInterval(busy);
     await c.s.close();
   }
 });
 
-test('(d) a try that leaves out threads not left out before is run again without counting, up to eight; then given up', async () => {
-  const home = tmpDir();
-  const threadsDir = path.join(home, 'threads');
-  const ids = Array.from({ length: 10 }, (_, i) => `${String(i).padStart(8, '0')}-cccc-4000-8000-00000000000${i}`.slice(0, 36));
-  const recs = new Map<string, IndexedThread>();
-  for (const id of ids) {
-    new Thread(threadsDir, id).add(user(`words of ${id.slice(0, 8)}`), turnEnd);
-    recs.set(id, meta(id));
-  }
-  const be = new FakeBackend();
-  const { s, inner } = sideWith(home, recs, be, new Set());
-  const api = (s as unknown as { deps: { text: { backend: () => ArchiveTextBackend } } }).deps.text.backend();
-  api.nums = async (asked) => asked.map((threadId) => ({ threadId, num: ids.indexOf(threadId) + 1 }));
-  try {
-    s.start();
-    await until(async () => {
-      await s.uploadNow();
-      return ids.every((id) => (be.stored.get(id)?.throughSeq ?? -1) >= 2);
-    }, 'uploaded');
-    // At each end, one more of them heard of and not yet posted.
-    let next = 0;
-    const callWorker = inner.index.call.bind(inner.index);
-    inner.index.call = (ask, ms) => {
-      if ((ask as { kind: string }).kind === 'buildSettle') inner.notify({ method: 'thread.event', params: { threadId: ids[next++]!, event: { seq: 2, type: 'assistant.text' } } });
-      return callWorker(ask, ms);
-    };
-    const r = await s.build();
-    assert.ok('periods' in r, JSON.stringify(r));
-    assert.equal(r.gaveUp?.length, 1, JSON.stringify(r));
-    assert.equal(next, 8);
-    assert.equal(r.total!.retried, 7);
-  } finally {
-    await s.close();
-  }
-});
-
-test('(d) the wait to end: answered as soon as its live threads are read, which the period then has', async () => {
+test('S5: a withhold not yet read (its read failing): the build takes what Convex holds of it, as Convex holds it (rows from a redo: archive-build.test.ts)', async () => {
   const c = await twoUploaded();
-  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
   try {
-    let t0 = 0;
-    c.before.set('buildSettle', () => {
-      // More of A, its update posted, its read held a moment.
-      c.mark('stall');
-      c.a.add(agent('more alpha'));
-      side.post({ kind: 'update', threads: [{ id: A, cuts: [] }] });
-      t0 = Date.now();
-      void until(() => c.kinds.includes('buildSettle'), 'asked').then(() => c.unmark('stall'));
-    });
+    c.mark('throw');
+    c.withholdA();
+    await until(() => (c.s.status()?.failed ?? 0) >= 1, 'A failed');
     const r = await c.s.build({ keep: c.keep });
-    assert.ok(Date.now() - t0 < 5000, `${Date.now() - t0} ms`);
-    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
-    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1], 'read, so built');
+    // Convex holds the patch (seq 2) as it went up: findable until the drop reaches it, then hidden by the show step.
+    assert.deepEqual(await wordIn(c.keep, r, 'moosevalue'), [1]);
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
   } finally {
-    c.unmark('stall');
-    await c.s.close();
-  }
-});
-
-test('(d) the wait to end: a buildCancel answers it, and the period is tried again', async () => {
-  const c = await twoUploaded();
-  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
-  try {
-    let t0 = 0;
-    c.before.set('buildSettle', () => {
-      c.mark('stall');
-      side.post({ kind: 'update', threads: [{ id: A, cuts: [] }] });
-      t0 = Date.now();
-      // Cancelled while it waits, then A's read lets go.
-      void until(() => c.kinds.includes('buildSettle'), 'asked')
-        .then(() => c.inner.index.call({ kind: 'buildCancel' }, 10_000))
-        .then(() => c.unmark('stall'));
-    });
-    const r = await c.s.build({ keep: c.keep });
-    assert.ok(Date.now() - t0 < 5000, `${Date.now() - t0} ms: not the 10 s wait`);
-    assert.ok('periods' in r && r.total!.retried >= 1, JSON.stringify(r));
-  } finally {
-    c.unmark('stall');
+    c.unmark('throw');
     await c.s.close();
   }
 });
 
 for (const what of ['an exclude', 'a drop', 'a value learned', "Convex saying it holds less of a thread"] as const) {
-  test(`(d) ${what} arriving between the wait to end and the end aborts the period, which is built again without it`, async () => {
+  test(`S5: ${what} arriving just before the end aborts the period, which is built again without it`, async () => {
     const c = await twoUploaded();
     const side = c.inner.index as unknown as { post: (ask: unknown) => void };
     try {
-      c.before.set('buildSettle', () => {
+      c.before.set('buildEnd', async () => {
         if (what === 'an exclude') side.post({ kind: 'exclude', threadId: A });
         else if (what === 'a drop') side.post({ kind: 'drop', threadId: A });
         else if (what === "Convex saying it holds less of a thread") side.post({ kind: 'confirm', marks: [{ id: A, through: 1, rev: 99, holes: [] }] });
+        else await learnNow(c, 'Lq7x7wP2mK9vR4tN8zB1');
       });
-      if (what === 'a value learned') {
-        const settled = c.known.settled.bind(c.known);
-        let armed = true;
-        c.known.settled = async (ms) => {
-          if (armed && c.kinds.includes('buildSettle')) {
-            armed = false;
-            c.known.add('Lq7x7wP2mK9vR4tN8zB1');
-          }
-          return settled(ms);
-        };
-      }
       const r = await c.s.build({ keep: c.keep });
       assert.ok('periods' in r && r.total!.retried === 1, JSON.stringify(r));
       assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
@@ -2116,74 +1627,94 @@ for (const what of ['an exclude', 'a drop', 'a value learned', "Convex saying it
   });
 }
 
+test('S5: what only adds, arriving just before the end (an event read, a mark raised, a thread held), finishes the build', async () => {
+  const c = await twoUploaded();
+  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
+  let seq = 0;
+  try {
+    c.before.set('buildEnd', async () => {
+      // An event read: sent on and caught up by the worker before the end.
+      seq = c.a.add(agent('more alpha'));
+      c.inner.notify({ method: 'thread.event', params: { threadId: A, event: { seq, type: 'assistant.text' } } });
+      await c.inner.flush();
+      await until(async () => (await c.inner.index.call<{ threads: UploadState[] }>({ kind: 'uploadState' }, 10_000)).threads.find((t) => t.id === A)?.seq === seq, 'read by the worker');
+      // A mark raised: Convex holding more of A, with a newer rev.
+      side.post({ kind: 'confirm', marks: [{ id: A, through: seq, rev: 99, holes: [] }] });
+      await holdA(c);
+      await idle(c);
+    });
+    const r = await c.s.build({ keep: c.keep });
+    assert.ok(seq > 0, 'the end was reached');
+    assert.ok('periods' in r && !r.gaveUp && r.total!.retried === 0, JSON.stringify(r));
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
+  } finally {
+    await c.s.close();
+  }
+});
+
 for (const how of ['aborts', 'finishes'] as const) {
-  test(`(d) a build's end that ${how} changes nothing in the index`, async () => {
+  test(`S5: a build's end that ${how} changes nothing in the index`, async () => {
     const c = await twoUploaded();
+    const side = c.inner.index as unknown as { post: (ask: unknown) => void };
     try {
       let at = '';
-      c.before.set('buildEnd', () => {
+      c.before.set('buildEnd', async () => {
+        // Convex holding less of A: a removal, applied before the end's check.
+        if (how === 'aborts') {
+          side.post({ kind: 'confirm', marks: [{ id: A, through: 1, rev: 99, holes: [] }] });
+          await c.inner.index.call({ kind: 'status' }, 10_000);
+        }
         at = indexState(c.home);
       });
-      if (how === 'aborts') c.before.set('buildSettle', () => c.withholdA({ notify: false }));
       const callWorker = c.inner.index.call.bind(c.inner.index);
       let after = '';
+      let ended: unknown;
       c.inner.index.call = <T,>(ask: unknown, ms: number): Promise<T> => {
         const p = callWorker<T>(ask, ms);
-        return (ask as { kind: string }).kind === 'buildEnd' && !after ? p.then((v) => ((after = indexState(c.home)), v)) : p;
+        return (ask as { kind: string }).kind === 'buildEnd' && !after ? p.then((v) => ((after = indexState(c.home)), (ended = v), v)) : p;
       };
       await c.s.build({ keep: c.keep });
       assert.ok(at && after);
       assert.equal(after, at);
+      assert.equal('aborted' in (ended as object), how === 'aborts', JSON.stringify(ended));
     } finally {
       await c.s.close();
     }
   });
 }
 
-test("(d) the end reads nothing: an event with a value no one knows yet, written after the end's flush, isn't in the local index", async () => {
+test("S5: the end reads nothing: an event with a value no one knows yet, written just before it, isn't in the local index or the segment", async () => {
   const c = await twoUploaded();
   const V = 'Vq8mK3wR7xP2tN9zL5bH';
   try {
-    c.before.set('buildSettle', () => c.a.add(user(`the token is ${V}`)));
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
+    c.before.set('buildEnd', () => c.a.add(user(`the token is ${V}`)));
+    const r = await c.s.build({ keep: c.keep });
+    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
+    assert.deepEqual(await wordIn(c.keep, r, V.toLowerCase()), []);
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
   } finally {
     await c.s.close();
   }
   assert.ok(!localTexts(c.home).some((t) => t.includes(V)));
 });
 
-test("(d) a flush that throws at the build's end puts back what it took and fails that try, which is run again", async () => {
-  const c = await twoUploaded();
+test("S5, S7: a period too big for one put is cut smaller, each piece tried once; an hour that doesn't fit is given up and said so, and buildExit fails when nothing else was built", async () => {
+  const c = await twoUploaded({ limits: { buildMaxSegment: 1 } });
   try {
-    let armed = true;
-    c.before.set('buildRun', () => {
-      armed = false;
-      c.withholdA();
-      const get = c.recs.get.bind(c.recs);
-      c.recs.get = (id) => {
-        c.recs.get = get;
-        throw new Error(`no record for ${id.slice(0, 4)}`);
-      };
-    });
-    // What it took, put back: A's update goes to the worker after all.
-    const posted: string[] = [];
-    const side = c.inner.index as unknown as { post: (ask: { kind: string; threads?: { id: string }[] }) => void };
-    const post = side.post.bind(side);
-    side.post = (ask) => {
-      if (!armed && ask.kind === 'update') posted.push(...(ask.threads ?? []).map((t) => t.id));
-      post(ask);
-    };
     const r = await c.s.build({ keep: c.keep });
-    assert.ok('total' in r && r.total!.retried >= 1, JSON.stringify(r));
-    assert.ok(posted.includes(A), 'sent after the throw');
-    assert.deepEqual(await wordIn(c.keep, r, 'moosevalue'), []);
-    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
+    // No segment is under a byte: cut down to the hours with words.
+    assert.ok('periods' in r && r.gaveUp?.length && r.gaveUp.every((g) => g.tooBig && g.t1! - g.t0 === 3_600_000), JSON.stringify(r));
+    assert.ok(r.periods.every((p) => p.empty));
+    assert.ok(c.kinds.filter((k) => k === 'buildStart').length <= 9, 'its month, its week, its days');
+    assert.equal(r.total!.retried, 0);
+    assert.match(formatBuild(r), /not built, its segment would be too big for one put \(the period's postings alone are past 1 bytes\), and an hour isn't cut any smaller$/m);
+    assert.equal(buildExit(r), 1);
   } finally {
     await c.s.close();
   }
 });
 
-test("(d) a thread read_thread is catching up when a period starts is left out", async () => {
+test('S5: a thread read_thread is catching up as a period starts is built, from what Convex holds of it', async () => {
   const c = await twoUploaded();
   try {
     // At the start: A's read is under way (stalled) as the snapshot's taken.
@@ -2193,8 +1724,793 @@ test("(d) a thread read_thread is catching up when a period starts is left out",
     const r = await c.s.build({ keep: c.keep });
     clearInterval(watch);
     await asked;
-    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], 'left out');
+    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
     assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
+  } finally {
+    c.unmark('stall');
+    await c.s.close();
+  }
+});
+
+// ---- S6a: clearing dirt (guard 7) and the held set, through the worker
+
+type Callable = { call: <T>(ask: unknown, ms: number) => Promise<T> };
+// The worker's own calls, past the test's `before` hooks, and the buildSeq of each build started.
+function workerOf(c: Awaited<ReturnType<typeof twoUploaded>>) {
+  const call0 = c.inner.index.call.bind(c.inner.index) as Callable['call'];
+  const starts: number[] = [];
+  c.inner.index.call = (<T,>(ask: unknown, ms: number): Promise<T> =>
+    call0<T>(ask, ms).then((v) => {
+      if ((ask as { kind: string }).kind === 'buildStart' && v && typeof v === 'object' && 'buildSeq' in v) starts.push((v as { buildSeq: number }).buildSeq);
+      return v;
+    })) as typeof c.inner.index.call;
+  return {
+    starts,
+    done: (buildSeq: number) => call0<{ clean: number }>({ kind: 'buildDone', buildSeq }, 10_000),
+    // Whether December's first period is dirty (buildPlan lists it).
+    planned: async () => (await call0<{ t0: number; t1: number | null }[]>({ kind: 'buildPlan' }, 10_000)).some((p) => p.t0 <= T0 && (p.t1 === null || T0 < p.t1)),
+    post: (ask: unknown) => (c.inner.index as unknown as { post: (ask: unknown) => void }).post(ask),
+    status: () => call0({ kind: 'status' }, 10_000),
+  };
+}
+
+test('S6a (guard 7): buildDone clears the dirt of the build that last ended finished, once; that period is no longer planned', async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    const w = workerOf(c);
+    const r = await c.s.build({ at: T0 + 60_000 });
+    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
+    assert.ok(await w.planned(), 'dirty until put');
+    await assert.rejects(w.done(w.starts[0]! + 1), /no finished build/, 'only its own');
+    assert.ok((await w.done(w.starts[0]!)).clean > 0);
+    assert.equal(await w.planned(), false);
+    await assert.rejects(w.done(w.starts[0]!), /no finished build/, 'once');
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6a (guard 7): a day touched during the build (Convex holding B again, newer) stays dirty after buildDone: the next build has what touched it", async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    const w = workerOf(c);
+    c.before.set('buildEnd', async () => {
+      w.post({ kind: 'confirm', marks: [{ id: B, through: 2, rev: 99, holes: [] }] });
+      await w.status();
+    });
+    const r = await c.s.build({ at: T0 + 60_000 });
+    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
+    await w.done(w.starts[0]!);
+    assert.ok(await w.planned(), 'touched after the snapshot');
+  } finally {
+    await c.s.close();
+  }
+});
+
+for (const how of ['aborted three times', 'too big', 'cancelled', 'followed by another build'] as const) {
+  test(`S6a (guard 7): a build ${how} has no dirt to clear: buildDone refuses it, and its period stays planned`, async () => {
+    const c = await twoUploaded(how === 'too big' ? { limits: { buildMaxSegment: 1 } } : {});
+    try {
+      await idle(c);
+      const w = workerOf(c);
+      let learned = 0;
+      if (how === 'aborted three times') {
+        const call = c.inner.index.call.bind(c.inner.index);
+        c.inner.index.call = (async (ask: unknown, ms: number) => {
+          if ((ask as { kind: string }).kind === 'buildEnd') await learnNow(c, `Lq${++learned}x7wP2mK9vR4tN8zB${learned}`);
+          return call(ask, ms);
+        }) as typeof c.inner.index.call;
+      }
+      const r = await c.s.build({ at: T0 + 60_000 });
+      if (how === 'aborted three times') assert.ok('periods' in r && r.gaveUp?.length === 1 && learned === 3, JSON.stringify(r));
+      else if (how === 'too big') assert.ok('periods' in r && r.gaveUp?.[0]?.tooBig, JSON.stringify(r));
+      else assert.ok('periods' in r && !r.gaveUp, JSON.stringify(r));
+      if (how === 'cancelled') await c.inner.index.call({ kind: 'buildCancel' }, 10_000);
+      if (how === 'followed by another build') {
+        const next = await c.inner.index.call<{ buildSeq: number }>({ kind: 'buildStart', t0: r.periods[0]!.t0, t1: r.periods[0]!.t1, held: [] }, 10_000);
+        assert.ok(next.buildSeq > w.starts[0]!);
+        // The finished one is gone as the next starts, not only at its end.
+        await assert.rejects(w.done(w.starts[0]!), /no finished build/);
+        await c.inner.index.call({ kind: 'buildCancel' }, 10_000);
+      }
+      // (Too big: the first, cut into pieces since.)
+      await assert.rejects(w.done(w.starts.at(how === 'too big' ? 0 : -1)!), /no finished build/);
+      assert.ok(await w.planned());
+    } finally {
+      await c.s.close();
+    }
+  });
+}
+
+for (const how of ['a flush', 'a reconcile'] as const) {
+  test(`S6a: a thread held as its period is built, then readable again (${how} sends it on), has that period built again; while held, the put leaves it clean`, async () => {
+    const c = await twoUploaded();
+    try {
+      await idle(c);
+      const w = workerOf(c);
+      const folderRead = c.known.folderRead.bind(c.known);
+      await holdA(c);
+      const r = await c.s.build({ at: T0 + 60_000, keep: c.keep });
+      assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], 'A left out');
+      await w.done(w.starts[0]!);
+      assert.equal(await w.planned(), false);
+      // Still held: a flush holds it again and sends nothing; a reconcile lists it as held.
+      heardA(c);
+      await c.inner.flush();
+      w.post({ kind: 'threads', threads: [A, B].map((id) => ({ id, cuts: [] })), hold: [A] });
+      await w.status();
+      assert.equal(await w.planned(), false, 'held still: nothing to build');
+      c.known.folderRead = folderRead;
+      c.recs.set(A, meta(A));
+      if (how === 'a flush') {
+        heardA(c);
+        await c.inner.flush();
+      } else w.post({ kind: 'threads', threads: [A, B].map((id) => ({ id, cuts: [] })) });
+      await w.status();
+      assert.ok(await w.planned(), 'readable: built again, with A');
+    } finally {
+      await c.s.close();
+    }
+  });
+}
+
+test("S6a (guard 4): the held set is looked at afresh for every thread before a period's snapshot: an idle thread whose folder stopped answering is left out, and held", async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    const noted: string[] = [];
+    const settledAt: number[] = [];
+    const noteFolder = c.known.noteFolder.bind(c.known);
+    c.known.noteFolder = (dir, once) => (noted.push(String(dir)), noteFolder(dir, once));
+    const settled = c.known.settled.bind(c.known);
+    c.known.settled = (ms) => (settledAt.push(noted.length), settled(ms));
+    // Nothing heard of A: only its folder changed (a stuck disk), so no flush would hold it.
+    c.known.folderRead = (cwd) => cwd !== '/tmp/repo-a';
+    c.recs.set(A, { ...meta(A), cwd: '/tmp/repo-a' });
+    const r = await c.s.build({ at: T0 + 60_000, keep: c.keep });
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], "none of A's");
+    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
+    assert.ok((c.inner as unknown as { held: Set<string> }).held.has(A), 'held, so the tick tries it again');
+    // Every thread's folder noted before the look the build waits on (before the first reconcile, none may have been).
+    assert.ok(noted.includes('/tmp/repo-a') && noted.includes('/tmp/repo'), JSON.stringify(noted));
+    assert.ok(settledAt.length && settledAt[0]! >= 2, JSON.stringify(settledAt));
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S7: a thread that comes to a brand-new folder as a period's build starts (after the values settled) is left out: that folder's values aren't in", async () => {
+  const root = tmpDir();
+  const fresh = path.join(root, 'home', 'fresh');
+  fs.mkdirSync(path.join(fresh, '.git'), { recursive: true });
+  const known = new KnownValues({ env: {}, home: path.join(root, 'home') });
+  const c = await twoUploaded({ known });
+  try {
+    await idle(c);
+    // The new folder's look, held until the build is over.
+    const inner = known as unknown as { lookInFolder(dir: string): Promise<void> };
+    const look = inner.lookInFolder.bind(known);
+    let letGo = () => {};
+    const gate = new Promise<void>((r) => (letGo = r));
+    inner.lookInFolder = async (dir) => {
+      if (dir === fresh) await gate;
+      await look(dir);
+    };
+    const side = c.s as unknown as { sweepForBuild(): Promise<void> };
+    const sweep = side.sweepForBuild.bind(c.s);
+    // After valuesSettled and the flush, before the held set is looked at.
+    side.sweepForBuild = async () => {
+      await sweep();
+      c.recs.set(A, { ...meta(A), cwd: fresh });
+    };
+    const r = await c.s.build({ at: T0 + 60_000, keep: c.keep });
+    letGo();
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], "none of A's");
+    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
+  } finally {
+    await c.s.close();
+  }
+});
+
+// ---- S6b: the put sequence (archive-put.ts), end to end: the runner's build
+// and worker, the fake text backend, and the segments through Convex's own
+// functions and upload route (test/helpers/segment-backend.ts).
+
+// Two threads uploaded, and Convex's segment functions behind them.
+async function withConvex(extra: SideExtra = {}) {
+  const cs = await convexSegments();
+  const c = await twoUploaded({ segments: cs.api, limits: { putRetryMs: 0, ...extra.limits }, ...extra });
+  await idle(c);
+  return { ...c, cs };
+}
+const DEC = (x: { t0: number; t1: number | null }) => x.t0 <= T0 && (x.t1 === null || T0 < x.t1);
+// Whether December's first period is still dirty (buildPlan lists it).
+const decDirty = async (c: Awaited<ReturnType<typeof withConvex>>) => (await c.inner.index.call<{ t0: number; t1: number | null }[]>({ kind: 'buildPlan' }, 10_000)).some(DEC);
+// Every word of each live segment's, read back from the stored parts as a search will.
+async function liveWords(cs: ConvexSegments, ws: string[]): Promise<string[]> {
+  const found = new Set<string>();
+  for (const s of (await cs.live()).segments) {
+    const files = cs.b.rows('archiveSegmentFiles').filter((f) => f.segmentId === s.id).sort((x, y) => x.part - y.part);
+    const seg = await SegmentReader.open(partsReader(async (part, start, end) => new Uint8Array(cs.blobs.get(files[part]!.storageId)!.subarray(start, end))));
+    for (const w of ws) if (await seg.lookup(w)) found.add(w);
+  }
+  return ws.filter((w) => found.has(w));
+}
+
+test('S6b: tb archive build --upload puts each dirty period as one segment, clears its dirt, and the words are in Convex', async () => {
+  const c = await withConvex();
+  try {
+    assert.ok(await decDirty(c));
+    const r = await c.s.build({ upload: true });
+    assert.ok('periods' in r && r.uploaded && !r.gaveUp, JSON.stringify(r));
+    const dec = r.periods.find(DEC)!;
+    assert.ok(dec.put?.id, JSON.stringify(dec));
+    assert.deepEqual((await c.cs.live()).segments.map((x) => x.id), [dec.put.id]);
+    assert.deepEqual(await liveWords(c.cs, ['alpha', 'bravo']), ['alpha', 'bravo']);
+    assert.equal(await decDirty(c), false);
+    assert.match(formatBuild(r), /put into Convex/);
+    assert.equal(buildExit(r), 0);
+  } finally {
+    await c.s.close();
+  }
+});
+
+// A live segment of the runner's seeded straight into Convex's table (as another put left it).
+async function seedSegment(cs: ConvexSegments, t0: number, t1: number | null): Promise<string> {
+  return (await cs.b.ctx.db.insert('archiveSegments', { runnerId: 'laptop000001', put: 'seeded', replaces: [], t0, t1, builtRev: 1, buildSeq: 1, parts: 1, bytes: 4096, at: Date.now(), front: { format: 1, tokenizer: 'fts5-unicode61/1', rules: 1, seed: 1, docs: 1, tokens: 1, slots: 1, postingsStart: 6144, bytes: 6144 } })) as string;
+}
+const putNames = (cs: ConvexSegments) => cs.calls.filter((x) => x.startsWith('putSegment ')).map((x) => x.slice(11));
+const decGave = (r: BuildResult) => ('periods' in r ? r.gaveUp?.find(DEC) : undefined);
+
+test('S6b: a removal under the put (Convex holding less of A after the snapshot) leaves the period dirty though the put went', async () => {
+  const c = await withConvex();
+  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
+  try {
+    c.cs.hooks.put = async () => {
+      side.post({ kind: 'confirm', marks: [{ id: A, through: 1, rev: 999, holes: [] }] });
+      await c.inner.index.call({ kind: 'status' }, 10_000);
+      return undefined;
+    };
+    const r = await c.s.build({ upload: true });
+    assert.ok('periods' in r && r.periods.find(DEC)?.put?.id, JSON.stringify(r));
+    assert.ok(await decDirty(c), 'touched after its snapshot: built again next time');
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: `stale` (a segment put in the span since the live set was read) reads the live set again and puts under a new name, replacing it', async () => {
+  const c = await withConvex();
+  try {
+    let other = '';
+    c.cs.hooks.put = async (_a, n) => {
+      if (n === 1) other = await seedSegment(c.cs, T0, T0 + 3_600_000);
+      return undefined;
+    };
+    const r = await c.s.build({ upload: true });
+    const dec = 'periods' in r ? r.periods.find(DEC) : undefined;
+    assert.ok(dec?.put?.id && dec.put.replaced === 1 && dec.put.tries === 2, JSON.stringify(r));
+    const names = putNames(c.cs);
+    assert.equal(names.length, 2);
+    assert.notEqual(names[0], names[1], 'a fresh name');
+    assert.equal(c.cs.calls.filter((x) => x === 'liveSegments').length, 2);
+    assert.deepEqual((await c.cs.live()).segments.map((x) => x.id), [dec.put.id]);
+    assert.ok(c.cs.retired().some((x) => x._id === other));
+    assert.equal(await decDirty(c), false);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: no room for a part (the ticket says retryLater) waits: the period is given up for this run, not tried again in it, its dirt kept', async () => {
+  const c = await withConvex();
+  try {
+    c.cs.hooks.ticket = () => ({ throw: Object.assign(new Error('No room for the archive index now'), { data: { kind: 'retryLater' } }) });
+    const r = await c.s.build({ upload: true });
+    const g = decGave(r);
+    assert.ok(g?.room && g.put, JSON.stringify(r));
+    assert.equal(c.cs.calls.filter((x) => x === 'indexUploadUrl').length, 1, 'once');
+    assert.deepEqual(putNames(c.cs), []);
+    assert.ok(await decDirty(c));
+    assert.match(formatBuild(r), /built, not put: no room for it in Convex now .* \(it waits for room; its changes stay to be put\)/);
+    assert.equal(buildExit(r), 1);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: a crash after the put, before buildDone: the period stays dirty, and the next run puts it again, replacing the one before', async () => {
+  const c = await withConvex();
+  try {
+    const call = c.inner.index.call.bind(c.inner.index);
+    let crash = true;
+    c.inner.index.call = (async (ask: unknown, ms: number) => {
+      if ((ask as { kind: string }).kind === 'buildDone' && crash) throw new Error('the runner stopped');
+      return call(ask, ms);
+    }) as typeof c.inner.index.call;
+    const one = await c.s.build({ upload: true });
+    const first = 'periods' in one ? one.periods.find(DEC)?.put?.id : undefined;
+    assert.ok(first, JSON.stringify(one));
+    assert.ok(await decDirty(c));
+    crash = false;
+    const two = await c.s.build({ upload: true });
+    const second = 'periods' in two ? two.periods.find(DEC)?.put : undefined;
+    assert.ok(second?.id && second.replaced === 1, JSON.stringify(two));
+    assert.deepEqual((await c.cs.live()).segments.map((x) => x.id), [second.id]);
+    assert.ok(c.cs.retired().some((x) => x._id === first));
+    assert.equal(await decDirty(c), false);
+    assert.deepEqual(await liveWords(c.cs, ['alpha', 'bravo']), ['alpha', 'bravo']);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b: a lost answer is asked again under the same name, and Convex's `ok` for it is DONE: one segment", async () => {
+  const c = await withConvex();
+  try {
+    c.cs.hooks.put = (_a, n) => (n === 1 ? { lose: true } : undefined);
+    const r = await c.s.build({ upload: true });
+    const dec = 'periods' in r ? r.periods.find(DEC)?.put : undefined;
+    assert.ok(dec?.id && dec.tries === 2, JSON.stringify(r));
+    const names = putNames(c.cs);
+    assert.deepEqual(names, [names[0], names[0]]);
+    assert.equal((await c.cs.live()).segments.length, 1);
+    assert.equal(await decDirty(c), false);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: a lost answer, then `stale` for the same put, is a replan (never DONE): the live set read again, a fresh put replacing what the lost one put', async () => {
+  const c = await withConvex();
+  try {
+    c.cs.hooks.put = (_a, n) => (n === 1 ? { lose: true } : n === 2 ? { answer: { refused: 'stale', message: 'replaces changed' } } : undefined);
+    const r = await c.s.build({ upload: true });
+    const dec = 'periods' in r ? r.periods.find(DEC)?.put : undefined;
+    assert.ok(dec?.id && dec.tries === 3 && dec.replaced === 1, JSON.stringify(r));
+    const names = putNames(c.cs);
+    assert.equal(names[0], names[1]);
+    assert.notEqual(names[2], names[0]);
+    assert.deepEqual((await c.cs.live()).segments.map((x) => x.id), [dec.id]);
+    assert.equal(c.cs.retired().length, 1, 'the lost one, replaced');
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: retryLater, gone and the replan are one budget a period a run: a backend that never settles is tried PUT_TRIES times in all, then given up, its dirt kept', async () => {
+  const c = await withConvex();
+  try {
+    c.cs.hooks.put = (_a, n) => (n % 2 ? { throw: Object.assign(new Error("part 0's front couldn't be read"), { data: { kind: 'retryLater' } }) } : { answer: { refused: 'gone', message: 'a part expired' } });
+    const r = await c.s.build({ upload: true });
+    const g = decGave(r);
+    assert.ok(g && /tried 6 times/.test(g.why), JSON.stringify(r));
+    assert.equal(putNames(c.cs).length, 6);
+    assert.ok(c.cs.calls.filter((x) => x === 'liveSegments').length <= 4);
+    assert.ok(await decDirty(c));
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b, S7: a day too big for one put is said, never ticketed or put, its dirt kept", async () => {
+  const c = await withConvex({ limits: { buildMaxSegment: 1 } });
+  try {
+    const r = await c.s.build({ upload: true });
+    assert.ok('periods' in r && r.gaveUp?.length === 1 && r.gaveUp.every((g) => g.tooBig), JSON.stringify(r));
+    assert.deepEqual(c.cs.calls, ['liveSegments']);
+    assert.equal((await c.inner.index.call<unknown[]>({ kind: 'buildPlan' }, 10_000)).length, 1, 'still to be put');
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: an older backend (no segment calls) puts nothing: --upload says why before anything is built, and the trial build still works', async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    await assert.rejects(c.s.build({ upload: true }), /older than API 169/);
+    assert.ok(!c.kinds.includes('buildPlan'));
+    const r = await c.s.build({ keep: c.keep });
+    assert.ok('periods' in r && !r.uploaded);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: uploading text and building without --upload puts nothing: Convex hears no segment call', async () => {
+  const c = await withConvex();
+  try {
+    await c.s.uploadNow();
+    const r = await c.s.build({ keep: c.keep });
+    assert.ok('periods' in r && !r.uploaded);
+    assert.deepEqual(c.cs.calls, []);
+    assert.ok(await decDirty(c));
+  } finally {
+    await c.s.close();
+  }
+});
+
+for (const how of ['this runner handing over', 'a handover starting mid-sequence'] as const) {
+  test(`S6b: the handover guard: ${how} puts nothing`, async () => {
+    let handing: string | undefined;
+    const c = await withConvex({ handingOver: () => handing });
+    try {
+      if (how === 'this runner handing over') handing = 'this runner is handing over to a newer one';
+      if (how === 'a handover starting mid-sequence') {
+        // During the part's upload, with no error: nothing after it goes, putSegment least of all.
+        c.cs.hooks.upload = () => ((handing = 'this runner is handing over to a newer one'), undefined);
+        const r = await c.s.build({ upload: true });
+        assert.match(decGave(r)?.why ?? '', /built, not put: this runner is handing over/, JSON.stringify(r));
+        assert.deepEqual(putNames(c.cs), []);
+      } else {
+        await assert.rejects(c.s.build({ upload: true }), /nothing is put: /);
+        assert.deepEqual(c.cs.calls, []);
+      }
+      assert.ok(await decDirty(c));
+    } finally {
+      await c.s.close();
+    }
+  });
+}
+
+for (const when of ["during a put's upload", 'as a put is taken'] as const) {
+  test(`S7: a handover starting ${when} ends the build there: no later period is built`, async () => {
+    let handing: string | undefined;
+    const c = await withConvex({ handingOver: () => handing });
+    try {
+      const seq = c.b.add({ ...user('november words'), ts: '2026-11-15T12:00:00Z' }, { ...turnEnd, ts: '2026-11-15T12:01:00Z' });
+      for (const x of [seq - 1, seq]) c.inner.notify({ method: 'thread.event', params: { threadId: B, event: { seq: x, type: x === seq ? 'turn.completed' : 'user.message' } } });
+      await until(async () => {
+        await c.s.uploadNow();
+        return (c.be.stored.get(B)?.throughSeq ?? -1) >= seq;
+      }, 'uploaded');
+      await idle(c);
+      const hand = () => ((handing = 'this runner is handing over to a newer one'), undefined);
+      if (when === 'as a put is taken') c.cs.hooks.put = hand;
+      else c.cs.hooks.upload = hand;
+      const starts = () => c.kinds.filter((k) => k === 'buildStart').length;
+      const before = starts();
+      const r = await c.s.build({ upload: true });
+      assert.equal(starts() - before, 1, 'December only');
+      assert.ok('periods' in r && r.gaveUp?.length === 1 && /handing over/.test(r.gaveUp[0]!.why), JSON.stringify(r));
+      assert.equal(r.periods.length, when === 'as a put is taken' ? 1 : 0);
+    } finally {
+      await c.s.close();
+    }
+  });
+}
+
+// A's thread given `n` words no other has, uploaded: a segment
+// of December's period then too big for one part.
+async function manyWords(c: Awaited<ReturnType<typeof withConvex>>, n: number): Promise<string[]> {
+  // Long ones (the dictionary holds each whole), so fewer make a big segment.
+  const words = Array.from({ length: n }, (_, i) => `zq${i.toString(36)}x${crypto.createHash('sha256').update(String(i)).digest('hex').slice(0, 36)}`);
+  // A few thousand to an event, each well under a piece's limit.
+  const seq = c.a.add(...Array.from({ length: Math.ceil(n / 4000) }, (_, i) => agent(words.slice(i * 4000, (i + 1) * 4000).join(' '))), turnEnd);
+  await c.s.range(A, { fromSeq: seq - 1 });
+  await until(async () => {
+    await c.s.uploadNow();
+    return (c.be.stored.get(A)?.throughSeq ?? -1) >= seq;
+  }, 'uploaded');
+  await idle(c);
+  return words;
+}
+
+test('S6b: a segment of several parts goes up end to end: a ticket and an upload each, one put naming them in order, its words found', async () => {
+  const c = await withConvex();
+  try {
+    const words = await manyWords(c, 180_000);
+    const r = await c.s.build({ upload: true });
+    const dec = 'periods' in r ? r.periods.find(DEC) : undefined;
+    assert.ok(dec?.put?.id && dec.parts >= 2, JSON.stringify(r).slice(0, 2000));
+    assert.equal(c.cs.calls.filter((x) => x === 'upload').length, dec.parts);
+    const files = c.cs.b.rows('archiveSegmentFiles').filter((f) => f.segmentId === dec.put!.id);
+    assert.equal(files.length, dec.parts);
+    assert.deepEqual(await liveWords(c.cs, [words[0]!, words.at(-1)!, 'alpha']), [words[0]!, words.at(-1)!, 'alpha']);
+    assert.equal(await decDirty(c), false);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: the handover guard between the parts of a put: a handover during part 0\'s upload sends no other part and no putSegment', async () => {
+  let handing: string | undefined;
+  const c = await withConvex({ handingOver: () => handing });
+  try {
+    await manyWords(c, 180_000);
+    c.cs.hooks.upload = () => ((handing = 'this runner is handing over to a newer one'), undefined);
+    const r = await c.s.build({ upload: true });
+    assert.match(decGave(r)?.why ?? '', /built, not put: this runner is handing over/, JSON.stringify(r).slice(0, 2000));
+    assert.deepEqual(c.cs.calls.filter((x) => x === 'upload' || x === 'indexUploadUrl'), ['indexUploadUrl', 'indexUploadUrl', 'upload'], 'its tickets first, then a part at a time');
+    assert.deepEqual(putNames(c.cs), []);
+    assert.ok(await decDirty(c));
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: the handover guard between a ticket and its upload: a handover during the ticket sends no part and no putSegment', async () => {
+  let handing: string | undefined;
+  const c = await withConvex({ handingOver: () => handing });
+  try {
+    c.cs.hooks.ticket = () => ((handing = 'this runner is handing over to a newer one'), undefined);
+    const r = await c.s.build({ upload: true });
+    assert.match(decGave(r)?.why ?? '', /built, not put: this runner is handing over/, JSON.stringify(r));
+    assert.ok(!c.cs.calls.includes('upload'));
+    assert.deepEqual(putNames(c.cs), []);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: `forbidden` stops the whole sequence; `front`, `badArgs` and `tooMany` give the period up (said, dirt kept) and the next goes on', async () => {
+  for (const kind of ['forbidden', 'front', 'badArgs', 'tooMany'] as const) {
+    const c = await withConvex();
+    try {
+      // A November event of B's too, uploaded: two periods, December put first.
+      const seq = c.b.add({ ...user('november words'), ts: '2026-11-15T12:00:00Z' }, { ...turnEnd, ts: '2026-11-15T12:01:00Z' });
+      for (const x of [seq - 1, seq]) c.inner.notify({ method: 'thread.event', params: { threadId: B, event: { seq: x, type: x === seq ? 'turn.completed' : 'user.message' } } });
+      await until(async () => {
+        await c.s.uploadNow();
+        return (c.be.stored.get(B)?.throughSeq ?? -1) >= seq;
+      }, 'uploaded');
+      await idle(c);
+      const spans: number[] = [];
+      c.cs.hooks.put = (a, n) => {
+        spans.push(a.span.t0);
+        if (n > 1) return undefined;
+        return kind === 'forbidden' ? { throw: Object.assign(new Error("This runner's key can't put"), { data: { kind: 'forbidden' } }) } : { answer: { refused: kind, message: 'refused' } };
+      };
+      const r = await c.s.build({ upload: true });
+      assert.ok(spans[0]! > spans.at(-1)! || spans.length === 1, 'newest first');
+      if (kind === 'forbidden') {
+        assert.ok('failed' in r && /refused this runner's segments/.test(r.failed), JSON.stringify(r));
+        assert.equal(spans.length, 1, 'nothing after it');
+      } else {
+        assert.ok('periods' in r, JSON.stringify(r));
+        assert.equal(decGave(r)?.refused, kind);
+        assert.equal(spans.length, 2, 'the next period goes on');
+        assert.ok(r.periods.some((p) => p.put?.id && !DEC(p)), 'November put');
+        assert.match(formatBuild(r), /the build or the plan is wrong/);
+      }
+      assert.ok(await decDirty(c), kind);
+    } finally {
+      await c.s.close();
+    }
+  }
+});
+
+for (const lost of [false, true]) {
+test(`S6b: a period with no words now retires what Convex has for it (a put with no segment${lost ? ', its answer lost' : ''}), and one with nothing to replace puts nothing; both go clean`, async () => {
+  const c = await withConvex();
+  try {
+    // The retire-only put's answer lost (it went in): told so, never "nothing to put".
+    if (lost) c.cs.hooks.put = (_a, n) => (n === 2 ? { lose: true } : undefined);
+    const one = await c.s.build({ upload: true });
+    const first = 'periods' in one ? one.periods.find(DEC)?.put?.id : undefined;
+    assert.ok(first);
+    // Both threads gone from Convex: the period has nothing to index now.
+    const side = c.inner.index as unknown as { post: (ask: unknown) => void };
+    side.post({ kind: 'confirm', marks: [], complete: true });
+    await c.inner.index.call({ kind: 'status' }, 10_000);
+    assert.ok(await decDirty(c));
+    const two = await c.s.build({ upload: true });
+    const p = 'periods' in two ? two.periods.find(DEC) : undefined;
+    assert.ok(p?.empty && p.put && !p.put.id && p.put.replaced === 1, JSON.stringify(two));
+    assert.deepEqual((await c.cs.live()).segments, []);
+    assert.equal(await decDirty(c), false);
+    assert.match(formatBuild(two), /no words, so only retired what it replaced, replacing 1 segment/);
+  } finally {
+    await c.s.close();
+  }
+});
+}
+
+test('S6b: Convex listing more live segments than it returns: nothing is built or put, and it says so', async () => {
+  const c = await withConvex();
+  try {
+    c.cs.hooks.live = () => ({ answer: { segments: [], more: true } as unknown as PutAnswer });
+    const r = await c.s.build({ upload: true });
+    assert.ok('failed' in r && /more live index segments/.test(r.failed), JSON.stringify(r));
+    assert.ok(!c.kinds.includes('buildStart'));
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b: a part's upload with no answer abandons that put for a fresh one (never a second ticket for the same name)", async () => {
+  const c = await withConvex();
+  try {
+    let n = 0;
+    c.cs.hooks.upload = () => (++n === 1 ? { lose: true } : undefined);
+    const names: string[] = [];
+    c.cs.hooks.ticket = (a) => (names.push(a.put), undefined);
+    const r = await c.s.build({ upload: true });
+    assert.ok('periods' in r && r.periods.find(DEC)?.put?.id, JSON.stringify(r));
+    assert.equal(new Set(names).size, 2);
+    assert.equal(names.filter((x) => x === names[0]).length, 1, 'the first name once');
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b: a midnight passed since a segment was put as today's: the newer periods it reaches into go first (no words there, nothing to put), then the period holding its start retires it with no gap", async () => {
+  const c = await withConvex();
+  try {
+    const old = await seedSegment(c.cs, T0, null);
+    const r = await c.s.build({ upload: true });
+    assert.ok('periods' in r && !r.gaveUp, JSON.stringify(r));
+    const dec = r.periods.find(DEC)!;
+    assert.ok(dec.put?.id && dec.put.replaced === 1, JSON.stringify(dec));
+    assert.deepEqual((await c.cs.live()).segments.map((x) => x.id), [dec.put.id]);
+    assert.ok(c.cs.retired().some((x) => x._id === old));
+    // Every period after it as laid out now, newest first, each with nothing to put.
+    const after = r.periods.filter((p) => p.t0 > dec.t0);
+    assert.ok(after.length && after.every((p) => p.put?.none), JSON.stringify(after));
+    assert.deepEqual(r.periods.map((p) => p.t0), [...r.periods.map((p) => p.t0)].sort((x, y) => y - x));
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: --upload with a period (`at`) puts that period alone, and it goes clean', async () => {
+  const c = await withConvex();
+  try {
+    const r = await c.s.build({ at: T0 + 60_000, upload: true });
+    assert.ok('periods' in r && r.periods.length === 1 && r.periods[0]!.put?.id && !r.gaveUp, JSON.stringify(r));
+    assert.ok(DEC(r.periods[0]!));
+    assert.equal(await decDirty(c), false);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b: a runner on a key of its own (Convex at 169 to 178) is told the backend takes segments from the main Mac's runner alone till 179", async () => {
+  const c = await twoUploaded({ segmentsOwnerOnly: true });
+  try {
+    await assert.rejects(c.s.build({ upload: true }), /older than API 179, so it takes index segments from the main Mac's runner alone/);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b (B3): a folder read during the wait at a build's start, with a new value: the build waits for that value in the worker, so the segment doesn't hold it", async () => {
+  const V = 'Kp9vN3xT7wQ2mR5zL8bY';
+  const c = await twoUploaded();
+  try {
+    // A's words with V, uploaded before anyone knew V was a secret.
+    const seq = c.a.add(user(`the token is ${V}`), turnEnd);
+    await c.s.range(A, { fromSeq: seq - 1 });
+    await until(async () => {
+      await c.s.uploadNow();
+      return (c.be.stored.get(A)?.throughSeq ?? -1) >= seq;
+    }, 'uploaded');
+    await holdA(c);
+    const call = c.inner.index.call.bind(c.inner.index);
+    let waited = false;
+    c.inner.index.call = (async (ask: unknown, ms: number) => {
+      if ((ask as { kind: string }).kind === 'buildStart' && !waited) {
+        waited = true;
+        // During the wait: A's folder read, finding V; the tick lets the held set go.
+        c.known.folderRead = () => true;
+        c.known.add(V);
+        (c.inner as unknown as { held: Set<string> }).held.clear();
+        return { wait: 0 };
+      }
+      return call(ask, ms);
+    }) as typeof c.inner.index.call;
+    const r = await c.s.build({ at: T0 + 60_000, keep: c.keep });
+    assert.ok(waited && 'periods' in r, JSON.stringify(r));
+    assert.deepEqual(await wordIn(c.keep, r, V.toLowerCase()), []);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: a thread whose folder is gone (a deleted worktree) is not held: its folder counts as read, with no values, and it is built', async () => {
+  const known = new KnownValues({ env: {}, folders: true, home: tmpDir(), folderMs: 30_000 });
+  const c = await twoUploaded({ known });
+  try {
+    const gone = path.join(tmpDir(), 'deleted-worktree');
+    c.recs.set(A, { ...meta(A), cwd: gone });
+    const r = await c.s.build({ at: T0 + 60_000, keep: c.keep });
+    assert.ok('periods' in r && !r.gaveUp, JSON.stringify(r));
+    assert.equal(known.folderRead(gone), true);
+    assert.equal((c.inner as unknown as { held: Set<string> }).held.has(A), false);
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
+  } finally {
+    await c.s.close();
+  }
+});
+
+// ---- S6b fold-ins through the worker and the build's start
+
+test('S6b: noting threads readable again failing (a full disk) never stops what the message itself does: an update is read, a reconcile goes on, and it is said', async () => {
+  const warns: string[] = [];
+  const c = await twoUploaded(
+    { log: { ...nullLogger, warn: (m: string) => void warns.push(m) } },
+    `const over = ArchiveIndex.prototype.leftOutOver;
+ArchiveIndex.prototype.leftOutOver = function (why, ids) {
+  if (fs.existsSync(M + '/unheld-throws')) throw new Error('disk full');
+  return over.call(this, why, ids);
+};`,
+  );
+  try {
+    await idle(c);
+    c.mark('unheld-throws');
+    const w = workerOf(c);
+    const seq = c.a.add(agent('more alpha'));
+    c.inner.notify({ method: 'thread.event', params: { threadId: A, event: { seq, type: 'assistant.text' } } });
+    await c.inner.flush();
+    await until(async () => (await c.inner.index.call<{ threads: UploadState[] }>({ kind: 'uploadState' }, 10_000)).threads.find((t) => t.id === A)?.seq === seq, 'read by the worker');
+    w.post({ kind: 'threads', threads: [A, B].map((id) => ({ id, cuts: [] })) });
+    await w.status();
+    await until(async () => warns.filter((m) => /^noting threads a build can take again failed \(tried again when they are next listed\): disk full$/.test(m)).length >= 2, 'said for both');
+  } finally {
+    await c.s.close();
+  }
+});
+
+test("S6b: a build's held set is taken again after a wait at its start: a thread held during the wait is left out", async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    const helds: string[][] = [];
+    const call = c.inner.index.call.bind(c.inner.index);
+    c.inner.index.call = (async (ask: unknown, ms: number) => {
+      const a = ask as { kind: string; held?: string[] };
+      if (a.kind === 'buildStart') {
+        helds.push([...a.held!]);
+        if (helds.length === 1) {
+          // Held while the build waits: its folder stopped answering.
+          c.known.folderRead = (cwd) => cwd !== '/tmp/held';
+          c.recs.set(A, { ...meta(A), cwd: '/tmp/held' });
+          return { wait: 0 };
+        }
+      }
+      return call(ask, ms);
+    }) as typeof c.inner.index.call;
+    const r = await c.s.build({ at: T0 + 60_000, keep: c.keep });
+    assert.deepEqual(helds, [[], [A]]);
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [], 'A left out');
+    assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: the secret values still being read as a build starts gives that try up, and the period is tried again (not a failed build)', async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    const settled = c.known.settled.bind(c.known);
+    let n = 0;
+    c.known.settled = (ms) => (++n === 1 ? Promise.resolve(false) : settled(ms));
+    const r = await c.s.build({ at: T0 + 60_000 });
+    assert.ok('periods' in r && !r.gaveUp && r.total!.retried === 1, JSON.stringify(r));
+  } finally {
+    await c.s.close();
+  }
+});
+
+test('S6b: the index opened again forgets the build that ended finished: buildDone refuses it, and its period stays dirty', async () => {
+  const c = await twoUploaded();
+  try {
+    await idle(c);
+    const w = workerOf(c);
+    const r = await c.s.build({ at: T0 + 60_000 });
+    assert.ok('periods' in r && !r.gaveUp, JSON.stringify(r));
+    let a = await c.inner.index.call<{ more?: boolean }>({ kind: 'init', dbFile: path.join(c.home, 'archive-search', 'index.db'), threadsDir: path.join(c.home, 'threads') }, 10_000);
+    for (let i = 0; a && a.more; i++) {
+      assert.ok(i < 10);
+      a = await c.inner.index.call<{ more?: boolean }>({ kind: 'initMore' }, 10_000);
+    }
+    await assert.rejects(w.done(w.starts[0]!), /no finished build/);
+    assert.ok(await w.planned());
   } finally {
     await c.s.close();
   }
@@ -2257,7 +2573,7 @@ test("a build call waiting behind a long catch-up is told it's going on, and its
   }
 });
 
-test("a period laid out before a UTC midnight is skipped as stale after it, never built as the period that now holds its start", async () => {
+test("a period laid out before 00:15 UTC, as the day closes, is skipped as stale after it, never built as the period that now holds its start", async () => {
   const home = tmpDir();
   const threadsDir = path.join(home, 'threads');
   new Thread(threadsDir, A).add({ ...user('october words'), ts: '2026-10-15T12:00:00Z' }, { ...turnEnd, ts: '2026-10-15T12:01:00Z' });
@@ -2276,13 +2592,13 @@ Date.now = () => now() + Number(fs.readFileSync(${JSON.stringify(clock)}, 'utf8'
       await s.uploadNow();
       return (be.stored.get(A)?.throughSeq ?? -1) >= 2 && (be.stored.get(B)?.throughSeq ?? -1) >= 2;
     }, 'uploaded');
-    // Laid out at 23:59:58 on 7 December (the open block 1-7, today the 7th), each built after midnight.
-    fs.writeFileSync(clock, String(Date.parse('2026-12-07T23:59:58Z') - Date.now()));
+    // Laid out as 7 December is still today (the open block 1-7), just before 00:15, each built after it.
+    fs.writeFileSync(clock, String(Date.parse('2026-12-08T00:14:58Z') - Date.now()));
     const kinds: string[] = [];
     const callWorker = inner.index.call.bind(inner.index);
     inner.index.call = (ask, ms) => {
       const kind = (ask as { kind: string }).kind;
-      if (kind === 'buildStart' && !kinds.includes('buildStart')) fs.writeFileSync(clock, String(Date.parse('2026-12-08T00:00:30Z') - Date.now()));
+      if (kind === 'buildStart' && !kinds.includes('buildStart')) fs.writeFileSync(clock, String(Date.parse('2026-12-08T00:15:30Z') - Date.now()));
       kinds.push(kind);
       return callWorker(ask, ms);
     };
@@ -2317,10 +2633,10 @@ test('--keep: a later period failing says which periods\' files are there', asyn
     }, 'uploaded');
     const keep = path.join(tmpDir(), 'kept');
     fs.mkdirSync(keep, { mode: 0o700 });
-    fs.writeFileSync(path.join(keep, `${periodOf(plan(Date.now()), T0 + 60_000).t0}.0`), 'in the way');
+    fs.writeFileSync(path.join(keep, `${periodOf(plan(Date.now()), Date.UTC(2026, 9, 15)).t0}.0`), 'in the way');
     const r = await s.build({ keep });
     assert.ok('failed' in r, JSON.stringify(r));
-    assert.match(r.failed, /none of this period's were kept \(after 1 period built; the files of 2026-10-01\.\.2026-11-01 are in /);
+    assert.ok(r.failed.includes(`none of this period's were kept (after 1 period built; the files of ${periodSpan(periodOf(plan(Date.now()), T0 + 60_000))} are in `), r.failed);
     assert.equal(buildExit(r), 1);
   } finally {
     await s.close();
@@ -2349,7 +2665,7 @@ test("--keep: a later period throwing still says which periods' files are there"
       return nums(ids);
     };
     const keep = path.join(tmpDir(), 'kept');
-    await assert.rejects(s.build({ keep }), /Convex is unreachable \(the files of 2026-10-01\.\.2026-11-01 are in /);
+    await assert.rejects(s.build({ keep }), (e: Error) => e.message.includes(`Convex is unreachable (the files of ${periodSpan(periodOf(plan(Date.now()), T0 + 60_000))} are in `));
   } finally {
     await s.close();
   }
@@ -2391,76 +2707,6 @@ ArchiveIndex.prototype.exclude = function (id) {
     await s.close();
   }
 });
-
-// The end of a build: the private sweep, then the look at the folders
-// that's due waited for, and the values sent with the end, in that order.
-for (const what of ['a thread made private while the values settle', 'a look at the folders due at the end, finding a new value'] as const) {
-  test(`tb archive build's end: ${what} is seen, and the build is thrown away and run again`, async () => {
-    const home = tmpDir();
-    const threadsDir = path.join(home, 'threads');
-    const V3 = 'Vq3kP7wM2xR9tL4nB8zJ';
-    new Thread(threadsDir, A).add(user(`alpha ${V3}`), turnEnd);
-    new Thread(threadsDir, B).add(user('bravo words'), turnEnd);
-    const known = new KnownValues({ env: {}, folders: false });
-    const recs = new Map<string, IndexedThread>([[A, meta(A)], [B, meta(B)]]);
-    const be = new FakeBackend();
-    // Set once the snapshot is taken (the numbers are asked for right after it).
-    let armed = false;
-    let ends = 0;
-    const privateNow = new Set<string>();
-    const api: ArchiveTextBackend = { ...be.api, runnerId: 'laptop000001', nums: async (ids) => ((armed = true), ids.map((threadId) => ({ threadId, num: threadId === A ? 1 : 2 }))) };
-    let looking: Promise<void> | undefined;
-    const realSettled = known.settled.bind(known);
-    known.settled = async (ms) => {
-      if (armed && what === 'a thread made private while the values settle') {
-        armed = false;
-        ends++;
-        privateNow.add(B);
-      }
-      await looking;
-      return realSettled(ms);
-    };
-    known.refreshIfDue = () => {
-      if (!armed || what !== 'a look at the folders due at the end, finding a new value') return;
-      armed = false;
-      ends++;
-      looking = new Promise<void>((r) => setTimeout(r, 50)).then(() => known.adopt([V3]));
-    };
-    const s = new ArchiveSearch({
-      home,
-      log: nullLogger,
-      on: () => true,
-      known,
-      scrub: (t) => t,
-      threads: () => [...recs.values()].filter((t) => !privateNow.has(t.id)),
-      thread: (id) => recs.get(id),
-      isPrivate: (id) => privateNow.has(id),
-      ids: () => [...recs.keys()],
-      text: { backend: () => api, sha256: (x) => crypto.createHash('sha256').update(x).digest('hex') },
-      limits: { tickMs: 3_600_000 },
-    });
-    try {
-      s.start();
-      await until(async () => {
-        await s.uploadNow();
-        return (be.stored.get(A)?.throughSeq ?? -1) >= 2 && (be.stored.get(B)?.throughSeq ?? -1) >= 2;
-      }, 'uploaded');
-      const keep = path.join(tmpDir(), 'kept');
-      const r = await s.build({ keep });
-      assert.equal(ends, 1);
-      assert.ok('periods' in r, JSON.stringify(r));
-      const p = r.periods.find((x) => !x.empty)!;
-      const seg = await SegmentReader.open(partsReader(async (part, start, end) => new Uint8Array(fs.readFileSync(path.join(keep, `${p.t0}.${part}`)).subarray(start, end))));
-      const hi = async (w: string) => [...((await seg.lookup(w))?.hi ?? [])];
-      if (what === 'a thread made private while the values settle') assert.deepEqual(await hi('bravo'), [], 'private by the end');
-      else assert.deepEqual(await hi(V3.toLowerCase()), [], 'learned by the end');
-      // A value learned that Convex's copy of A holds: A waits for the upload's redo.
-      if (what === 'a thread made private while the values settle') assert.deepEqual(await hi('alpha'), [1]);
-    } finally {
-      await s.close();
-    }
-  });
-}
 
 // ---- the stage 2 review's findings (docs/archive-search-plan.md, stage 2)
 
@@ -2586,7 +2832,7 @@ test('a runner key not allowed yet waits, plainly, with nothing tried; refused a
   assert.equal(u.status().state, 'notAllowed');
   assert.equal(u.status().error, undefined);
   assert.equal(be.calls.filter((c) => c === 'uploadUrl').length, 0);
-  assert.match(formatArchiveUpload(u.status()), /hasn't allowed this runner/);
+  assert.match(formatArchiveUpload(u.status()), /hasn't said this computer shares its threads/);
   // Allowed: on after its pause.
   be.allowed = true;
   clock.t += 16 * 60_000;
@@ -2699,6 +2945,154 @@ test('every drop due goes before anything is sent: at the cap a redo still goes,
   index.exclude(A);
   await u.run();
   assert.equal(be.stored.get(A), undefined, 'a private thread, while paused');
+});
+
+test("a computer sharing at its own allowance: no new text, drops still go, and tb status and what it tells the others say so", async () => {
+  const { index, threadsDir } = setup();
+  const [a, b] = [new Thread(threadsDir, A), new Thread(threadsDir, B)];
+  a.add(user('one'), user('two'), turnEnd);
+  index.catchUp(A);
+  const be = new FakeBackend();
+  const MiB = 1024 ** 2;
+  // The deployment has room for more; this computer hasn't (convex/archive.ts usageOf).
+  const held = { bytes: 100 * MiB, indexBytes: 100 * MiB };
+  be.usage = () => ({ ...held, files: 9, total: 900 * MiB, textTotal: 500 * MiB, limit: 10_240 * MiB, cap: 10_240 * MiB, allowance: 300 * MiB }) as ReturnType<FakeBackend['usage']>;
+  be.usageAlone = () => ({ ...be.usage(), taken: 0 }) as ReturnType<FakeBackend['usageAlone']>;
+  const clock = { t: T0 };
+  const u = uploader({ index, backend: () => be.api, clock });
+  await u.run();
+  assert.equal(be.stored.get(A)!.throughSeq, 3);
+  assert.match(formatArchiveUpload(u.status()), /100\.0 MiB of text and 100\.0 MiB of search index in use, of the 300\.0 MiB this computer may hold$/);
+  // Full: another thread's text waits, while a rewind takes its text out.
+  Object.assign(held, { indexBytes: 200 * MiB });
+  be.full = true;
+  b.add(user('not sent words'), turnEnd);
+  a.add({ type: 'thread.rewound', fromSeq: 2, toSeq: 3 });
+  for (const id of [A, B]) index.catchUp(id);
+  await u.run();
+  assert.ok(be.calls.includes('dropText 2'), be.calls.join());
+  assert.ok(![...be.texts(A).values()].includes('two'));
+  assert.equal(be.stored.has(B), false);
+  assert.equal(u.status().state, 'over');
+  assert.match(formatArchiveUpload(u.status()), /new text paused, as this computer's archive has reached what it may hold, .*re-sends and drops go on; .*300\.0 MiB this computer may hold$/);
+  // Its report says that thread can't all be found.
+  const report = reportOf(foundIn(index.proof([{ id: A, cuts: [] }, { id: B, cuts: [] }], [])!, () => false, () => false));
+  assert.ok(report.threads.some((t) => t.why === 'sending' && t.some.some((x) => x.id === B)), JSON.stringify(report));
+});
+
+test('tb status names the limit it is paused at, and what is in use of that one', () => {
+  const MiB = 1024 ** 2;
+  const line = (state: UploadStatus['state'], usage: Partial<ArchiveUsage>, more = false) => formatArchiveUpload({ state, ...(more ? { all: true } : {}), sent: 0, bytes: 0, behind: 1, skipped: 0, retryAt: 'later', usage: { bytes: 0, files: 1, indexBytes: 0, total: 0, textTotal: 0, limit: 1000 * MiB, cap: 1000 * MiB, allowance: 300 * MiB, ...usage } } as UploadStatus);
+  const [mine, all] = [/of the 300\.0 MiB this computer may hold$/, /of the archive's 1000\.0 MiB storage limit$/];
+  // The archive's text at its share, though more of this one's allowance is used, index and all.
+  const theirs = { bytes: 100 * MiB, indexBytes: 150 * MiB, textTotal: 450 * MiB, total: 600 * MiB };
+  assert.match(line('stopped', theirs), /backfill stopped, text is at 45% of the archive's limit or more/);
+  assert.match(line('stopped', theirs), all);
+  // This one's own text at its share, though more of the archive is used.
+  const own = { bytes: 135 * MiB, indexBytes: 5 * MiB, textTotal: 440 * MiB, total: 900 * MiB };
+  assert.match(line('stopped', own), /this computer's text is at 45% or more of what its archive may hold/);
+  assert.match(line('stopped', own), mine);
+  assert.match(line('over', { ...own, total: 1000 * MiB }), /paused at the archive's limit/);
+  assert.match(line('over', { ...own, total: 1000 * MiB }), all);
+  assert.match(line('up', own), mine);
+  // Past the margin for re-sends too: of the one there's less left of, which only the archive's limit can be raised of.
+  const past = { bytes: 10 * MiB, indexBytes: 0, total: 1065 * MiB, textTotal: 900 * MiB };
+  assert.match(line('over', past, true), /\(tb archive limits raises the limit\)/);
+  assert.match(line('over', past, true), all);
+  const mineToo = { bytes: 200 * MiB, indexBytes: 165 * MiB, total: 500 * MiB, textTotal: 300 * MiB };
+  assert.doesNotMatch(line('over', mineToo, true), /tb archive limits/);
+  assert.match(line('over', mineToo, true), mine);
+  // By what's left, as Convex refuses by it, not by how full each is: 1.5 MiB of its own, 2 MiB of the archive's.
+  const near = { bytes: 298.5 * MiB, limit: 450 * MiB, total: 448 * MiB, textTotal: 440 * MiB };
+  assert.match(line('over', near), /as this computer's archive has reached what it may hold/);
+});
+
+test('a computer allowed again asks what Convex still holds before it sends, whether or not it saw that it was off', async () => {
+  for (const saw of ['refused', 'twice', 'no']) {
+    const { index, threadsDir } = setup();
+    new Thread(threadsDir, A).add(user('one'), user('two'), turnEnd);
+    index.catchUp(A);
+    const be = new FakeBackend();
+    const clock = { t: T0 };
+    const u = uploader({ index, backend: () => be.api, clock });
+    await u.run();
+    assert.equal(be.stored.get(A)!.throughSeq, 3);
+    const more = () => {
+      new Thread(threadsDir, B).add(user('b one'), turnEnd);
+      index.catchUp(B);
+    };
+    // Switched off and cleared (archive.ts clearRunnerArchive).
+    be.allowed = false;
+    be.stored.clear();
+    be.rows = [];
+    be.files.clear();
+    be.taken++;
+    if (saw === 'refused' || saw === 'twice') {
+      // As it finds out from new text of its.
+      more();
+      await u.run();
+      assert.equal(u.status().state, 'notAllowed');
+      assert.match(formatArchiveUpload(u.status()), /hasn't said this computer shares its threads \(tb runner archive on that Mac\)/);
+      clock.t += 16 * 60_000;
+      // Each look while it's off asks for its usage alone.
+      if (saw === 'twice') await u.run();
+      if (saw === 'twice') clock.t += 16 * 60_000;
+      assert.equal(be.stored.size, 0);
+      be.allowed = true;
+      await u.run();
+    } else {
+      // Off and on again between two looks: the next answer with its usage tells.
+      be.allowed = true;
+      more();
+      await u.run();
+      assert.ok(be.stored.has(B), saw);
+      clock.t += 1000;
+      await u.run();
+    }
+    assert.deepEqual([...be.texts(A)], [[1, 'one'], [2, 'two']], saw);
+    assert.ok(be.stored.has(B), saw);
+    const calls = be.marksCalls;
+    clock.t += 1000;
+    await u.run();
+    assert.equal(be.marksCalls, calls, 'heard of now');
+  }
+});
+
+test('a computer with nothing new to send, cleared and shared again meanwhile, sends it all again within a quarter of an hour of that', async () => {
+  for (const off of [2, 30]) {
+    const { index, threadsDir } = setup();
+    new Thread(threadsDir, A).add(user('one'), user('two'), turnEnd);
+    index.catchUp(A);
+    const be = new FakeBackend();
+    // On an allowance of its own (convex/archive.ts usageOf).
+    const { usage } = be;
+    be.usage = () => ({ ...usage.call(be), limit: 10 * be.limit });
+    const clock = { t: T0 };
+    const u = uploader({ index, backend: () => be.api, clock });
+    const minutes = async (n: number) => {
+      for (let i = 0; i < 2 * n; i++) {
+        clock.t += 30_000;
+        await u.run();
+      }
+    };
+    await u.run();
+    await minutes(5);
+    be.allowed = false;
+    be.stored.clear();
+    be.rows = [];
+    be.files.clear();
+    be.taken++;
+    await minutes(off);
+    assert.equal(be.stored.size, 0);
+    be.allowed = true;
+    await minutes(16);
+    assert.deepEqual([...be.texts(A)], [[1, 'one'], [2, 'two']], `off for ${off} minutes`);
+    // It asks for its usage alone, a few times an hour.
+    const [marks, asks] = [be.marksCalls, be.usageCalls];
+    await minutes(30);
+    assert.equal(be.marksCalls, marks);
+    assert.ok(be.usageCalls - asks <= 2, `${be.usageCalls - asks}`);
+  }
 });
 
 test('an index made again, with a value learned since the text went up: once Convex says what it holds, that text is looked at for it and redone', async () => {
@@ -3052,6 +3446,8 @@ test("an index made again under an uploader whose marks are cached: a stretch pa
     sent: (marks, doubt) => source(current).sent(marks, doubt),
     confirm: (marks, o) => source(current).confirm(marks, o),
     refusal: (id, r) => source(current).refusal(id, r),
+    findNamed: (after) => source(current).findNamed(after),
+    takeNamed: (most, not) => source(current).takeNamed(most, not),
   };
   const u = uploader({ index, backend: () => be.api, source: src });
   await u.run();
@@ -3285,6 +3681,280 @@ test("stage 1 pieces redacted by a pattern: a thread with no move-in note isn't 
   scanAll(up, known);
   assert.equal(stateOf(up, A)!.redo, undefined, 'its own text, built from those pieces');
   assert.equal(stateOf(up, B)!.redo, 1, "the other runner's: can't tell a pattern from a value, so dropped");
+});
+
+test('a thread a drop of which is still going on in Convex is left till the next look, not sent over and over', async () => {
+  const { index, threadsDir } = setup();
+  const t = new Thread(threadsDir, A);
+  t.add(user('one'), user('two'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  let going = true;
+  const add = be.addText.bind(be);
+  be.addText = async (a) => (going ? (be.calls.push('addText'), { stale: true, throughSeq: -1, going }) : add(a));
+  const u = uploader({ index, backend: () => be.api });
+  for (let n = 1; n <= 2; n++) {
+    await u.run();
+    assert.equal(be.calls.filter((c) => c.startsWith('addText')).length, n);
+  }
+  going = false;
+  await u.run();
+  assert.equal(be.stored.get(A)!.throughSeq, 2);
+});
+
+test('a drop in several calls is known by the number its first was given', async () => {
+  const { index, threadsDir } = setup();
+  const t = new Thread(threadsDir, A);
+  t.add(user('one'), user('two'), user('three'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  const calls: unknown[] = [];
+  const dropText: ArchiveTextBackend['dropText'] = async (...a) => {
+    const r = await be.api.dropText(...a);
+    calls.push('refused' in r ? r : r.taken);
+    return 'refused' in r || calls.length > 1 ? r : { ...r, more: true };
+  };
+  const u = uploader({ index, backend: () => ({ ...be.api, dropText }) });
+  await u.run();
+  t.add({ type: 'thread.rewound', fromSeq: 2, toSeq: 3 });
+  index.catchUp(A);
+  await u.run();
+  assert.deepEqual([calls, u.taken()], [[1, undefined], 1]);
+});
+
+test("after a switch-on, private threads are said to be gone only by the look that took the last of them out", async () => {
+  const { index } = setup();
+  const be = new FakeBackend();
+  // More than one look drops (50).
+  const ids = Array.from({ length: 60 }, (_, i) => `44444444-dddd-4000-8000-0000000000${String(i).padStart(2, '0')}`);
+  for (const id of ids) be.stored.set(id, { threadId: id, throughSeq: 1, rules: SCRUB_RULES_VERSION });
+  const u = uploader({ index, backend: () => be.api, excluded: () => ids.filter((id) => be.stored.has(id)) });
+  await u.run();
+  assert.deepEqual([be.stored.size, u.privateGone()], [10, false], 'the list of them not given yet either');
+  for (const id of ids) be.stored.set(id, { threadId: id, throughSeq: 1, rules: SCRUB_RULES_VERSION });
+  const again = uploader({ index, backend: () => be.api, excluded: () => ids.filter((id) => be.stored.has(id)) });
+  again.swept();
+  await again.run();
+  assert.deepEqual([be.stored.size, again.privateGone()], [10, false]);
+  await again.run();
+  assert.deepEqual([be.stored.size, again.privateGone()], [0, true]);
+});
+
+test('what was taken out of Convex is known of up to the first the index has not heard of; the marks say the rest', async () => {
+  const clock = { t: T0 };
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  be.taken = 4;
+  const u = uploader({ index, clock, backend: () => be.api });
+  u.tookOut(9);
+  assert.equal(u.taken(), undefined, 'nothing read yet');
+  await u.run();
+  assert.deepEqual([u.taken(), be.marksCalls], [4, 1]);
+  u.tookOut(5);
+  u.tookOut(7);
+  assert.equal(u.taken(), 5);
+  be.taken = 7;
+  u.tookOut(6);
+  assert.equal(u.taken(), 7);
+  // One never heard of: asked a minute on, not an hour.
+  u.tookOut(9);
+  be.taken = 8;
+  await u.run();
+  assert.deepEqual([u.taken(), be.marksCalls], [7, 1]);
+  clock.t += 60_000;
+  await u.run();
+  assert.deepEqual([u.taken(), be.marksCalls], [9, 2], 'what it had heard past that counts too');
+  u.tookOut(undefined);
+  clock.t += 60_000;
+  await u.run();
+  // As Convex has it, if that's less: its count was begun again.
+  assert.deepEqual([u.taken(), be.marksCalls], [8, 3]);
+});
+
+test('what was taken out while the marks are read, or with no answer that says which: known of, or asked about a minute on', async () => {
+  const clock = { t: T0 };
+  const { index, threadsDir } = setup();
+  const t = new Thread(threadsDir, A);
+  t.add(user('one'), user('two'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  be.taken = 5;
+  let during: (() => void) | undefined;
+  let fail = false;
+  const api = () => ({
+    ...be.api,
+    marks: async () => {
+      const page = await be.marksPage();
+      during?.();
+      during = undefined;
+      if (fail) throw new Error('fetch failed');
+      return page;
+    },
+    dropText: async (id: string, from: number, keep?: boolean) => {
+      const r = await be.dropText(id, from, keep);
+      if (fail) throw new Error('fetch failed');
+      return r;
+    },
+  });
+  const u = uploader({ index, clock, backend: api });
+  await u.run();
+  assert.equal(u.taken(), 5);
+  // A put took some out just after the first page was read.
+  const reread = async (f: () => void) => {
+    during = f;
+    clock.t += 61 * 60_000;
+    await u.run();
+  };
+  await reread(() => u.tookOut(6));
+  assert.equal(u.taken(), 6);
+  await reread(() => (u.tookOut(6), u.tookOut(8)));
+  assert.equal(u.taken(), 6, 'not the one it has not heard of');
+  be.taken = 8;
+  let calls = be.marksCalls;
+  clock.t += 60_000;
+  await u.run();
+  assert.deepEqual([u.taken(), be.marksCalls], [8, calls + 1]);
+  // One they have already asks for nothing.
+  await reread(() => u.tookOut(8));
+  calls = be.marksCalls;
+  clock.t += 60_000;
+  await u.run();
+  assert.deepEqual([u.taken(), be.marksCalls], [8, calls]);
+  // No answer to one, as they're read: once more a minute on.
+  await reread(() => u.tookOut(undefined));
+  calls = be.marksCalls;
+  clock.t += 60_000;
+  await u.run();
+  assert.equal(be.marksCalls, calls + 1);
+  // A drop whose answer is lost was counted all the same.
+  index.catchUp(A, [{ from: 2, to: 2 }]);
+  fail = true;
+  await u.run();
+  assert.deepEqual([be.taken, u.taken()], [9, 8]);
+  fail = false;
+  clock.t += 60 * 60_000 - 1;
+  calls = be.marksCalls;
+  await u.run();
+  assert.deepEqual([be.marksCalls, u.taken()], [calls + 1, be.taken]);
+  // Asked about, and Convex too busy to say: once more after the wait, not an hour on.
+  u.tookOut(undefined);
+  during = () => {
+    throw Object.assign(new Error('busy'), { data: { kind: 'retryLater' } });
+  };
+  clock.t += 60_000;
+  await u.run();
+  calls = be.marksCalls;
+  clock.t += 20 * 60_000;
+  await u.run();
+  assert.equal(be.marksCalls, calls + 1);
+});
+
+test("a drop's first page out, and Convex too busy for the next: which taking out that was is asked for", async () => {
+  const clock = { t: T0 };
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'), user('two'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  let busy = false;
+  let pages = 0;
+  const dropText = async (id: string, from: number, keep?: boolean) => {
+    if (busy && pages++) {
+      busy = false;
+      throw Object.assign(new Error('busy'), { data: { kind: 'retryLater' } });
+    }
+    return { ...(await be.dropText(id, from, keep)), ...(busy ? { more: true } : {}) };
+  };
+  const u = uploader({ index, clock, backend: () => ({ ...be.api, dropText }) });
+  await u.run();
+  index.catchUp(A, [{ from: 2, to: 2 }]);
+  busy = true;
+  await u.run();
+  assert.deepEqual([pages, be.taken, u.taken()], [2, 1, 0]);
+  const calls = be.marksCalls;
+  clock.t += 20 * 60_000;
+  await u.run();
+  assert.deepEqual([be.marksCalls, u.taken()], [calls + 1, be.taken]);
+});
+
+test('what was taken out while the marks are read for the first time is known of, and asked about when it isn\'t said which', async () => {
+  const clock = { t: T0 };
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'));
+  index.catchUp(A);
+  for (const n of [6, undefined]) {
+    const be = new FakeBackend();
+    be.taken = 5;
+    let first = true;
+    const marks = async () => {
+      const page = await be.marksPage();
+      if (first) u.tookOut(n);
+      first = false;
+      return page;
+    };
+    const u: ArchiveUploader = uploader({ index, clock, backend: () => ({ ...be.api, marks }) });
+    await u.run();
+    assert.equal(u.taken(), n ?? 5);
+    clock.t += 60_000;
+    await u.run();
+    assert.equal(be.marksCalls, n ? 1 : 2);
+  }
+});
+
+test("a private thread's text dropped in pages: each page's number is known of", async () => {
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  let pages = 0;
+  const u = uploader({ index, backend: () => ({ ...be.api, dropText: async (id, from, keep) => ({ ...(await be.dropText(id, from, keep)), ...(++pages < 3 ? { more: true } : {}) }) }) });
+  await u.run();
+  index.exclude(A);
+  await u.run();
+  assert.deepEqual([pages, be.taken, u.taken()], [3, 3, 3]);
+});
+
+test("a thread made private takes a number too, known of once its text is dropped", async () => {
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'));
+  index.catchUp(A);
+  const be = new FakeBackend();
+  const u = uploader({ index, backend: () => be.api });
+  await u.run();
+  index.exclude(A);
+  await u.run();
+  assert.deepEqual([be.stored.size, be.taken, u.taken()], [0, 1, 1]);
+});
+
+test("Convex is told once of a thread that came here in a move when its mark doesn't say so, with when; a failure holds nothing up", async () => {
+  const clock = { t: T0 };
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('theirs'), { type: 'system.note', text: 'Moved from Laptop to Mini, in /x.' }, user('here now'));
+  new Thread(threadsDir, B).add(user('always here'));
+  for (const id of [A, B]) index.catchUp(id);
+  const be = new FakeBackend();
+  const told: { threadId: string; at: number }[][] = [];
+  let fail = true;
+  const u = uploader({ index, clock, backend: () => ({ ...be.api, movedIn: async (list) => (told.push(list), fail ? Promise.reject(new Error('no')) : undefined) }) });
+  await u.run();
+  assert.equal(told.length, 0, 'no mark yet');
+  await u.run();
+  await u.run();
+  assert.equal(told.length, 1);
+  assert.deepEqual(told[0]!.map((t) => t.threadId), [A]);
+  assert.equal(told[0]![0]!.at, T0 + 2 * 60_000, "the move's own note");
+  assert.equal(stateOf(index, B)!.movedAt, undefined);
+  fail = false;
+  clock.t += 61 * 60_000;
+  await u.run();
+  assert.equal(told.length, 2, 'not taken: after the next read of the marks');
+  be.stored.set(A, { ...be.stored.get(A)!, moved: true });
+  const { api } = be;
+  const said = uploader({ index, clock, backend: () => ({ ...api, marks: async () => ({ ...(await be.marksPage()), marks: [...be.stored.values()] }), movedIn: async (list) => void told.push(list) }) });
+  await said.run();
+  await said.run();
+  assert.equal(told.length, 2, 'it says so');
 });
 
 test("a stale answer: what Convex holds is vouched for by none of it, even below what the index had recorded sending", async () => {
@@ -3780,7 +4450,7 @@ test('a rewind with a seq below 0 redoes from 0, and the next look drops from th
 
 // ---- stage 3: the limit (API 152)
 
-test('past 65% of the limit the backfill stops while a live thread goes on, says so, and goes on once the limit is raised', async () => {
+test('past 45% of the limit the backfill stops while a live thread goes on, says so, and goes on once the limit is raised', async () => {
   const clock = { t: T0 };
   const { index, threadsDir } = setup();
   new Thread(threadsDir, B).add(user('from before'), user('old'));
@@ -3797,8 +4467,9 @@ test('past 65% of the limit the backfill stops while a live thread goes on, says
   assert.ok(be.stored.has(A), 'the live thread went');
   assert.ok(!be.stored.has(B) && !be.asked.includes(B), 'the backfill stopped, not even asked about');
   assert.equal(u.status().state, 'stopped');
-  assert.match(formatArchiveUpload(u.status()), /backfill stopped at 65%/);
-  assert.match(formatArchiveUpload(u.status()), /MiB of the archive's 0\.0 MiB text limit in use/);
+  assert.match(formatArchiveUpload(u.status()), /backfill stopped, text is at 45% of the archive's limit or more/);
+  assert.match(formatArchiveUpload({ state: 'up', sent: 1, bytes: 0, behind: 0, usage: { bytes: 0, files: 0, total: 3 * 1024 ** 2, textTotal: 1024 ** 2, limit: 9 * 1024 ** 2, cap: 9 * 1024 ** 2, allowance: 0 } }), /; 1\.0 MiB of text and 2\.0 MiB of search index in use, of the archive's 9\.0 MiB storage limit$/);
+  assert.match(formatArchiveUpload(u.status()), /MiB of the archive's 0\.0 MiB storage limit in use/);
   const reads = be.marksCalls;
   // The owner raises the limit: seen at the next read of the usage (not every mark), within PAUSE_MS.
   be.limit = 7000;
@@ -3810,6 +4481,18 @@ test('past 65% of the limit the backfill stops while a live thread goes on, says
   assert.ok(be.stored.has(B), 'the backfill goes on');
   assert.equal(u.status().state, 'up');
   assert.deepEqual([be.marksCalls, be.usageCalls], [reads, 1]);
+});
+
+test("S7: the backfill goes by the text alone: a search index as big as it doesn't hold it up", async () => {
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, B).add(user('from before'));
+  index.catchUp(B);
+  const be = new FakeBackend();
+  Object.assign(be, { total: 300, index: 380, limit: 700 });
+  const u = uploader({ index, backend: () => be.api });
+  await u.run();
+  assert.ok(be.stored.has(B));
+  assert.equal(u.status().state, 'up');
 });
 
 test('at the limit new text pauses while a redo drops and goes again up to its high; past high waits with the rest', async () => {
@@ -3900,7 +4583,7 @@ test('against a 151 backend: no high, a drop to the start forgets the mark and i
   assert.equal(u.status().state, 'over');
 });
 
-test('tb archive limits reads a size as the owner writes it, and says the limit, the use and the 65% line', () => {
+test('tb archive limits reads a size as the owner writes it, and says the limit, the use and where each part stops', () => {
   const G = 1024 ** 3;
   assert.deepEqual(['10G', '650M', '650MiB', '1.5g', '2048', ' 1 T '].map(parseSize), [10 * G, 650 * 1024 ** 2, 650 * 1024 ** 2, 1.5 * G, 2048, 1024 * G]);
   for (const bad of ['', 'ten', '10X', '-1G', '1e9', '10ib', '10 iB', 'G']) assert.equal(parseSize(bad), undefined, bad);
@@ -3908,7 +4591,10 @@ test('tb archive limits reads a size as the owner writes it, and says the limit,
   const text = formatArchiveLimits({ text: 650 * 1024 ** 2, isDefault: true, textTotal: 455 * 1024 ** 2, min: 64 * 1024 ** 2, max: 1024 * G });
   assert.match(text, /650 MiB \(the default\)/);
   assert.match(text, /455 MiB \(70%\)/);
-  assert.match(text, /backfill stops at 65% \(422\.5 MiB\)/);
+  assert.match(text, /backfill stops with text at 45% \(292\.5 MiB\)\. .*new index stops at 92% \(85% for weeks before this one\)/);
+  // A backend that says the index too.
+  const both = formatArchiveLimits({ text: 650 * 1024 ** 2, isDefault: true, textTotal: 455 * 1024 ** 2, indexTotal: 65 * 1024 ** 2, min: 64 * 1024 ** 2, max: 1024 * G });
+  assert.match(both, /^in use: 520 MiB \(80%\): 455 MiB of text, 65 MiB of search index$/m);
 });
 
 // ---- stage 3 A1 review: drops Convex refuses, re-sends at the route, the margin
@@ -4296,7 +4982,7 @@ test("every answer of Convex's reaches the index (confirm): an ok with its stret
   await u.run();
   assert.deepEqual(index.confirmedOf(A), { through: 3, high: 3, rev: 1, holes: [] });
   assert.equal(index.dirtyPeriods().length, 1, "the ok's stretch");
-  index.db.exec('DELETE FROM dirt');
+  index.db.exec('DELETE FROM dirt; DELETE FROM dirt_hour');
   a.add(user('four'));
   index.catchUp(A);
   lose = true;
@@ -4384,7 +5070,7 @@ test('a re-send answered stale while new text waits asks again at once, not at t
   assert.equal(be.stored.get(A)!.throughSeq, 6, be.calls.join());
 });
 
-test('the backfill stops as soon as an answer says 65%, not a few stretches later', async () => {
+test('the backfill stops as soon as an answer says 45%, not a few stretches later', async () => {
   const { index, threadsDir } = setup();
   const b = new Thread(threadsDir, B);
   for (let i = 0; i < 8; i++) b.add(user(`old event ${i} ${'x'.repeat(200)}`));
@@ -4392,13 +5078,13 @@ test('the backfill stops as soon as an answer says 65%, not a few stretches late
   const be = new FakeBackend();
   be.stored.set(B, { threadId: B, throughSeq: -1, rules: SCRUB_RULES_VERSION });
   be.limit = 100_000;
-  be.total = 64_999;
+  be.total = 44_999;
   be.grow = true;
   await uploader({ index, backend: () => be.api, limits: { chunkChars: 1 } }).run();
   assert.equal(be.calls.filter((c) => c.startsWith('addText')).length, 1);
 });
 
-test('against a 151 backend the backfill has no 65% stop', async () => {
+test('against a 151 backend the backfill has no stop', async () => {
   const { index, threadsDir } = setup();
   new Thread(threadsDir, B).add(user('from before'));
   index.catchUp(B);
@@ -4449,6 +5135,29 @@ test('marks cut off at MARK_PAGES vouch for nothing: a redo of a thread never se
   // A runner with more marks than the runner reads.
   await uploader({ index, backend: () => ({ ...api, marks: async () => ({ ...(await api.marks()), next: 'more' }) }) }).run();
   assert.ok(be.calls.includes('dropText 1'), be.calls.join());
+});
+
+test("Convex holding marks of more threads than are read at once is said, once in the log and in the status, until they're all read", async () => {
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'));
+  index.catchUp(A);
+  const { api } = new FakeBackend();
+  const clock = { t: T0 };
+  let [last, page] = [Infinity, 0];
+  const many = async () => ({ ...(await api.marks()), taken: page, marks: [{ threadId: `t${page++}`, throughSeq: 1 }], ...(page >= last ? {} : { next: 'more' }) });
+  const said: string[] = [];
+  const u = uploader({ index, backend: () => ({ ...api, marks: many }), clock, log: { ...nullLogger, warn: (m: string) => void said.push(m) } });
+  await u.run();
+  assert.deepEqual([page, u.status().tooManyMarks, index.marksRead(), u.taken()], [400, 400, false, undefined]);
+  clock.t += 2 * 3600_000;
+  await u.run();
+  assert.equal(page, 800);
+  assert.equal(said.filter((m) => m.includes('more threads than are read at once')).length, 1);
+  last = 802;
+  clock.t += 2 * 3600_000;
+  await u.run();
+  // What had been taken out as the first page was read, not the last.
+  assert.deepEqual([page, u.status().tooManyMarks, index.marksRead(), u.taken()], [802, undefined, true, 800]);
 });
 
 test("a stretch whose uploads are gone before it's recorded is that thread's fault, not the look's", async () => {
@@ -4738,58 +5447,13 @@ test('a thread whose last line is half written is built on the first try', async
   }
 });
 
-test("the wait to end answers at its limit while the pump sleeps after a look that threw (30 s), and its worker isn't ended as stuck", async () => {
-  // While `look-throw` is marked: a look is due, and its every step throws.
-  const looksAt = new URL('../../src/archive-looks.ts', import.meta.url).href;
-  const c = await twoUploaded(
-    { limits: { buildSettleMs: 300, stuckMs: 3000 } },
-    `const { Looks } = await import('${looksAt}');
-const due = Looks.prototype.due;
-const step = Looks.prototype.step;
-Looks.prototype.due = function () { return fs.existsSync(M + '/look-throw') || due.call(this); };
-Looks.prototype.step = function (ms) {
-  if (fs.existsSync(M + '/look-throw')) throw new Error('a look that threw');
-  return step.call(this, ms);
-};`,
-  );
-  const side = c.inner.index as unknown as { post: (ask: unknown) => void };
-  try {
-    let asked = 0;
-    let answer: unknown;
-    let answeredIn = -1;
-    const callWorker = c.inner.index.call.bind(c.inner.index);
-    c.inner.index.call = <T,>(ask: unknown, ms: number): Promise<T> => {
-      const p = callWorker<T>(ask, ms);
-      if ((ask as { kind: string }).kind !== 'buildSettle' || asked++) return p;
-      const t0 = Date.now();
-      return p.then((v) => ((answer = v), (answeredIn = Date.now() - t0), v));
-    };
-    c.before.set('buildSettle', () => {
-      // A live and getting nowhere, so the pump gives the look its turn, which throws and sleeps.
-      c.mark('stall');
-      c.mark('look-throw');
-      side.post({ kind: 'update', threads: [{ id: A, cuts: [] }] });
-    });
-    // Seen; the rest of the build would wait out the sleep.
-    c.before.set('buildEnd', () => c.s.close());
-    await c.s.build({ keep: c.keep }).catch(() => undefined);
-    // An answer, not the call's time limit ending the worker as stuck.
-    assert.deepEqual(answer, { settled: false }, 'answered at its limit');
-    assert.ok(answeredIn < 2500, `${answeredIn} ms`);
-  } finally {
-    c.unmark('stall');
-    c.unmark('look-throw');
-    await c.s.close();
-  }
-});
-
 test("a build's end whose check throws still takes its temp files away", async () => {
   const c = await twoUploaded(
     {},
-    `const cleanForEnd = ArchiveIndex.prototype.cleanForEnd;
-ArchiveIndex.prototype.cleanForEnd = function (id, cuts) {
+    `const buildMark = ArchiveIndex.prototype.buildMark;
+ArchiveIndex.prototype.buildMark = function () {
   if (fs.existsSync(M + '/end-throw')) throw new Error('database disk image is malformed');
-  return cleanForEnd.call(this, id, cuts);
+  return buildMark.call(this);
 };`,
   );
   const dir = path.join(c.home, 'archive-search', 'build');
@@ -4804,33 +5468,6 @@ ArchiveIndex.prototype.cleanForEnd = function (id, cuts) {
     assert.deepEqual(fs.existsSync(dir) ? fs.readdirSync(dir) : [], []);
   } finally {
     c.unmark('end-throw');
-    await c.s.close();
-  }
-});
-
-test("(d) a draining runner's thread whose cuts changed in its thread.json (no event heard) is caught at the end", async () => {
-  const c = await twoUploaded({ kept: () => [A] });
-  try {
-    // Its record read afresh from disk each time, as main.ts's keptThread does.
-    c.before.set('buildSettle', () => cutA(c));
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-  } finally {
-    await c.s.close();
-  }
-});
-
-test("(d) a thread made private while the minute's sweep is under way is still taken out by the end's own sweep", async () => {
-  const c = await twoUploaded();
-  const x = c.inner as unknown as { sweeping: boolean; excluded: Set<string> };
-  try {
-    c.before.set('buildSettle', () => {
-      x.sweeping = true;
-      c.privateNow.add(A);
-    });
-    await leftOutA(c, await c.s.build({ keep: c.keep }));
-    assert.ok(x.excluded.has(A), 'out for good');
-  } finally {
-    x.sweeping = false;
     await c.s.close();
   }
 });
@@ -5108,7 +5745,7 @@ test('a flush excludes a thread private now even while its record is still retur
   }
 });
 
-test("a thread with unread bytes in its file as the period starts is left out at the snapshot: built on the first try", async () => {
+test("S5: an active thread, unread bytes in its file as the period starts, is built on the first try, to what Convex holds of it", async () => {
   const c = await twoUploaded();
   try {
     await idle(c);
@@ -5116,7 +5753,8 @@ test("a thread with unread bytes in its file as the period starts is left out at
     c.a.add(agent('more alpha'));
     const r = await c.s.build({ keep: c.keep });
     assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
-    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), []);
+    assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
+    assert.deepEqual(await wordIn(c.keep, r, 'more'), [], 'not read, nor in Convex');
     assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
   } finally {
     await c.s.close();
@@ -5225,7 +5863,7 @@ test('a private thread never indexed is excluded with nothing for Convex to clea
 });
 
 for (const how of ['gone', 'replaced'] as const) {
-  test(`a thread whose file is ${how} as the period starts is left out at the snapshot: built on the first try`, async () => {
+  test(`S5: a thread whose file is ${how} as the period starts is built on the first try, from what Convex holds of it`, async () => {
     const c = await twoUploaded();
     try {
       await idle(c);
@@ -5237,32 +5875,13 @@ for (const how of ['gone', 'replaced'] as const) {
       }
       const r = await c.s.build({ keep: c.keep });
       assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
-      assert.deepEqual(await wordIn(c.keep, r, 'alpha'), []);
+      assert.deepEqual(await wordIn(c.keep, r, 'alpha'), [1]);
       assert.deepEqual(await wordIn(c.keep, r, 'bravo'), [2]);
     } finally {
       await c.s.close();
     }
   });
 }
-
-test('a period with every thread left out writes no segment, says it is empty, and stays dirty', async () => {
-  const c = await twoUploaded();
-  try {
-    await idle(c);
-    // Written, not heard and not read: both left out at the snapshot.
-    c.a.add(agent('more alpha'));
-    c.b.add(agent('more bravo'));
-    const r = await c.s.build({ keep: c.keep });
-    assert.ok('periods' in r && r.total!.retried === 0, JSON.stringify(r));
-    const p = r.periods.find((x) => x.t0 <= T0 && (x.t1 === null || T0 < x.t1));
-    assert.ok(p?.empty, JSON.stringify(r));
-    assert.ok(!fs.existsSync(path.join(c.keep, `${p.t0}.0`)), 'no segment');
-    const dirty = await c.inner.index.call<{ t0: number }[]>({ kind: 'buildPlan' }, 10_000);
-    assert.ok(dirty.some((x) => x.t0 === p.t0), 'still to build');
-  } finally {
-    await c.s.close();
-  }
-});
 
 test("read_thread of a thread moved to another folder while it waits: that folder's secrets are waited for, then it's caught up", async () => {
   const c = await twoUploaded();
@@ -6707,7 +7326,7 @@ test('S1b: the worker lets go of what a rebuild kept for a thread its first list
     await until(() => {
       const d = db();
       try {
-        return (d.prepare("SELECT value FROM meta WHERE key = 'format'").get() as { value: string }).value !== 'old' && Boolean(d.prepare('SELECT 1 FROM threads WHERE id = ? AND size >= 0').get(A));
+        return !['old', 'rebuilding'].includes((d.prepare("SELECT value FROM meta WHERE key = 'format'").get() as { value: string }).value) && Boolean(d.prepare('SELECT 1 FROM threads WHERE id = ? AND size >= 0').get(A));
       } catch {
         // Its tables dropped and not made again yet.
         return false;
@@ -7383,6 +8002,32 @@ const scanNext = ArchiveIndex.prototype.scanNext;
 ArchiveIndex.prototype.scanNext = function (...a) {
   return fs.existsSync(M + '/hold') ? undefined : scanNext.apply(this, a);
 };`;
+// The worker's clock an hour on as its first backfill slice ends (a Mac asleep, say).
+const JUMP = `const realNow = Date.now;
+let jumped = 0;
+Date.now = () => realNow() + jumped;
+const catchUp = ArchiveIndex.prototype.catchUp;
+ArchiveIndex.prototype.catchUp = function (...a) {
+  const r = catchUp.apply(this, a);
+  jumped ||= 3600_000;
+  return r;
+};`;
+
+test('S7: the clock jumping as a thread is read in (a Mac asleep) does not leave the others unread as long again', async () => {
+  const home = tmpDir();
+  const threads = [A, B].map((id) => new Thread(path.join(home, 'threads'), id));
+  for (const t of threads) t.add(user('marmot words'));
+  const known = new KnownValues({ env: {}, folders: false });
+  known.adopt([LATER]);
+  const { s } = patchedSearch(home, [A, B], known, JUMP);
+  try {
+    s.start();
+    await until(() => threads.every((t) => readWhole(home, t.file, t.id)), 'both read');
+  } finally {
+    await s.close();
+  }
+});
+
 const MOVED_IN = { type: 'system.note', text: 'Moved from Laptop to Mini, in /x.' } as unknown as Ev;
 
 for (const how of ['a value known as it went in, forgotten before the look', "a value cut off at a call's input field's end, not the text's"] as const) {
@@ -7522,10 +8167,12 @@ test("S1b: a rebuild's format is one no runner takes, so an older one builds afr
 
 // The index worker on its own, asked as ArchiveSearch asks it: each call's answer.
 function bareWorker(script: URL = new URL('../../src/archive-worker.ts', import.meta.url)) {
-  const w = new Worker(script, { workerData: { role: 'index' }, execArgv: [] });
+  const w = startWorker(script, { workerData: { role: 'index' }, execArgv: [] });
   let next = 1;
   const waits = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
-  w.on('message', (m: { id?: number; ok?: boolean; value?: unknown; error?: string }) => {
+  const logs: string[] = [];
+  w.on('message', (m: { id?: number; ok?: boolean; value?: unknown; error?: string; log?: string }) => {
+    if (m.log) logs.push(m.log);
     const r = m.id ? waits.get(m.id) : undefined;
     if (!r) return;
     waits.delete(m.id!);
@@ -7540,7 +8187,13 @@ function bareWorker(script: URL = new URL('../../src/archive-worker.ts', import.
         w.postMessage({ ...ask, id });
       }),
     post: (ask: Record<string, unknown>) => w.postMessage({ ...ask, id: 0 }),
-    close: () => w.terminate(),
+    logs,
+    // Its exit code: 0 when it left by itself.
+    close: async (ms?: number) => {
+      const code = new Promise<number>((r) => w.once('exit', r));
+      await endWorker(w, ms);
+      return code;
+    },
   };
 }
 
@@ -7561,6 +8214,94 @@ test("S1b: a rebuild's last slice (the old tables dropped, the index opened) is 
   } finally {
     await w.close();
   }
+});
+
+// Each deflate, or exclude, takes a while, and the third says so.
+const slowly = (mark: string) => `import zlib from 'node:zlib';
+import { workerData } from 'node:worker_threads';
+let n = 0;
+for (const [on, name] of [[zlib, 'deflateRawSync'], [ArchiveIndex.prototype, 'exclude']]) {
+  const f = on[name];
+  on[name] = function (...a) {
+    if (++n === 3) fs.writeFileSync(${JSON.stringify(mark)}, '');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    return f.apply(this, a);
+  };
+}`;
+const N = 400;
+for (const what of ['a rebuild carries its old rows', 'private threads are taken out', "a thread's one event is read in"] as const) {
+  test(`an index worker asked to go while ${what} leaves part way, by itself, and the next goes on from there`, async () => {
+    const home = tmpDir();
+    const threadsDir = path.join(home, 'threads');
+    const dbFile = path.join(home, 'archive-search', 'index.db');
+    const mark = path.join(home, 'mark');
+    if (what.startsWith('a rebuild')) olderIndex(home, N, false);
+    if (what.startsWith('a thread')) {
+      // Pieces of 1 MiB each.
+      const t = new Thread(threadsDir, A);
+      fs.writeFileSync(path.join(threadsDir, A, 'blobs', 'b.txt'), 'some words of it '.repeat((40 * 1024 * 1024) / 17));
+      t.add(call('r', 'Bash', { command: 'cat b' }), result('r', 'x', { truncated: true, blobPath: '/x/b.txt' }), turnEnd);
+    }
+    const exclude = what.startsWith('private') ? Array.from({ length: N }, (_, i) => `44444444-dddd-4000-8000-${String(i).padStart(12, '0')}`) : [];
+    const w = bareWorker(patchedWorker(slowly(mark)));
+    w.post({ kind: 'values', values: [] });
+    // Each call with all the time it wants.
+    let answered = false;
+    const init = (async () => {
+      let got = await w.call<{ more?: true }>({ kind: 'init', dbFile, threadsDir, exclude, excludeMs: 600_000 });
+      while (got.more) got = await w.call({ kind: 'initMore' });
+      answered = true;
+    })();
+    if (what.startsWith('a thread')) {
+      await init;
+      w.post({ kind: 'threads', threads: [{ id: A, cuts: [] }] });
+    }
+    await until(() => fs.existsSync(mark), 'at it');
+    assert.equal(await w.close(600_000), 0, 'left by itself');
+    assert.deepEqual(w.logs, [], 'no thread of its own at fault');
+    assert.equal(answered, what.startsWith('a thread'), 'never told it was done');
+    const db = new DatabaseSync(dbFile, { readOnly: true });
+    const count = (from: string) => (db.prepare(`SELECT count(*) AS c FROM ${from}`).get() as { c: number }).c;
+    if (what.startsWith('a rebuild')) {
+      const kept = count('kept_text');
+      assert.ok(kept >= 2 && kept < N, `${kept} carried`);
+      assert.notEqual(count("meta WHERE key = 'carryAt'"), 0, 'how far, kept with them');
+    } else if (exclude.length) assert.ok(count('excluded') >= 2 && count('excluded') < N, `${count('excluded')} out`);
+    else assert.equal(count('rows'), 0, 'no half of an event');
+    db.close();
+    const next = openIndex(dbFile, threadsDir, new KnownValues({ env: {}, folders: false }));
+    if (what.startsWith('a rebuild')) assert.equal(carriedFor(next, A).length, N);
+    while (!next.catchUp(A).done);
+    if (what.startsWith('a thread')) assert.ok(rowsOf(next, A).filter((r) => r.raw.length > 100_000).length >= 40);
+    next.close();
+  });
+}
+
+test('an index asked to go answers a search with what it has, and stops an event kept through a rebuild between two pieces', () => {
+  const { home, index, threadsDir, dbFile } = setup();
+  const t = new Thread(threadsDir, A);
+  t.add(...Array.from({ length: 30 }, (_, i) => user(`marmot ${i}`)));
+  fs.writeFileSync(path.join(threadsDir, A, 'blobs', 'b.txt'), `${SECRET} some words of it `.repeat(100_000));
+  t.add(call('r', 'Bash', { command: 'cat b' }), result('r', 'x', { truncated: true, blobPath: '/x/b.txt' }), turnEnd);
+  while (!index.catchUp(A).done);
+  index.db.exec("UPDATE rows SET frozen = 1; UPDATE meta SET value = 'old' WHERE key = 'format'");
+  const all = rowsOf(index, A).length;
+  index.close();
+  let left = Infinity;
+  const x = new ArchiveIndex({ dbFile, threadsDir, scrub: (s) => s, asked: () => left-- <= 0 });
+  // A few looks, then asked.
+  left = 40;
+  assert.throws(() => x.catchUp(A, [], 600_000), /asked to go/);
+  assert.equal(rowsOf(x, A).length, 0);
+  left = Infinity;
+  while (!x.catchUp(A).done);
+  assert.equal(rowsOf(x, A).length, all);
+  const search = () => x.search({ query: 'marmot', mode: 'ranked' });
+  assert.equal(search().cut, undefined);
+  left = 5;
+  assert.equal(search().cut, true);
+  x.close();
+  assert.ok(home);
 });
 
 test("S1b: what a rebuild keeps of a blob's piece masks a value learned since that runs across its cut, read with the piece next to it (a note of ours left as it is)", () => {
@@ -8035,6 +8776,7 @@ test("S1b: a note of ours in a kept event (the rest of a blob left out) is neith
   const rows = rowsOf(after, A).filter((r) => r.seq === 2);
   assert.equal(rows.at(-1)!.raw, note, 'put in as it was');
   assert.equal(after.search({ query: 'splitting' }).threads.length, 0, 'no words');
+  assert.deepEqual(after.search({ query: 'splitting' }).lost, [{ threadId: A, why: 'cut', n: 1 }], 'and said');
 });
 
 test("S1b: an event now withheld takes only its own kept text with it; the thread's other events keep theirs", () => {
@@ -8145,4 +8887,571 @@ test("S4b: a build whose nums call fails builds nothing and touches nothing: its
   } finally {
     await c.s.close();
   }
+});
+
+// ---- text sent before a command given as a tool's name was left out (archive-format.ts toolName), sent again once
+
+const COMMAND = "sed -n '1,20p' notes.txt";
+// The index as one from before it: which threads are to go again not known.
+function unlist(dbFile: string): void {
+  const db = new DatabaseSync(dbFile);
+  db.exec("PRAGMA busy_timeout = 5000; DELETE FROM meta WHERE key = 'named'; DELETE FROM named");
+  db.close();
+}
+const idOf = (i: number) => `${String(i).padStart(8, '0')}-aaaa-4000-8000-000000000001`;
+// `n` threads, the first the newest, each with a command as a tool's name at seq 3 and all of it in Convex.
+async function namedThreads(n: number, clock = { t: T0 }) {
+  const s = setup();
+  const ids = Array.from({ length: n }, (_, i) => idOf(i + 1));
+  const threads = ids.map((id, i) => {
+    const t = new Thread(s.threadsDir, id);
+    const ts = new Date(T0 + (n - i) * 3600_000).toISOString();
+    t.add(...[user('start'), agent('noted'), call('c', COMMAND, { command: COMMAND }), result('c', 'hi'), turnEnd].map((e) => ({ ...e, ts })));
+    s.index.catchUp(id);
+    return t;
+  });
+  const be = new FakeBackend();
+  const u = uploader({ index: s.index, backend: () => be.api, clock });
+  for (let i = 0; i < n; i++) await u.run();
+  assert.deepEqual(ids.map((id) => be.stored.get(id)?.throughSeq), ids.map(() => 5));
+  unlist(s.dbFile);
+  be.calls.length = 0;
+  return { ...s, ids, threads, be, u, clock };
+}
+const drops = (be: FakeBackend) => be.calls.filter((c) => c.startsWith('dropText'));
+const filesOf = (be: FakeBackend, id: string) => be.rows.filter((r) => r.threadId === id).map((r) => r.storageId);
+
+test("threads with a command as a tool's name go again once, from there on, two a look and none before those are back: the others stay, the old files go, and status counts down", async () => {
+  const { index, threadsDir, dbFile, ids, be, u } = await namedThreads(5);
+  const plain = new Thread(threadsDir, A);
+  plain.add(user('plain'), call('c', 'Bash', { command: 'ls' }), result('c', 'a.txt'), turnEnd);
+  index.catchUp(A);
+  await u.run();
+  unlist(dbFile);
+  be.calls.length = 0;
+  const old = new Map([A, ...ids].map((id) => [id, filesOf(be, id)]));
+  const gone = () => ids.filter((id) => !old.get(id)!.some((f) => be.files.has(f)));
+  const back = () => ids.every((id) => be.stored.get(id)!.throughSeq === 5 && be.texts(id).size === 4);
+  const left: unknown[] = [];
+  for (let i = 1; i <= 3; i++) {
+    await u.run();
+    assert.ok(back(), 'none waits for a later look');
+    left.push(u.status().named);
+    assert.deepEqual(gone(), ids.slice(0, i * 2), 'newest first');
+  }
+  // Counted as the look found them: one behind, never ahead of what's gone.
+  assert.deepEqual(left, [5, 3, 1]);
+  await u.run();
+  assert.equal(u.status().named, undefined);
+  assert.deepEqual(drops(be), ids.map(() => 'dropText 3'));
+  assert.deepEqual(filesOf(be, A), old.get(A), "a thread with none isn't sent again");
+  assert.equal(index.namedLeft(), 0);
+  // Once: not at the next look, nor after a restart.
+  const n = be.calls.length;
+  await u.run();
+  await uploader({ index, backend: () => be.api }).run();
+  assert.deepEqual(be.calls.slice(n).filter((c) => c !== 'thread'), []);
+  assert.doesNotMatch(formatArchiveUpload(u.status()), /still to go again/);
+});
+
+test("a thread with a command as a tool's name keeps its text while nothing can go up: at the limit, not allowed, the index held, or others still behind", async () => {
+  const clock = { t: T0 };
+  const { index, ids, be, u, threads } = await namedThreads(3, clock);
+  const kept = (v = u) => {
+    assert.deepEqual(drops(be), []);
+    assert.equal(v.status().named, 3, 'counted all the same');
+  };
+  // The index waiting for a value missing at its start.
+  assert.equal(index.findNamed(-1, 60_000), undefined);
+  const src = source(index);
+  const held = uploader({ index, backend: () => be.api, clock, source: { ...src, state: async () => ({ ...(await src.state()), holdMs: 60_000 }) } });
+  await held.run();
+  assert.equal(held.status().state, 'held');
+  kept(held);
+  assert.match(formatArchiveUpload(held.status()), /3 threads' text still to go again/);
+  // Not allowed.
+  be.allowed = false;
+  const off = uploader({ index, backend: () => be.api, clock });
+  await off.run();
+  await off.run();
+  assert.equal(off.status().state, 'notAllowed');
+  kept(off);
+  be.allowed = true;
+  // Another's new text to go: that first.
+  threads[2]!.add(user('more'), turnEnd);
+  index.catchUp(ids[2]!);
+  await u.run();
+  kept();
+  assert.equal(be.stored.get(ids[2]!)!.throughSeq, 7);
+  // At the limit, as a thread being worked on found (its text waiting holds up nothing else).
+  const worked = new Thread(threads[0]!.dir, B);
+  worked.add(user('new'), turnEnd);
+  index.catchUp(B);
+  be.stored.set(B, { threadId: B, throughSeq: -1 });
+  let first = true;
+  const v = uploader({ index, backend: () => be.api, clock, source: { ...src, state: async () => ({ ...(await src.state()), ...(first ? { named: undefined } : {}) }) } });
+  v.noteEvent(B, 'turn.completed');
+  clock.t += 10 * 60_000;
+  be.fail = 'later';
+  await v.run();
+  first = false;
+  await v.run();
+  assert.equal(v.status().state, 'over');
+  kept(v);
+  // Room again: two, then the last.
+  be.fail = undefined;
+  clock.t += 20 * 60_000;
+  await v.run();
+  await v.run();
+  await v.run();
+  assert.equal(drops(be).length, 3);
+  assert.equal(index.namedLeft(), 0);
+});
+
+test("sending threads again for a tool's name, stopped anywhere: while they're listed, once taken, once dropped; the next start ends it, once each", async () => {
+  for (const at of ['listing', 'taken', 'dropped', 'sending'] as const) {
+    const { index, ids, be } = await namedThreads(3);
+    const stop = new IndexStopped('handed over');
+    const src = source(index);
+    let calls = 0;
+    const cut: TextSource = {
+      ...src,
+      findNamed: async (after) => (at === 'listing' && ++calls === 2 ? Promise.reject(stop) : src.findNamed(after)),
+      takeNamed: async (most, not) => {
+        const t = await src.takeNamed(most, not);
+        if (at === 'taken') throw stop;
+        return t;
+      },
+      clearRedo: async (id, redo, again) => (at === 'dropped' ? Promise.reject(stop) : src.clearRedo(id, redo, again)),
+      chunk: async (a) => (at === 'sending' ? Promise.reject(stop) : src.chunk(a)),
+    };
+    await uploader({ index, backend: () => be.api, source: cut }).run();
+    assert.equal(index.namedLeft(), at === 'listing' ? 'unlisted' : at === 'sending' ? 1 : 3, `${at}: counted until its text is dropped`);
+    const u = uploader({ index, backend: () => be.api });
+    for (let i = 0; i < 3; i++) await u.run();
+    assert.equal(index.namedLeft(), 0, at);
+    for (const id of ids) {
+      assert.equal(be.stored.get(id)!.throughSeq, 5, at);
+      assert.deepEqual([...be.texts(id).keys()], [1, 2, 3, 4], at);
+    }
+    assert.equal(be.files.size, be.rows.length, 'no old file left');
+    assert.equal(drops(be).length, at === 'dropped' ? 4 : 3, at);
+  }
+});
+
+test("a listed thread made private, deleted, moved away, live, refused or part read since: none is taken, none holds up the rest", async () => {
+  const { index, threads, ids, be, dbFile } = await namedThreads(6);
+  const [live, refused, part, secret, deleted, last] = ids as [string, string, string, string, string, string];
+  assert.equal(index.findNamed(-1, 60_000), undefined);
+  assert.equal(index.namedLeft(), 6);
+  index.exclude(secret);
+  index.drop(deleted);
+  assert.equal(index.namedLeft(), 5, 'one no longer here counted while Convex has text of it');
+  be.stored.delete(deleted);
+  be.rows = be.rows.filter((r) => r.threadId !== deleted);
+  index.noteRefusal(refused, { seq: 5, at: T0, tries: 9, until: T0 + 3600_000 });
+  // More of it to read than one slice reads.
+  threads[2]!.add(...Array.from({ length: 5000 }, (_, i) => agent(`more ${i}`)));
+  index.catchUp(part, [], 0);
+  assert.equal(stateOf(index, part)!.whole, false);
+  const clock = { t: T0 };
+  const u = uploader({ index, backend: () => be.api, clock });
+  u.noteEvent(live, 'assistant.text');
+  await u.run();
+  assert.deepEqual(drops(be).sort(), ['dropText 0', 'dropText 3'], 'the private one as ever, and the last');
+  assert.equal(be.stored.has(secret), false);
+  assert.deepEqual([...be.texts(last).keys()], [1, 2, 3, 4]);
+  await u.run();
+  assert.equal(u.status().named, 1 + 1 + 1);
+  // Its turn over, then an event of its own after that, so it stays live: it goes once a send of it wouldn't be held back.
+  u.noteEvent(live, 'turn.completed');
+  u.noteEvent(live, 'button.updated');
+  await u.run();
+  assert.equal(drops(be).length, 2);
+  clock.t += 5 * 60_000;
+  threads[0]!.add(user('still working'));
+  index.catchUp(live);
+  await u.run();
+  assert.equal(drops(be).length, 2, 'its new text first');
+  assert.equal(be.stored.get(live)!.throughSeq, 6);
+  clock.t += 5 * 60_000;
+  await u.run();
+  assert.equal(drops(be).length, 3);
+  assert.equal(be.stored.get(live)!.throughSeq, 6, 'back in the same look');
+  // Private: off the list for good. One back later still is on it.
+  const db = new DatabaseSync(dbFile, { readOnly: true });
+  assert.equal((db.prepare('SELECT count(*) AS n FROM named WHERE id = ?').get(secret) as { n: number }).n, 0);
+  db.close();
+  index.catchUp(deleted);
+  assert.equal(index.namedLeft(), 3);
+});
+
+test("another runner's text before a move-in note isn't sent again for a tool's name, whether it was listed before the move or after", () => {
+  const { index, threadsDir } = setup();
+  const t = new Thread(threadsDir, A);
+  const note: Ev = { type: 'system.note', text: 'Moved from Laptop to Mini, in /x.' };
+  t.add(user('there'), call('c', COMMAND, {}), result('c', 'hi'), turnEnd, note, user('here'), turnEnd);
+  index.catchUp(A);
+  index.noteSent(A, 7);
+  const listed = () => {
+    unlist(path.join(path.dirname(threadsDir), 'archive-search', 'index.db'));
+    assert.equal(index.findNamed(-1, 60_000), undefined);
+    return index.namedLeft();
+  };
+  assert.equal(listed(), 0, 'only theirs');
+  t.add(call('d', COMMAND, {}), result('d', 'hi'), turnEnd);
+  index.catchUp(A);
+  assert.equal(listed(), 0, "not sent yet: it goes up without it");
+  index.noteSent(A, 10);
+  assert.equal(listed(), 1);
+  // Moved away and back since it was listed: from the new note on.
+  t.add(note, user('back'), turnEnd);
+  index.catchUp(A);
+  assert.deepEqual(index.takeNamed(2, new Set()), [{ id: A, redo: 11 }]);
+  assert.equal(stateOf(index, A)!.redo, 11);
+  assert.deepEqual(index.takeNamed(2, new Set()), [], 'taken once');
+  index.clearRedo(A, 12);
+  assert.equal(index.namedLeft(), 1);
+  index.clearRedo(A, 11);
+  assert.equal(index.namedLeft(), 0);
+});
+
+test("what's to go again from sooner for another reason stays so; the list is any tool toolName wouldn't show, and only those", () => {
+  const names = ['Bash', 'mcp__x__do.it', 'a:b-c', '_x', 'n'.repeat(100), 'n'.repeat(101), COMMAND, 'ls', 'ls\n', '1x', '-x', '', ' Bash', 'Bash ', 'é', 'a]b', 'a[b', 'a^b', 'a*', 'a/b', 'a\u0000b', '\u0000'];
+  const { index, threadsDir, dbFile } = setup();
+  const want: string[] = [];
+  for (const [i, name] of names.entries()) {
+    const t = new Thread(threadsDir, idOf(i + 1));
+    t.add(user('start'), call('c', name, {}), result('c', 'hi'), turnEnd);
+    index.catchUp(t.id);
+    index.noteSent(t.id, 4);
+    // '' isn't a name, but hides nothing: neither the list nor scripts/archive-names.ts takes it.
+    if (name !== '' && toolName(name) === undefined) want.push(t.id);
+  }
+  assert.equal(want.length, 15);
+  assert.equal(index.findNamed(-1, 60_000), undefined);
+  const db = new DatabaseSync(dbFile);
+  db.prepare('UPDATE threads SET redo = 1 WHERE id = ?').run(want[0]!);
+  db.close();
+  const taken = index.takeNamed(100, new Set());
+  assert.deepEqual(taken.map((t) => t.id).sort(), want.slice(1), 'one going again from sooner needs no taking');
+  assert.ok(taken.every((t) => t.redo === 2));
+  assert.equal(stateOf(index, want[0]!)!.redo, 1);
+  index.clearRedo(want[0]!, 1);
+  assert.equal(index.namedLeft(), 14);
+});
+
+test("the runner sends such threads again by itself, once all are read in, and says how many are left", async () => {
+  const { home, index, dbFile, ids, be } = await namedThreads(3);
+  index.close();
+  // The index lost too: made again, none is listed until every thread is in.
+  fs.rmSync(path.dirname(dbFile), { recursive: true });
+  const old = be.rows.map((r) => r.storageId);
+  const recs = new Map<string, IndexedThread>(ids.map((id) => [id, meta(id)]));
+  const start = () =>
+    new ArchiveSearch({
+      home,
+      log: nullLogger,
+      on: () => true,
+      known: new KnownValues({ env: {}, folders: false }),
+      scrub: (t) => t,
+      threads: () => [...recs.values()],
+      thread: (id) => recs.get(id),
+      ids: () => ids,
+      text: { backend: () => be.api, sha256: (x) => crypto.createHash('sha256').update(x).digest('hex') },
+    });
+  const s = start();
+  // As the first old text goes, whichever look that is.
+  let said: unknown;
+  const dropText = be.dropText.bind(be);
+  be.dropText = async (...a) => {
+    said ??= s.status()?.upload?.named;
+    return dropText(...a);
+  };
+  try {
+    s.start();
+    await until(async () => {
+      await s.uploadNow();
+      return !old.some((f) => be.files.has(f)) && s.status()?.upload?.named === undefined;
+    }, 'sent again');
+    assert.equal(said, 3);
+    assert.deepEqual(ids.map((id) => be.stored.get(id)!.throughSeq), [5, 5, 5]);
+  } finally {
+    await s.close();
+  }
+  const db = new DatabaseSync(dbFile, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT (SELECT value FROM meta WHERE key = 'named') AS v, (SELECT count(*) FROM named) AS n").get(), Object.assign(Object.create(null), { v: 'listed', n: 0 }));
+  db.close();
+});
+
+test("a thread not read in when they're listed (held, or its read failed) is looked at once it is, and one gone again clean never is", async () => {
+  const { index, threads, ids, be, dbFile, threadsDir, known } = await namedThreads(2);
+  const [away, part] = ids as [string, string];
+  // Another with no such tool, and all sent.
+  const plain = new Thread(threadsDir, A);
+  plain.add(user('plain'), turnEnd);
+  index.catchUp(A);
+  await uploader({ index, backend: () => be.api }).run();
+  index.close();
+  fs.rmSync(path.dirname(dbFile), { recursive: true });
+  let made = openIndex(dbFile, threadsDir, known);
+  const u = uploader({ index: made, backend: () => be.api });
+  be.calls.length = 0;
+  // Part read as it's listed: not as far as the tool.
+  const events = fs.readFileSync(threads[1]!.file, 'utf8').split('\n');
+  fs.writeFileSync(threads[1]!.file, events.slice(0, 2).join('\n') + '\n');
+  made.catchUp(part);
+  fs.writeFileSync(threads[1]!.file, events.join('\n'));
+  const db = new DatabaseSync(dbFile);
+  db.exec("PRAGMA busy_timeout = 5000; UPDATE threads SET size = -1");
+  db.close();
+  await u.run();
+  assert.equal(u.status().named, 3, 'none looked at yet, and said so');
+  assert.deepEqual(drops(be), []);
+  for (const id of [away, part, A]) made.catchUp(id);
+  assert.equal(made.namedLeft(), 2);
+  await u.run();
+  await u.run();
+  assert.equal(u.status().named, undefined);
+  assert.deepEqual(drops(be), ['dropText 3', 'dropText 3']);
+  // Its file read again from the start, or the index rebuilt: it still has the tool, but isn't listed again.
+  replaceFile(threads[0]!.file, fs.readFileSync(threads[0]!.file));
+  made.catchUp(away);
+  assert.equal(made.namedLeft(), 0);
+  made.close();
+  const old = new DatabaseSync(dbFile);
+  old.exec("UPDATE meta SET value = '0' WHERE key = 'format'");
+  old.close();
+  made = openIndex(dbFile, threadsDir, known);
+  assert.deepEqual(made.ids(), [], 'made again');
+  for (const id of [away, part, A]) made.catchUp(id);
+  assert.equal(made.namedLeft(), 0);
+  made.close();
+});
+
+test("a thread taken to go again for a tool's name counts until its old text is dropped: refused, failed, or stopped in between", async () => {
+  const clock = { t: T0 };
+  const { index, ids, be, u } = await namedThreads(1, clock);
+  const id = ids[0]!;
+  be.notMine.add(id);
+  await u.run();
+  assert.deepEqual(drops(be), ['dropText 3']);
+  for (const x of [u, uploader({ index, backend: () => be.api, clock })]) {
+    await x.run();
+    assert.match(formatArchiveUpload(x.status()), /0 threads behind, 1 threads' text still to go again/);
+  }
+  be.notMine.delete(id);
+  clock.t += 3600_000;
+  const dropText = be.dropText.bind(be);
+  be.dropText = () => Promise.reject(new Error('fetch failed'));
+  await u.run();
+  assert.equal(u.status().state, 'error');
+  assert.match(formatArchiveUpload(u.status()), /1 threads' text still to go again/);
+  be.dropText = dropText;
+  clock.t += 3600_000;
+  await u.run();
+  await u.run();
+  assert.equal(u.status().named, undefined);
+  assert.equal(be.stored.get(id)!.throughSeq, 5);
+});
+
+test("status says a tool's name hasn't been looked for yet, whatever the upload waits for", async () => {
+  const { index } = setup();
+  const be = new FakeBackend();
+  const yet = /not yet looked through for commands/;
+  let api: ArchiveTextBackend | 'tooOld' | undefined;
+  const src = source(index);
+  let more: Partial<Awaited<ReturnType<TextSource['state']>>> = { named: undefined };
+  const u = uploader({ index, backend: () => api, source: { ...src, state: async () => ({ ...(await src.state()), ...more }) } });
+  const says = async (state: string) => {
+    await u.run();
+    assert.equal(u.status().state, state);
+    return formatArchiveUpload(u.status());
+  };
+  assert.match(await says('starting'), yet);
+  api = 'tooOld';
+  assert.match(await says('tooOld'), yet);
+  api = be.api;
+  assert.match(await says('up'), yet, 'threads still being read in');
+  more = { holdMs: 60_000 };
+  assert.match(await says('held'), yet);
+  more = {};
+  assert.doesNotMatch(await says('up'), yet);
+});
+
+// ---- a thread about to move away
+
+test("a moving thread's last text goes at once, however little and however lately it came, and no other thread's beside it", async () => {
+  const { index, threadsDir } = setup();
+  const [a, b] = [new Thread(threadsDir, A), new Thread(threadsDir, B)];
+  a.add(user('sent before'), turnEnd);
+  index.catchUp(A);
+  const be = new FakeBackend();
+  const u = uploader({ index, backend: () => be.api, limits: { chunkChars: 2000 } });
+  await u.run();
+  a.add(user('said just now '.repeat(5)), agent('and answered '.repeat(5)), turnEnd);
+  index.catchUp(A);
+  u.noteEvent(A, 'user.message');
+  await u.run();
+  assert.equal(be.stored.get(A)!.throughSeq, 2, 'held for more, as ever');
+  b.add(user('another thread'));
+  index.catchUp(B);
+  assert.equal(await u.sendAll(A, () => false, 1e9), true);
+  assert.deepEqual([be.stored.get(A)!.throughSeq, be.stored.has(B)], [a.seq, false]);
+  // Nothing left: nothing sent, and that's whole too. And the others go on as they were.
+  const calls = be.calls.length;
+  assert.equal(await u.sendAll(A, () => false, 1e9), true);
+  assert.equal(be.calls.length, calls);
+  const other = uploader({ index, backend: () => be.api });
+  await Promise.all([other.sendAll(A, () => false, 1e9), other.run()]);
+  await other.run();
+  assert.equal(be.stored.get(B)!.throughSeq, 1);
+});
+
+test("a moving thread not all of whose text can go: said, and no more tries than it takes to know", async () => {
+  const cases: [string, (be: FakeBackend, t: Thread) => void, { late?: () => boolean; isPrivate?: () => boolean; on?: () => boolean }?][] = [
+    ['a tool still running', (_, t) => void t.add(call('c', 'Bash', { command: 'make' }))],
+    ['no network', (be) => void (be.fail = 'network')],
+    ['not allowed', (be) => void (be.allowed = false)],
+    ['at the limit', (be) => void (be.full = true)],
+    ['refused', (be) => void be.notMine.add(A)],
+    ['private', () => undefined, { isPrivate: () => true }],
+    ['switched off', () => undefined, { on: () => false }],
+    ['no time', () => undefined, { late: () => true }],
+  ];
+  for (const [name, set, o = {}] of cases) {
+    const { index, threadsDir } = setup();
+    const t = new Thread(threadsDir, A);
+    t.add(user('one'));
+    const be = new FakeBackend();
+    set(be, t);
+    index.catchUp(A);
+    const u = uploader({ index, backend: () => be.api, ...o });
+    assert.equal(await u.sendAll(A, o.late ?? (() => false), 1e9), false, name);
+    assert.ok(be.calls.length < 8, `${name}: ${be.calls.join()}`);
+    assert.equal(be.stored.get(A)?.throughSeq, name === 'a tool still running' ? 1 : undefined, name);
+  }
+});
+
+test("a move asked for while a look is under way: it's waited for, and the thread's last text goes in one of its own", async () => {
+  const { index, threadsDir } = setup();
+  const [a, b] = [new Thread(threadsDir, A), new Thread(threadsDir, B)];
+  b.add(user('the one being sent'));
+  index.catchUp(B);
+  const be = new FakeBackend();
+  let go!: () => void;
+  const held = new Promise<void>((r) => (go = r));
+  let began!: () => void;
+  const uploading = new Promise<void>((r) => (began = r));
+  const { upload } = be.api;
+  const u = uploader({ index, backend: () => ({ ...be.api, upload: async (url, bytes) => (began(), await held, upload(url, bytes)) }) });
+  const look = u.run();
+  await uploading;
+  a.add(user('of the one that moves'), turnEnd);
+  index.catchUp(A);
+  const sent = u.sendAll(A, () => false, 1e9);
+  go();
+  await look;
+  assert.equal(await sent, true);
+  assert.deepEqual([be.stored.get(A)!.throughSeq, be.stored.get(B)!.throughSeq], [2, 1]);
+});
+
+// A thread of `n` events, each a stretch of its own: more than a look sends.
+function long(n: number) {
+  const { index, threadsDir } = setup();
+  const t = new Thread(threadsDir, A);
+  t.add(...Array.from({ length: n }, (_, i) => user(`event ${i} ${'and more of it '.repeat(150)}`)));
+  index.catchUp(A);
+  return { index, t, be: new FakeBackend(), limits: { chunkChars: 2000 } };
+}
+
+test("a moving thread some of whose text is taken back first: it all goes again, over as many looks as it takes", async () => {
+  const { index, t, be, limits } = long(60);
+  const src = source(index);
+  let redo = false;
+  const state = async () => {
+    const s = await src.state();
+    if (redo) s.threads.find((x) => x.id === A)!.redo = 3;
+    return s;
+  };
+  const u = uploader({ index, backend: () => be.api, limits, source: { ...src, state, clearRedo: async (...a) => ((redo = false), src.clearRedo(...a)) } });
+  assert.equal(await u.sendAll(A, () => false, 1e9), true);
+  assert.equal(be.stored.get(A)!.throughSeq, t.seq);
+  redo = true;
+  assert.equal(await u.sendAll(A, () => false, 1e9), true, 'a redo');
+  assert.equal(be.stored.get(A)!.throughSeq, t.seq);
+  assert.ok(be.calls.includes('dropText 3'));
+  // Convex still taking out the rest of a drop of it: again at the next look.
+  t.add(user('the last'));
+  index.catchUp(A);
+  const { addText } = be;
+  be.addText = async () => ((be.addText = addText), { stale: true, going: true, throughSeq: be.stored.get(A)!.throughSeq });
+  assert.equal(await u.sendAll(A, () => false, 1e9), true, 'a drop going on');
+  assert.equal(be.stored.get(A)!.throughSeq, t.seq);
+});
+
+test('a moving thread goes though the backfill is stopped, being near the limit', async () => {
+  const { index, t, be, limits } = long(3);
+  be.total = 690;
+  const u = uploader({ index, backend: () => be.api, limits });
+  await u.run();
+  assert.deepEqual([u.status().state, be.stored.has(A)], ['stopped', false]);
+  assert.equal(await u.sendAll(A, () => false, 1e9), true);
+  assert.equal(be.stored.get(A)!.throughSeq, t.seq);
+});
+
+test("a moving thread goes up to its last event that was packed, and no further", async () => {
+  const { index, t, be, limits } = long(5);
+  const u = uploader({ index, backend: () => be.api, limits, packed: () => true });
+  assert.equal(await u.sendAll(A, () => false, t.seq - 2), true);
+  await u.run();
+  assert.equal(be.stored.get(A)!.throughSeq, t.seq - 2);
+});
+
+test("once a moving thread's time is up nothing more of it goes, not the file after nor the stretch it was for, till its move is over", async () => {
+  // Late as the first file goes, or once all of them have.
+  for (const files of [1, 2]) {
+    const { index, threadsDir } = setup();
+    const t = new Thread(threadsDir, A);
+    const noise = () => crypto.randomBytes(3000).toString('hex');
+    t.add(user(noise()), user(noise()));
+    index.catchUp(A);
+    const be = new FakeBackend();
+    let [late, packed] = [false, true];
+    const { upload } = be.api;
+    const up = async (url: string, bytes: Uint8Array) => {
+      const id = await upload(url, bytes);
+      late = be.calls.filter((c) => c === 'upload').length >= files;
+      return id;
+    };
+    const u = uploader({ index, backend: () => ({ ...be.api, upload: up }), limits: { maxFile: 5000 }, packed: () => packed });
+    assert.equal(await u.sendAll(A, () => late, 1e9), false);
+    const count = (what: string) => be.calls.filter((c) => c.startsWith(what)).length;
+    assert.deepEqual([count('upload') - count('uploadUrl'), count('addText'), be.discarded.length, be.files.size], [files, 0, files, 0]);
+    await u.run();
+    assert.equal(count('uploadUrl'), files, 'nor at an ordinary look');
+    packed = false;
+    await u.run();
+    assert.equal(be.stored.get(A)!.throughSeq, t.seq);
+  }
+});
+
+test("an old move's wait ending takes nothing from a new move of the same thread", async () => {
+  const { index, t, be, limits } = long(90);
+  let go!: () => void;
+  const held = new Promise<void>((r) => (go = r));
+  let began!: () => void;
+  const uploading = new Promise<void>((r) => (began = r));
+  const { upload } = be.api;
+  const u = uploader({ index, backend: () => ({ ...be.api, upload: async (url, bytes) => (began(), await held, upload(url, bytes)) }), limits, packed: () => true });
+  let late = false;
+  const first = u.sendAll(A, () => late, 1e9);
+  await uploading;
+  late = true;
+  const second = u.sendAll(A, () => false, 1e9);
+  // One late from the start neither.
+  assert.equal(await u.sendAll(A, () => true, 1e9), false);
+  go();
+  assert.deepEqual(await Promise.all([first, second]), [false, true]);
+  assert.equal(be.stored.get(A)!.throughSeq, t.seq);
 });

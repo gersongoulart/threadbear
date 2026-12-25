@@ -18,6 +18,7 @@ import { parseIsoTime, parseWhen as parseLater, relativeFuture } from './when.ts
 import { DEV_HELP, formatModels, logsCommand, runDev } from './tb-dev.ts';
 import { findWorktreePatch, isInside } from './patches.ts';
 import { patchCheckCommand } from './patch-check.ts';
+import { pluginCommand } from './plugin-cli.ts';
 import { TRUST_ALL } from './patch-trust.ts';
 import { checkHostSet, checkoutTop, land, landTargetFromGit, preflightLand, realpath, type LandTarget } from './worktrees.ts';
 import { isInsideMacSandbox } from './sandbox-ready.ts';
@@ -30,6 +31,9 @@ import { WORKER_ENV, detachable, landInBackground, landWorker } from './land-det
 import { activityCommand } from './activity.ts';
 import { runnerKeysCommand } from './runner-keys.ts';
 import { pickRunner } from './moves.ts';
+import { formatIndex, formatRecheck, type IndexStatus, type NoIndex } from './archive-progress.ts';
+import { forTerminal } from './terminal-text.ts';
+import { runnerArchive } from './archive-access.ts';
 import { formatArchiveLimits, parseSize, type ArchiveLimits } from './archive-limits.ts';
 import { buildExit, formatBuild, type BuildResult } from './archive-build.ts';
 import { staleRelease, readRelease } from './release.ts';
@@ -81,6 +85,7 @@ const OPTIONS = {
   system: { type: 'string' },
   remove: { type: 'boolean' },
   'dry-run': { type: 'boolean' },
+  again: { type: 'boolean' },
   'despite-red': { type: 'boolean' },
   quiet: { type: 'boolean' },
   'allow-format': { type: 'string' },
@@ -90,9 +95,16 @@ const OPTIONS = {
   last: { type: 'string' },
   tools: { type: 'boolean' },
   out: { type: 'string' },
+  // tb plugin preview
+  panel: { type: 'string' },
+  in: { type: 'string' },
+  // tb archive search (since: tb activity's)
+  exact: { type: 'boolean' },
+  until: { type: 'string' },
   // tb archive build
   period: { type: 'string' },
   keep: { type: 'string' },
+  upload: { type: 'boolean' },
   now: { type: 'boolean' },
   force: { type: 'boolean' },
   resume: { type: 'string' },
@@ -112,6 +124,8 @@ const OPTIONS = {
   'keys-checked': { type: 'boolean' },
   'lock-out': { type: 'string', multiple: true },
   purge: { type: 'boolean' },
+  // tb runner archive
+  yes: { type: 'boolean' },
   lines: { type: 'string', short: 'n' },
   follow: { type: 'boolean', short: 'f' },
   since: { type: 'string' },
@@ -139,11 +153,15 @@ const HELP = `tb: talk to the Threadbear runner
   tb answer <threadId> <approvalId> "answer"
   tb snooze <threadId> <ISO time or 30m, 2h, 1d, or restart>
   tb archive <threadId>      tb unarchive <threadId> [--wrong-hide]
-  tb archive limits [<size>|default]  the archive's text limit in Convex (the main Mac's to set, e.g. 10G)
-  tb archive build [--period <date>] [--keep <dir>]
-                                  a trial build of the archive's index segments (every period with a change, or
-                                  the one holding the date): sizes and timings, never the text. Nothing is
-                                  uploaded; --keep keeps the files in that folder
+  tb archive limits [<size>|default]  the archive's storage limit in Convex (the main Mac's to set, e.g. 10G)
+  tb archive build [--period <date>] [--keep <dir>] [--upload]
+                                  a build of the archive's index segments (every period with a change, or
+                                  the one holding the date): sizes and timings, never the text. Without
+                                  --upload nothing is uploaded, and --keep keeps the files in that folder;
+                                  with it each period built is put into Convex, newest first
+  tb archive search <words> [--exact] [--since <date>] [--until <date>]
+                                  the words looked up in Convex and in this Mac's own index, and what
+                                  either has that the other hasn't, with why (the main Mac's)
   tb move <threadId> <folder>
   tb move <threadId> --to <runner> [--cwd DIR] [--account ID] [--preview]
                                   moves the thread whole to another of your machines
@@ -156,6 +174,10 @@ const HELP = `tb: talk to the Threadbear runner
   tb pools [--json]               the pools, their logins and room (* new threads start on it)
   tb actions <threadId> [--json]  the thread's actions, panels and patches (from its folder)
   tb patch-check <file.ts>... [--json]  loads patch files now: each one's load error, or the ids it gives
+  tb plugin new <folder>          starts a plugin there from a working example (docs/writing-plugins.md)
+  tb plugin check <folder> [--json]  what it adds, what it can reach and what's wrong with it. Runs none of it
+  tb plugin preview <folder> [--panel ID] [--in FOLDER] [--out FILE] [--json]
+                                  runs a panel's script as Threadbear would, here, and draws its rows on a page
   tb untrust-patches <threadId> <patch file>  stops trusting the repo that patch is in: its patches wait in Patches again
   tb highlights <threadId> [--json]  what the thread made, shared and pinned, and the librarian's brief
   tb pr-watch on|off <threadId> <pr url>...  a PR's auto-fix wand, for that thread
@@ -186,7 +208,7 @@ const HELP = `tb: talk to the Threadbear runner
   tb models try <job> "text" [--labels a,b] [--field name=description]... [--system S] [--cwd DIR]
                                   one call by hand: classify (--labels), extract (--field),
                                   summarize or generate. It spends like any other
-  tb land [--dry-run] [--allow-format <id>] [--full]
+  tb land [--dry-run] [--again] [--allow-format <id>] [--full]
                                   in a thread's own worktree: rebase its branch on main, run
                                   the repo's check, then move main to it (and push it, only in a
                                   repo listed in runner.json's pushAfterLanding);
@@ -196,7 +218,8 @@ const HELP = `tb: talk to the Threadbear runner
                                   in .git-blame-ignore-revs or a config file one runs with lands
                                   only with the --allow-format id it shows for exactly those.
                                   --full runs every step, even those that passed before with
-                                  the same files
+                                  the same files. A commit that already failed its check isn't
+                                  checked again unchanged; --again does (a flaky test)
   tb red-watch [--quiet]          in a checkout: starts a thread to fix each workflow marked
                                   "# tb land: hold while red" gone red on main, and tells it
                                   when it fails again or passes (a schedule's check runs it
@@ -212,6 +235,18 @@ const HELP = `tb: talk to the Threadbear runner
   tb runner memory [<runnerId> on|off]
                                   on the main Mac: which other runners get this Mac's rules and
                                   memory notes (off: it gets none and removes its copy)
+  tb runner archive               on the main Mac: which other computers share their threads for
+                                  search, how much each has sent and what may be missing
+  tb runner archive <runnerId> share on|off [--yes]
+                                  every thread there outside its private folders goes to your
+                                  Convex, secrets masked (on says so first, and needs --yes);
+                                  off hides what it sent at once
+  tb runner archive <runnerId> search on|off [--yes]
+                                  whether agents there may search and read every other computer
+                                  that shares, this Mac too (on says so first, and needs --yes)
+  tb runner archive <runnerId> clear [--yes]
+                                  takes what it sent out of Convex, and nothing else: says what
+                                  first, and needs --yes
   tb runner check [--ssh <host>]  whether a Mac with a runner key also has a deploy key or
                                   Convex login (either can do anything to the deployment)
   tb runner rotate-owner [--finish] [--lock-out <runnerId,...>]
@@ -235,7 +270,9 @@ ${DEV_HELP}`;
 
 // The flags each command reads. Any other is refused rather than ignored:
 // `tb events <id> --from 3` used to print every event as if it had worked.
-const COMMAND_FLAGS: Record<string, string[]> = {
+// Typed by OPTIONS, as one that isn't there is refused before it gets here.
+type Flag = keyof typeof OPTIONS;
+const COMMAND_FLAGS: Record<string, Flag[]> = {
   new: ['cwd', 'account', 'pool', 'model', 'effort', 'ask', 'auto', 'plan', 'full', 'image', 'wait', 'json', 'from', 'why', 'icon'],
   send: ['image', 'wait', 'json'],
   list: ['snoozed', 'archived', 'all', 'json'],
@@ -246,12 +283,13 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   approve: [],
   answer: [],
   snooze: [],
-  archive: ['period', 'keep'],
+  archive: ['exact', 'since', 'until', 'period', 'keep', 'upload'],
   unarchive: ['wrong-hide'],
   move: ['to', 'cwd', 'account', 'preview', 'json'],
   delete: [],
   accounts: ['json'],
   'patch-check': ['json'],
+  plugin: ['json', 'panel', 'in', 'out'],
   'untrust-patches': [],
   pools: ['json'],
   schedule: ['at', 'cron', 'tz', 'title', 'thread', 'cwd', 'account', 'pool', 'model', 'effort', 'ask', 'auto', 'full', 'json'],
@@ -270,9 +308,9 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   activity: ['since', 'thread', 'summary', 'json'],
   export: ['out'],
   rpc: [],
-  land: ['dry-run', 'despite-red', 'allow-format', 'full', 'expect-commit', 'expect-base'],
+  land: ['dry-run', 'again', 'despite-red', 'allow-format', 'full', 'expect-commit', 'expect-base'],
   'red-watch': ['quiet'],
-  runner: ['ssh', 'out', 'id', 'json', 'finish', 'replace', 'drop', 'snapshot', 'keys-checked', 'lock-out', 'purge'],
+  runner: ['ssh', 'out', 'id', 'json', 'finish', 'replace', 'drop', 'snapshot', 'keys-checked', 'lock-out', 'purge', 'yes'],
 };
 
 // Read but never listed when a command refuses a flag: an agent that sees
@@ -314,7 +352,7 @@ async function main(argv: string[]): Promise<number> {
   }
   const allowed = COMMAND_FLAGS[cmd];
   if (allowed) {
-    const wrong = Object.keys(values).filter((k) => values[k as keyof typeof values] !== undefined && !allowed.includes(k));
+    const wrong = (Object.keys(values) as Flag[]).filter((k) => values[k] !== undefined && !allowed.includes(k));
     if (wrong.length) {
       const names = wrong.map((k) => `--${k}`).join(', ');
       const shown = allowed.filter((k) => !HIDDEN_FLAGS.has(k));
@@ -345,6 +383,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === 'logs') return logsCommand(cfg, values);
   // Loads patch files here, not in the runner: no runner needed.
   if (cmd === 'patch-check') return patchCheckCommand(args, Boolean(values.json));
+  if (cmd === 'plugin') return pluginCommand(args, values);
   // The app's activity log is files on this Mac: no runner needed.
   if (cmd === 'activity') return activityCommand(cfg, values);
   // Works with no runner too: from any thread/ worktree, by git alone.
@@ -367,7 +406,7 @@ async function main(argv: string[]): Promise<number> {
       if (gated !== undefined) return gated;
     }
     if (!worker && detachable()) return landInBackground(argv);
-    return landCommand(cfg, dryRun, worker?.onLocked, allowFormat, full, expectCommit, expectBase);
+    return landCommand(cfg, dryRun, worker?.onLocked, allowFormat, full, expectCommit, expectBase, Boolean(values.again));
   }
   // Checks GitHub first and only connects to the runner when a workflow
   // actually needs a fix thread started or told, so a busy or restarting
@@ -395,8 +434,9 @@ async function main(argv: string[]): Promise<number> {
       return 1;
     }
   }
-  // Straight to the backend with this Mac's key, so no runner needed either.
-  if (cmd === 'runner') {
+  // Straight to the backend with this Mac's key, so no runner needed either:
+  // all but `archive`, which asks the runner, as that refuses every thread.
+  if (cmd === 'runner' && args[0] !== 'archive') {
     const flags = { ...(typeof values.ssh === 'string' ? { ssh: values.ssh } : {}), ...(typeof values.out === 'string' ? { out: values.out } : {}), ...(typeof values.id === 'string' ? { id: values.id } : {}), json: Boolean(values.json), finish: Boolean(values.finish), replace: Boolean(values.replace), ...(Array.isArray(values.drop) ? { remove: values.drop as string[] } : {}), ...(typeof values.snapshot === 'string' ? { snapshot: values.snapshot } : {}), keysChecked: Boolean(values['keys-checked']), ...(Array.isArray(values['lock-out']) ? { lockOut: values['lock-out'] as string[] } : {}), purge: Boolean(values.purge) };
     // The audit asks this Mac's runner how far each of its threads goes.
     const heads = async () => {
@@ -585,7 +625,7 @@ async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolea
   }
 }
 
-async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, onLocked?: () => boolean, allowFormat?: string, full = false, expectCommit?: string, expectBase?: string): Promise<number> {
+async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, onLocked?: () => boolean, allowFormat?: string, full = false, expectCommit?: string, expectBase?: string, again = false): Promise<number> {
   const resolved = await resolveLandTarget(cfg, process.cwd(), process.env.THREADBEAR_THREAD_ID);
   if ('error' in resolved) {
     console.error(resolved.error);
@@ -622,6 +662,7 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
     ...(expectCommit ? { expectCommit, ...(expectBase ? { expectBase } : {}), sealedRoot, ...(pinnedPatch?.setup ? { setup: pinnedPatch.setup } : {}) } : {}),
     // The whole check, no step skipped for having passed before.
     full,
+    again,
     // A workflow red on main that this sets off gets a line, and holds
     // nothing (red-watch.ts).
     hold: async (root, files) => {
@@ -884,26 +925,37 @@ async function run(client: RunnerClient, cmd: string, args: string[], f: Flags):
       console.log(`snoozed until ${r.thread.snoozedUntilRelease ? 'a new release' : r.thread.snoozedUntilRestart ? 'the runner restarts' : r.thread.snoozedUntil}`);
       return 0;
     }
+    case 'runner':
+      return runnerArchive(client, args.slice(1), { yes: Boolean(f.yes), json: Boolean(f.json) }, (s) => console.log(s), (s) => (console.error(s), 2));
     case 'archive':
     case 'unarchive': {
-      // tb archive limits [size|default]: the archive's text limit in Convex (the owner's; API 152).
+      // tb archive limits [size|default]: the archive's storage limit in Convex (the owner's; API 152).
       if (cmd === 'archive' && args[0] === 'limits') {
         const v = args[1];
         const text = v === undefined ? undefined : /^default$/i.test(v) ? null : parseSize(v);
         if (text === undefined && v !== undefined) throw new Error('usage: tb archive limits [<size>|default], a size such as 450M or 10G');
-        const r = await client.call<{ limits: ArchiveLimits }>('archive.limits', text === undefined ? {} : { text });
+        const r = await client.call<{ limits: ArchiveLimits; index?: IndexStatus | NoIndex }>('archive.limits', text === undefined ? {} : { text });
         console.log(formatArchiveLimits(r.limits));
+        if (r.index) console.log(forTerminal(text === undefined ? formatIndex(r.index) : formatRecheck(r.index)));
         return 0;
       }
       if (cmd === 'archive' && args[0] === 'build') {
         const at = typeof f.period === 'string' ? Date.parse(f.period) : undefined;
-        if (args[1] !== undefined || (at !== undefined && !Number.isFinite(at))) throw new Error('usage: tb archive build [--period <date, e.g. 2026-11-03>] [--keep <dir>]');
+        if (args[1] !== undefined || (at !== undefined && !Number.isFinite(at)) || (f.upload && f.keep !== undefined)) throw new Error('usage: tb archive build [--period <date, e.g. 2026-11-03>] [--keep <dir> | --upload]');
         const keep = typeof f.keep === 'string' ? path.resolve(f.keep) : undefined;
-        const r = await client.call<{ build: BuildResult }>('archive.build', { ...(at !== undefined ? { at } : {}), ...(keep ? { keep } : {}) });
+        const r = await client.call<{ build: BuildResult }>('archive.build', { ...(at !== undefined ? { at } : {}), ...(keep ? { keep } : {}), ...(f.upload ? { upload: true } : {}) });
         console.log(formatBuild(r.build));
         return buildExit(r.build);
       }
-      if ((f.period !== undefined || f.keep !== undefined) && cmd === 'archive') throw new Error('--period and --keep go with tb archive build');
+      if (cmd === 'archive' && args[0] === 'search') {
+        const query = args.slice(1).join(' ');
+        if (!query.trim()) throw new Error('usage: tb archive search <words> [--exact] [--since <date>] [--until <date>]');
+        const r = await client.call<{ text: string }>('archive.compare', { query, ...(f.exact ? { mode: 'exact' } : {}), ...(typeof f.since === 'string' ? { since: f.since } : {}), ...(typeof f.until === 'string' ? { until: f.until } : {}) });
+        console.log(forTerminal(r.text));
+        return 0;
+      }
+      if (cmd === 'archive' && (f.exact || f.since !== undefined || f.until !== undefined)) throw new Error('--exact, --since and --until go with tb archive search');
+      if ((f.period !== undefined || f.keep !== undefined || f.upload !== undefined) && cmd === 'archive') throw new Error('--period, --keep and --upload go with tb archive build');
       const id = await resolveId(client, args[0]);
       if (cmd === 'archive') notSelf(id, STOPS_SELF);
       // Run from a thread (its agent), it's the agent archiving or bringing

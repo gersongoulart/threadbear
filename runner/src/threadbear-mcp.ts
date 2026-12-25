@@ -6,21 +6,23 @@
 import { wakeNote } from './wake-note.ts';
 import fs from 'node:fs';
 import path from 'node:path';
+import { picturesOfPages, type ReviewInput } from './reviews.ts';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
-import { watchFields } from './event-watch.ts';
 import { z } from 'zod';
 import type { Runner } from './runner.ts';
 import { diffLines, splitLines } from './diff.ts';
 import type { Ask, Account, EffortLevel, ImageRef, PermissionMode, PersistedEvent, Project, Schedule, ThreadSummary } from './protocol.ts';
 import type { ToolApprovalAnswer } from './adapters/types.ts';
 import { cardInput, tooLongForCard } from './tools.ts';
+import { noteServerTakes, settleToolArgs } from './tool-args.ts';
 import { resetTime, usageLine } from './usage.ts';
 import { resetHintWords } from './reset-hint.ts';
 import { signInWords } from './sign-in-state.ts';
 import { findPool, poolLine } from './pools.ts';
 import { AGENT_MESSAGE_PREFIX, EFFORT_LEVELS, ErrorCode, PERSISTENT_EFFORT, MOVE_MESSAGE_PREFIX, RpcError, sentByAgent } from './protocol.ts';
 import type { Scheduler } from './schedules.ts';
+import { checkZone, nextRun, parseCron } from './cron.ts';
 import { scheduleAuthority } from './schedule-authority.ts';
 import { MAX_CHECK_TIMEOUT_SECS } from './schedule-check.ts';
 import { checkCardProblem, checkDigest, type CheckCard } from './patch-trust.ts';
@@ -34,7 +36,7 @@ export { parseWhen };
 import { RUNNER_VERSION, expandHome } from './config.ts';
 import { COUNCIL_ASK_FACTS, COUNCIL_STARTING, userAskedForCouncil } from './council.ts';
 import type { OpenPr } from './loose-ends.ts';
-import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, NEXT_WHY_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, checksForReply, replyCheckNudge, replyCheckNudged, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, dismissedProjectStep, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -70,9 +72,6 @@ type Async<T, K extends keyof T> = { [P in K]: T[P] extends (...a: infer A) => i
 export type ThreadControl = {
   // ask_council (runner/council.ts): start a council for this thread's agent.
   askCouncil?: (...args: Parameters<Runner['askCouncil']>) => ReturnType<Runner['askCouncil']>;
-  eventWatchesEnabled?: Runner['eventWatchesEnabled'];
-  hasStagedWatch?: Runner['hasStagedWatch'];
-  stageEventWatch?: Runner['stageEventWatch'];
   hello: Runner['hello'];
   getReview?: (threadId: string, reviewId: string) => Aw<ReturnType<Runner['getReview']>>;
   createReview?: (...args: Parameters<Runner['createReview']>) => Aw<ReturnType<Runner['createReview']>>;
@@ -101,6 +100,9 @@ export type ThreadControl = {
   // Background jobs or sub-agents of this thread's still running, which
   // wake it when they end (Runner.ownWorkRunning).
   ownWorkRunning?: (threadId: string) => boolean;
+  // Whether someone's email or message can wake this thread with a turn
+  // (Runner.repliesWake), so a schedule to look for one isn't needed.
+  repliesWake?: (threadId: string) => boolean;
   // Its shell jobs still running, by description, when their end wakes it
   // (Runner.shellJobs): end_turn asks whether its asks wait for them.
   shellJobs?: (threadId: string) => string[];
@@ -224,6 +226,13 @@ function handle<A>(fn: (args: A, extra?: { signal?: AbortSignal }) => string | P
   };
 }
 
+// A schema that lists `shape` and takes any call, for a handler that checks
+// the call itself: .catch leaves what's listed alone, and loose keeps names
+// the shape doesn't have.
+function letAnythingThrough(shape: z.ZodRawShape): z.ZodObject {
+  return z.looseObject(Object.fromEntries(Object.entries(shape).map(([k, v]) => [k, (v as z.ZodType).catch((ctx: { input: unknown } | undefined) => ctx?.input)])));
+}
+
 // Models sometimes say `id` for a thread id; take it rather than quietly
 // falling back to "this thread".
 const thisOrOther = {
@@ -277,6 +286,17 @@ function noteNumbersReadIn(threadId: string, scope: { id: string; title: string 
   numbersReadIn.delete(threadId);
   numbersReadIn.set(threadId, { id: scope.id, title: scope.title });
   if (numbersReadIn.size > NUMBERS_READ_MAX) numbersReadIn.delete(numbersReadIn.keys().next().value!);
+}
+
+// The tasks each thread's update_tasks added or edited, so it can edit one
+// again by id once the librarian has filed it in another project: a thread
+// that only wrote a task down isn't linked to it. Kept here as above.
+const wroteDown = new Map<string, Set<string>>();
+function noteWroteDown(threadId: string, taskId: string): void {
+  const ids = wroteDown.get(threadId) ?? new Set<string>();
+  wroteDown.delete(threadId);
+  wroteDown.set(threadId, ids.add(taskId));
+  if (wroteDown.size > NUMBERS_READ_MAX) wroteDown.delete(wroteDown.keys().next().value!);
 }
 
 // A promise that fails with `why` if it hasn't settled within `ms`. What it
@@ -337,7 +357,6 @@ export function buildThreadbearTools(
     memory?: () => MemoryToolControl | undefined;
     // Project tasks (project-tasks-store.ts), offered while that experiment is on.
     tasks?: () => TaskControl | undefined;
-    multiReview?: boolean;
     // ask_council, while the council experiment is on and the thread isn't
     // one of a council's own or a reviewer (Runner.councilToolFor).
     council?: boolean;
@@ -476,9 +495,6 @@ export function buildThreadbearTools(
   // asked about here. Codex's work never does (Runner.ownWorkRunning).
   const checkAway = async (input: Record<string, unknown>, events: PersistedEvent[]): Promise<void> => {
     const taken = control.cardReopened?.(selfId) ? undefined : takenEndTurn(events, SERVER_NAME);
-    if (control.hasStagedWatch?.(selfId) && input.needs !== 'you' && (appRestarts?.isWatching(selfId) || input.archive || input.snooze || input.waitFor || input.waitForRuns || control.ownWorkRunning?.(selfId))) {
-      throw new Error('Not ended: a watch needs a quiet turn. Finish background work and use needs "nothing" without archive or another wait, or remove the conflicting wait. A needs-you card discards this watch.');
-    }
     const how: string[] = [];
     if (taken) {
       if (input.needs === 'you' || needsFromTool(taken)?.needs === 'you') return;
@@ -542,7 +558,7 @@ export function buildThreadbearTools(
   const openPrNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, events: PersistedEvent[]): Promise<string | undefined> => {
     if (needs !== 'nothing' || !control.openPrs) return undefined;
     if (input.archive === true || snoozeFromTool({ ...input, needs: 'nothing' }) || (Array.isArray(input.waitFor) && input.waitFor.length) || (input.waitForRuns !== undefined && input.waitForRuns !== false) || alreadyNoted('openPr', events, openPrNudged(events))) return undefined;
-    if (appRestarts?.isWatching(selfId) || control.hasStagedWatch?.(selfId) || control.ownWorkRunning?.(selfId)) return undefined;
+    if (appRestarts?.isWatching(selfId) || control.ownWorkRunning?.(selfId)) return undefined;
     if (await bookedToSelf()) return undefined;
     if (!codex && !(await replied()).landed) return undefined;
     const open = await inTime(control.openPrs(selfId), OPEN_PRS_TIMEOUT_MS, "couldn't read the PRs").catch(() => [] as OpenPr[]);
@@ -553,7 +569,7 @@ export function buildThreadbearTools(
   const projectStepNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, next: string[] | undefined, events: PersistedEvent[]): Promise<string | undefined> => {
     if (opts.projectStepNote === false || needs !== 'nothing' || !projects) return undefined;
     if (input.archive === true || snoozeFromTool({ ...input, needs: 'nothing' }) || (Array.isArray(input.waitFor) && input.waitFor.length) || (input.waitForRuns !== undefined && input.waitForRuns !== false) || alreadyNoted('project', events, projectStepNudged(events))) return undefined;
-    if (appRestarts?.isWatching(selfId) || control.hasStagedWatch?.(selfId)) return undefined;
+    if (appRestarts?.isWatching(selfId)) return undefined;
     // Nor when it has done what the note asks, and something will run it
     // again: a background job or sub-agent of its own still going, or a
     // live schedule sending to this thread. On 23 Nov 2026 a thread fixing
@@ -575,8 +591,11 @@ export function buildThreadbearTools(
       live.push({ title: b?.title || 'this project', state: b?.state ?? '' });
     }
     if (!live.length) return undefined;
+    const recent = await recentEvents();
+    const unanswered = unansweredItems(recent, next ?? []);
+    if (!unanswered.length && dismissedProjectStep(recent, live.map((p) => p.title))) return undefined;
     markNoted('project', events);
-    return projectStepNudge(live, unansweredItems(await recentEvents(), next ?? []));
+    return projectStepNudge(live, unanswered);
   };
 
   // The threads this one sent a message to here, and its last seq then, for the
@@ -671,6 +690,17 @@ export function buildThreadbearTools(
 
   // Full ids, or any unique prefix of one (the list shows 8 characters),
   // here or on another runner. `other` is set for another runner's thread.
+  const isWhole = (id: string) => id.length >= 36;
+  // Whether this runner has a thread, by its whole id. Only "not found" says
+  // it hasn't: anything else (the primary's link failing) is thrown.
+  const hasHere = async (id: string): Promise<boolean> => {
+    try {
+      return (await control.get(id))?.id === id;
+    } catch (e) {
+      if (e instanceof RpcError && e.code === ErrorCode.threadNotFound) return false;
+      throw e;
+    }
+  };
   const find = async (id: string): Promise<{ id: string; other?: { t: RemoteThread; runner: string } }> => {
     // A whole id is looked up by itself. Listing every thread for it cost a
     // draining runner 2.8 MB from the primary per call, and parallel calls
@@ -678,7 +708,7 @@ export function buildThreadbearTools(
     // One that isn't here can only be another runner's (no id is longer than
     // a whole one), so this runner's list isn't fetched for it either: on a
     // draining runner that's the same list from the primary, per call.
-    const whole = id.length >= 36;
+    const whole = isWhole(id);
     // In a handover a thread can be in neither runner's list for a few
     // seconds (the other runner's link not answering yet, or a thread a
     // draining runner left that isn't taken in yet), so a miss or a failed
@@ -687,14 +717,7 @@ export function buildThreadbearTools(
     for (let tries = 1; ; tries++) {
       const last = !again || tries >= ID_LIST_TRIES;
       if (whole) {
-        // In an async function so a get that throws rather than rejects is caught
-        // too. Only "not found" means look elsewhere: anything else (the
-        // primary's link failing) says so, rather than "No thread".
-        const t = await (async () => control.get(id))().catch((e: unknown) => {
-          if (e instanceof RpcError && e.code === ErrorCode.threadNotFound) return undefined;
-          throw e;
-        });
-        if (t?.id === id) return { id };
+        if (await hasHere(id)) return { id };
       }
       let hits: ThreadSummary[] = [];
       if (!whole) {
@@ -1033,20 +1056,22 @@ export function buildThreadbearTools(
     note: said(z.string().max(80), 'A few handwritten words beside it.', teach).optional(),
     ink: said(z.enum(['yellow', 'green', 'rose']), 'yellow points something out (default), green is what solves it, rose is a cost.', teach).optional(),
   })).max(6).optional().describe(teach ? 'Hand-drawn marks on path\u2019s picture, for what to notice. Only where they help, not on every picture.' : 'Marks on this picture, as an option\u2019s.');
+  const pagePicturesAsked = new Set<string>();
   const reviewTools = [
     tool(
       'show_options',
-      (opts.multiReview ? 'For related decisions use ONE review. Set question (tab name) on every option, ids unique across tabs, suggested:true for one per tab instead of recommended. One pick per tab, one reply. ' : 'Users can pick several or none. ') +
+      'For related decisions use ONE review. Set question (tab name) on every option, ids unique across tabs, suggested:true for one per tab instead of recommended. One pick per tab, one reply. ' +
       'Compare pictures, clips, sounds or offline HTML. Word choices go in your reply. Put other states of one option in shots. Users can mark pictures and reply. Returns a review ID. Finish your turn, the answer arrives later.',
       {
         title: z.string().min(1).max(200).describe('What the user is reviewing.'),
         note: z.string().max(4000).optional().describe('A short lead, markdown: **bold** what matters.'),
         recommended: z.string().max(200).optional().describe('Id of the option you would pick (why goes in its note).'),
         options: z.array(z.object({
-          ...(opts.multiReview ? { question: z.string().min(1).max(60).optional(), suggested: z.boolean().optional() } : {}),
+          question: z.string().min(1).max(60).optional(),
+          suggested: z.boolean().optional(),
           id: z.string().min(1).max(200).describe('Stable option ID, such as A or B.'),
           title: z.string().min(1).max(200),
-          path: z.string().min(1).optional().describe('Image, video (MP4, MOV), sound (MP3, M4A, WAV) or HTML page path, absolute or relative to this thread\u2019s folder; videos and sounds play. HTML stays a snapshot until Interact on the canvas: use a single self-contained offline file with buttons, tabs, toggles or local state; no network, dialogs, navigation, popups or printing. Or give shots.'),
+          path: z.string().min(1).optional().describe('Image, video (MP4, MOV), sound (MP3, M4A, WAV) or HTML page path, absolute or relative to this thread\u2019s folder; videos and sounds play. HTML runs live, so give the page, never a screenshot of it: one self-contained offline file whose controls work, its size in <meta name="viewport" content="width=1280, height=800">; no network, dialogs, navigation, popups or printing. Or give shots.'),
           shots: z.array(z.object({
             path: z.string().min(1),
             title: z.string().max(200).optional().describe('What it shows: "Mid-drag". The same across options.'),
@@ -1061,10 +1086,16 @@ export function buildThreadbearTools(
       },
       handle(async (input) => {
         if (!control.createReview) throw new Error('This runner does not support image reviews yet.');
+        // Once for each picture: given again, it's meant.
+        const shots = picturesOfPages(input as ReviewInput, await folder('.')).filter(({ picture }) => !pagePicturesAsked.has(picture));
+        if (shots.length) {
+          for (const { picture } of shots) pagePicturesAsked.add(picture);
+          throw new Error(`Not shown yet: ${shots.map(({ picture, page }) => `${picture} has ${path.basename(page)} beside it`).join(', ')}. Give the .html instead, which the user can click and try, with its size in <meta name="viewport" content="width=1280, height=800">. If the picture isn't of that page, call show_options again as it was.`);
+        }
         // Marks are checked by the runner (reviews.ts agentMarks).
         const { review } = await control.createReview(selfId, input as Parameters<Runner['createReview']>[1]);
-        if (review.options.some(o => o.question)) return `Review ${review.id}: ${review.title}. Link review:${review.id} from one end_turn ask. Do not repeat the options as answer buttons. Wait for one reply across tabs.${oversizeShotsNote(review)}`;
-        return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.${REVIEW_NOTE}${oversizeShotsNote(review)}`;
+        if (review.options.some(o => o.question)) return `Review ${review.id}: ${review.title}. Link review:${review.id} from one end_turn ask. Do not repeat the options as answer buttons. Wait for one reply across tabs.${oversizeShotsNote(review)}${unsizedPagesNote(review)}`;
+        return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.${REVIEW_NOTE}${oversizeShotsNote(review)}${unsizedPagesNote(review)}`;
       }),
     ),
   ];
@@ -1240,9 +1271,10 @@ export function buildThreadbearTools(
           .string()
           .optional()
           .describe("With new_thread: the runner (machine) it runs on, by name, e.g. studio-mac. Default: this thread's runner. Only when the user asks for another machine; the folder and account are then that machine's (a path there, or left out for its default)."),
+        waitingFor: z.string().optional().describe('Set when this thread waits on work it started outside its turn (an upload, a render): 2-5 words, "the YouTube upload". It stays in Running. The check must also print if the work fails or stalls. Never for waits on people or reviews.'),
         ...checkArg(false),
       },
-      handle(async ({ text, when, cron, timezone, title, threadId, id: alias, new_thread, folder: f, account: acc, pool: pl, model, modelFallback, effort, permissionMode, star, runner, ...rest }, extra) => {
+      handle(async ({ text, when, cron, timezone, title, threadId, id: alias, new_thread, folder: f, account: acc, pool: pl, model, modelFallback, effort, permissionMode, star, runner, waitingFor, ...rest }, extra) => {
         const { check, checkTimeoutSecs } = rest as { check?: string; checkTimeoutSecs?: number };
         if ((when === undefined) === (cron === undefined)) throw new Error('Give exactly one of when (once) and cron (repeating).');
         if (runner && !new_thread) throw new Error("runner is for new_thread schedules; one that sends to a thread runs on that thread's runner.");
@@ -1259,11 +1291,25 @@ export function buildThreadbearTools(
             throw new Error(scheduleHereNudge());
           }
         }
+        if (waitingFor?.trim() && (new_thread || (await resolve(threadId ?? alias)) !== selfId)) throw new Error("waitingFor is for this thread's own work: leave it out for another or a new thread.");
         // From a thread not in full mode, new threads get its mode unless
         // the call says otherwise, and anything above it asks (raising access).
         const caller = await restricted();
         const mode = new_thread ? (permissionMode ?? caller?.mode) : undefined;
         const toThread = !new_thread ? await resolve(threadId ?? alias) : undefined;
+        // A look for someone's reply, which wakes this thread anyway (needs.ts,
+        // REPLY_CHECK_NUDGE). Not one with a shell check, which starts no turn
+        // until it finds something. A bad time is said first, as above.
+        if (toThread === selfId && !check?.trim() && control.repliesWake?.(selfId) && checksForReply({ text, title })) {
+          const zone = timezone ? checkZone(timezone) : Intl.DateTimeFormat().resolvedOptions().timeZone;
+          if (when !== undefined) parseWhen(when, now());
+          else if (nextRun(parseCron(cron!), now(), zone) === undefined) throw new Error(`"${cron}" never runs.`);
+          const events = await turnEvents();
+          if (!alreadyNoted('replyCheck', events, replyCheckNudged(events))) {
+            markNoted('replyCheck', events);
+            throw new Error(replyCheckNudge());
+          }
+        }
         // Its ceiling (schedules.ts, "Ceilings"): as far as this thread can
         // reach, or the other thread's access as the card shows it if that's
         // more (Mike allowed it there). None from Full.
@@ -1302,11 +1348,15 @@ export function buildThreadbearTools(
           ...(new_thread && star ? { starThreads: true } : {}),
           ...(check?.trim() ? { check, ...card } : {}),
           ...(checkTimeoutSecs !== undefined ? { checkTimeoutSecs } : {}),
+          ...(waitingFor?.trim() ? { waitingFor } : {}),
           createdBy: selfId,
           creatorMode: caller?.mode ?? 'full',
           ...(ceiling ? { ceiling } : {}),
         });
-        return `Scheduled ${sc.id.slice(0, 8)}: ${await scheduleLine(sc)}`;
+        // Its waits on work it started look the same as ones on people
+        // unless it says so (22 Dec 2026: an upload read Done).
+        const own = check?.trim() && toThread === selfId && !sc.waitingFor ? ' If it watches work you started (an upload, a render), set waitingFor on it with update_schedule.' : '';
+        return `Scheduled ${sc.id.slice(0, 8)}: ${await scheduleLine(sc)}${own}`;
       }),
     ),
     tool(
@@ -1338,12 +1388,14 @@ export function buildThreadbearTools(
         effort: effortEnum.nullable().optional(),
         permissionMode: z.enum(['full', 'ask', 'auto']).optional(),
         star: z.boolean().optional(),
+        waitingFor: z.string().nullable().optional().describe('As in schedule_message; null removes it.'),
         ...checkArg(true),
       },
-      handle(async ({ scheduleId, text, title, when, cron, timezone, paused, folder: f, account: acc, pool: pl, model, modelFallback, effort, permissionMode, star, ...rest }, extra) => {
+      handle(async ({ scheduleId, text, title, when, cron, timezone, paused, folder: f, account: acc, pool: pl, model, modelFallback, effort, permissionMode, star, waitingFor, ...rest }, extra) => {
         const { check, checkTimeoutSecs } = rest as { check?: string | null; checkTimeoutSecs?: number | null };
         const s = mustSchedules();
         const current = await s.find(scheduleId);
+        if (waitingFor?.trim() && current.threadId !== selfId) throw new Error("waitingFor is for a schedule that messages this thread about its own work.");
         // Raising access (above): from a thread not in full mode, raising a
         // schedule's mode, changing one whose runs have more access than
         // this thread or that has a check, or adding a check, asks.
@@ -1433,6 +1485,7 @@ export function buildThreadbearTools(
           effort,
           permissionMode,
           ...(star !== undefined ? { starThreads: star } : {}),
+          ...(waitingFor !== undefined ? { waitingFor } : {}),
           // Moving it to another folder takes its check along, approved
           // there as this call's card showed it (from a thread that asks
           // first) or as it is (Full): the Scheduler approves nothing for a
@@ -1951,23 +2004,14 @@ export function buildThreadbearTools(
     .optional()
     .describe('Asks while a job of yours runs: "jobsEnd" holds them until it ends, "now" asks at once.');
 
-  // Each row is { text, why }, the why its muted line on the card. A bare
-  // string is still taken: a resumed session keeps the schema it first
-  // loaded, from before rows had one (needs.ts, done). A row with no why is
-  // refused like an answer with no does, never dropped.
+  // A row is a string. { text, why } is still taken: a session that loaded
+  // the schema between 21 and 23 Dec 2026, when rows had a why, keeps it when
+  // resumed (needs.ts, done). It isn't in the schema agents are shown.
   const nextArg = z
-    .array(
-      z.union([
-        z.object({
-          text: z.string().trim().min(1),
-          why: z.string({ error: NEXT_WHY_REQUIRED }).trim().min(1, NEXT_WHY_REQUIRED),
-        }, { error: NEXT_WHY_REQUIRED }),
-        z.string(),
-      ], { error: NEXT_WHY_REQUIRED }),
-    )
+    .array(z.preprocess((row) => (row && typeof row === 'object' && 'text' in row ? row.text : row), z.string()))
     .max(3)
     .optional()
-    .describe('With needs "nothing": up to 3 follow-ups as { text, why }. [] clears carried-over items. Link a PR, thread or task it names: it shows as a chip.');
+    .describe('With needs "nothing": up to 3 follow-ups in the user\'s voice (8 to 15 words). [] clears carried-over items. Link a PR, thread or task it names: it shows as a chip.');
   const nextPickArg = z
     .enum(['any', 'one'])
     .optional()
@@ -2031,7 +2075,7 @@ export function buildThreadbearTools(
         snooze: z
           .string()
           .optional()
-          .describe('Hibernates this thread once the turn is over, until 2h, 1d, tomorrow, an ISO time with its offset, "restart" (the runner next starting), "release" (it starting on a new release) or words saying when ("when the phone arrives"), with needs "nothing": when the user asked for that, or when the rest waits on a message (one wakes it), until it should have come. It only brings the thread back, it doesn\'t run you: for a step of your own later, use schedule_message. Except words for something to happen ("until X ships"): those wake you with a turn to check. Asked after you called end_turn? Call it again with this.'),
+          .describe('Hibernates this thread once the turn is over, until 2h, 1d, tomorrow, an ISO time with its offset, "restart" (the runner next starting), "release" (it starting on a new release) or words saying when ("until Tom replies on Slack, or Friday"), with needs "nothing": when the user asked for that, or when the rest waits on a message (one wakes it, as does the email or DM you name), until it should have come. It only brings the thread back, it doesn\'t run you: for a step of your own later, use schedule_message. Except words for something to happen ("until X ships"): those wake you with a turn to check. Asked after you called end_turn? Call it again with this.'),
         askWhen: askWhenArg,
         waitFor: waitForArg,
         waitForRuns: waitForRunsArg,
@@ -2159,7 +2203,7 @@ export function buildThreadbearTools(
         snooze: z
           .string()
           .optional()
-          .describe('Hibernate this thread once the turn is over, until 30m, 2h, 1d, tomorrow, an ISO time with its offset, "restart" (until the runner next starts), "release" (until it starts on a new release), or words saying when ("when the phone arrives"). Only with needs "nothing": when the user has asked for this thread to be snoozed or hibernated, or when the rest waits on a message (one wakes it), until it should have come. It only brings the thread back, it doesn\'t run you: for a step of your own later, use schedule_message. Except words for something to happen ("until X ships"): those wake you with a turn to check. If they ask after you have called end_turn, call it again with this.'),
+          .describe('Hibernate this thread once the turn is over, until 30m, 2h, 1d, tomorrow, an ISO time with its offset, "restart" (until the runner next starts), "release" (until it starts on a new release), or words saying when ("until Tom replies on Slack, or Friday"). Only with needs "nothing": when the user has asked for this thread to be snoozed or hibernated, or when the rest waits on a message (one wakes it, as does the email or DM you name), until it should have come. It only brings the thread back, it doesn\'t run you: for a step of your own later, use schedule_message. Except words for something to happen ("until X ships"): those wake you with a turn to check. If they ask after you have called end_turn, call it again with this.'),
         askWhen: askWhenArg,
         waitFor: waitForArg,
         waitForRuns: waitForRunsArg,
@@ -2316,11 +2360,10 @@ export function buildThreadbearTools(
     // publishes today's form and lets anything through (.catch leaves the
     // published schema alone, and loose keeps fields it doesn't name), and the
     // handler does the checking and says what's wrong in words.
-    const published = Object.fromEntries(Object.entries(today.inputSchema).map(([k, v]) => [k, (v as z.ZodType).catch((ctx: { input: unknown } | undefined) => ctx?.input)]));
     const shapes = { today: today.inputSchema, other: other.inputSchema };
     const run = today.handler as (args: unknown, extra: unknown) => Promise<Result>;
     return Object.assign(today, {
-      inputSchema: z.looseObject(published) as never,
+      inputSchema: letAnythingThrough(today.inputSchema as z.ZodRawShape) as never,
       handler: (async (args: unknown, extra: unknown) => {
         const stray = strayAskFields(args);
         if (stray.length) return fail(endTurnMisfit(strayAskProblem(stray, oneReply), oneReply));
@@ -2495,7 +2538,7 @@ export function buildThreadbearTools(
         tool(
           'update_tasks',
           workspace
-            ? `Update existing work first. ${TASK_GUIDANCE} Use parent for subtasks, unfiled for no project. Short titles (max ${TASK_TITLE_MAX}), rest in details. Edits link this thread. Keep status current, comment on decisions and outcomes. Close questions only with the user's answer. In a reply, name a task as #N where you talk about it.`
+            ? `Update existing work first. ${TASK_GUIDANCE} Use parent for subtasks, unfiled for no project. Short titles (max ${TASK_TITLE_MAX}), rest in details. Adding a subtask, or setting doing, waiting or done, links this thread as the one on it. Keep status current, comment on decisions and outcomes. Close questions only with the user's answer. In a reply, name a task as #N where you talk about it.`
             : `Adds and changes a project's tasks and open questions, shared with the user and every thread in it. Titles are short and plain, like a Linear issue's (at most ${TASK_TITLE_MAX} characters, no ids or full stop); the rest goes in details. A task is work; a question is something the user has to settle about where the project goes. Close a question only with the user's own answer. Set a task doing when you start it (that links this thread) and done when it's done. Tasks nest with parent.`,
           {
             project: whichProject,
@@ -2534,7 +2577,7 @@ export function buildThreadbearTools(
                 return t.id;
               }
               const t = await taskStore.find(r.trim(), p.id);
-              if (!t || (!belongs(t, p.id) && !(workspace && !q && t.threadIds.includes(selfId)))) throw new Error(`No task ${r} in ${p.title}.`);
+              if (!t || (!belongs(t, p.id) && !(workspace && !q && (t.threadIds.includes(selfId) || (wroteDown.get(selfId)?.has(t.id) && !t.unlinkedThreadIds?.includes(selfId)))))) throw new Error(`No task ${r} in ${p.title}.${t && !q ? ' It is elsewhere: say its project.' : ''}`);
               return t.id;
             };
             // These rules, and every task the call names, are checked before
@@ -2564,7 +2607,8 @@ export function buildThreadbearTools(
               if (!workspace) continue;
               if (a.state === 'done' || a.state === 'dropped') throw new Error(`"${a.title}": a task can't start ${a.state}. Finished work goes in your reply, not a task. Nothing was changed.`);
               if (!given(a.parent) && !quotesUser(a.asked, said)) {
-                throw new Error(`"${a.title}": a new top-level task is the user's to add. Offer it in end_turn.next (they save it with one click) or nest it under an existing task with parent. Only when the user asked this turn to track it, quote their words in asked. Nothing was changed.`);
+                const quoting = turn ? 'Only when the user asked this turn to track it, quote their words in asked.' : "Quoting them in asked doesn't count in this thread, as text from outside has reached it or its log couldn't be read, so don't try again.";
+                throw new Error(`"${a.title}": a new top-level task is the user's to add. Offer it in end_turn.next (they save it with one click) or nest it under an existing task with parent. ${quoting} Nothing was changed.`);
               }
               if (a.type === 'question') throw new Error(`"${a.title}": ${NOT_A_TASK} Nothing was changed.`);
               if (given(a.parent) && !a.details?.trim()) throw new Error(`"${a.title}": a subtask needs details, one line on why it matters to its parent. Nothing was changed.`);
@@ -2593,6 +2637,7 @@ export function buildThreadbearTools(
               const parent = parentId ? await taskStore.find(parentId) : undefined;
               const t = await taskStore.create({ projectId: parent?.projectId ?? p.id, projectIds: a.projectIds, tags: a.tags, title: a.title, type: a.type, state: a.state as ProjectTask['state'] | undefined, owner: ownerOf(a.owner), parentId, details: a.details, options: a.options, due: a.due, list: a.list, priority: a.priority, kind: a.kind, links: a.links, threadId: selfId, by: 'agent', agent });
               made.push(t);
+              noteWroteDown(selfId, t.id);
               lines.push(`Added #${t.number} ${t.title}`);
             }
             for (const e of edit ?? []) {
@@ -2602,6 +2647,7 @@ export function buildThreadbearTools(
                 details: e.details, answer: e.answer, options: e.options, due: e.due, list: e.list, priority: e.priority, kind: e.kind, links: e.links,
                 ...(workspace ? { by: 'agent' as const, agent, comment: e.comment, tags: e.tags, projectIds: e.projectIds, addThread: selfId, userAsked: (e.state === 'done' || e.state === 'dropped') && quotesUser(e.asked, said) } : e.state === 'doing' ? { addThread: selfId } : {}),
               });
+              noteWroteDown(selfId, t.id);
               // The user's own task is theirs to close or drop, unless they
               // asked for it (project-tasks-store.ts, update).
               const theirs = workspace && (e.state === 'done' || e.state === 'dropped') && t.state !== e.state;
@@ -2620,9 +2666,8 @@ export function buildThreadbearTools(
   // each call (switched off since, or this thread is one outside text or
   // another runner started, which reads no other thread's tool output).
   const archive = opts.archive?.();
-  const archiveNow = async (): Promise<ArchiveToolControl> => {
-    const a = opts.archive?.();
-    if (!a) throw new Error(ARCHIVE_OFF);
+  // What holds this thread back from it, if anything does; Convex is told the same as each call goes (archive-elsewhere.ts Held).
+  const heldBack = async (a: ArchiveToolControl): Promise<string | undefined> => {
     const me = await control.get(selfId);
     // A draining runner has let go of most threads, so who started one may only be on disk.
     const starter = async (id: string): Promise<unknown> => {
@@ -2634,7 +2679,12 @@ export function buildThreadbearTools(
         throw e;
       }
     };
-    if (me.outside || (await threadTaint(me.startedBy, starter, me))) {
+    return me.outside ? (me.outside.source ?? 'outside') : threadTaint(me.startedBy, starter, me);
+  };
+  const archiveNow = async (): Promise<ArchiveToolControl> => {
+    const a = opts.archive?.();
+    if (!a) throw new Error(ARCHIVE_OFF);
+    if (await heldBack(a)) {
       throw new Error("This thread was started from outside (an email, say) or at another runner's request, so it can't search or read other threads' tool calls. read_thread without fromSeq still shows their messages.");
     }
     return a;
@@ -2643,18 +2693,25 @@ export function buildThreadbearTools(
     ? [
         tool(
           'search_threads',
-          `Searches every word of this computer's Threadbear threads, tool calls and their output included, scrubbed of secrets: for a past command, path, error, name or decision. ranked (default) gives the best threads first, each with its best events (seq, kind, snippet); exact gives every event holding all the words and "quoted phrases", newest first. Open a hit with read_thread's fromSeq. ${QUOTED}`,
+          `Searches every word of Threadbear threads, here and on other computers that share them, tool calls and their output included, scrubbed of secrets: for a past command, path, error, name or decision. ranked (default) gives the best threads first, each with its best events (seq, kind, snippet); exact gives every event holding all the words and "quoted phrases", newest first. Open a hit with read_thread's fromSeq. Not in it: the last few seconds, questions and cards with their answers (but a refusal's words are), plan steps, turn errors, this tool's own results. Exact can miss words together in an output over 1 MB. ${QUOTED}`,
           {
             query: z.string().min(1).max(2000).describe('Words to find. Paths, names and error text work as typed.'),
             mode: z.enum(['ranked', 'exact']).optional().describe('Default ranked.'),
-            folder: z.string().optional().describe("Only threads in this folder or under it."),
-            project: z.string().optional().describe('Only threads in this project (id or title).'),
+            folder: z.string().optional().describe("Only this computer's threads in this folder or under it."),
+            project: z.string().optional().describe("Only this computer's threads in this project (id or title)."),
+            here: z.boolean().optional().describe("Only this computer's threads."),
             since: z.string().optional().describe('Only events from this date or time on (2026-12-01, or ISO).'),
             until: z.string().optional().describe('Only events before this time, or up to the end of this date.'),
             limit: z.number().int().min(1).max(50).optional().describe('Threads (ranked, default 10) or events (exact, default 20).'),
             cursor: z.string().optional().describe('From the last answer, for the next page.'),
           },
-          handle(async (args) => (await archiveNow()).search(selfId, args)),
+          handle(async (args) => {
+            const a = await archiveNow();
+            const text = await a.search(selfId, args, () => heldBack(a));
+            // Marked by outside content while it waited on Convex: not given.
+            await archiveNow();
+            return text;
+          }),
           { annotations: { readOnlyHint: true } },
         ),
       ]
@@ -2691,16 +2748,6 @@ export function buildThreadbearTools(
 
   return [
     endTurn(),
-    ...(control.eventWatchesEnabled?.() && control.stageEventWatch ? [tool(
-      'watch_for_event',
-      'Wake this thread once on the first matching Slack DM (including your own), Slack thread reply, email reply, MessageBear chat message, GitHub Actions run finishing, another thread reporting a condition, or the deadline. Use exact conversations, one person per watch. Replaces a watch requested this turn. Then end_turn needing nothing, without another wait. Asking the user discards the watch.',
-      watchFields,
-      handle(async (input, extra) => {
-        if (appRestarts?.isWatching(selfId)) throw new Error('This thread is already waiting for an app restart.');
-        if (await restricted()) await confirm('watch_for_event', ['Watch for a reply or event on this computer'], input, extra?.signal);
-        return control.stageEventWatch!(selfId, input);
-      }),
-    )] : []),
     ...(appRestarts
       ? [
           tool(
@@ -2713,7 +2760,6 @@ export function buildThreadbearTools(
             handle(async ({ text, commit }) => {
               // Its words come back to it later: held to its access now.
               const caller = await restricted();
-              if (control.hasStagedWatch?.(selfId)) throw new Error('This thread already has an event watch for this turn.');
               const { running, waitingFor } = appRestarts.watch(selfId, text, commit, caller ? asCeiling(caller.mode) : 'full');
               return `You'll get a message here when the app restarts onto a build other than the one running now${running ? ` (${running})` : ''}${waitingFor ? ` that contains ${waitingFor}` : ''}. End your turn when you've nothing else to do: a turn that ends needing nothing hibernates until then.`;
             }),
@@ -2734,7 +2780,7 @@ export function buildThreadbearTools(
       ? [
           tool(
             'ask_council',
-            'Puts one design question to a council: models from other labs each work on it alone in a copy of this folder, one claim is measured, they attack each other\'s answers, and a chair picks one design. Takes 5 to 20 minutes. Use it when the user asks for a council in words ("run a council on this", "ask the council", or /council written partway through a message). On your own, sparingly: only for a design decision that is costly to reverse and where you see real rival designs; the runner allows one of those between the user\'s messages. Then end your turn: you are woken with the answer.',
+            'Puts one design question to a council: models from other labs each work on it alone in a copy of this folder, one claim is measured, they attack each other\'s answers, and a chair picks one design. Takes 5 to 20 minutes. Use it when the user asks for a council in words ("run a council on this", "ask the council", or /council written partway through a message). On your own, sparingly: only for a design decision that is costly to reverse and where you see real rival designs; the runner allows one of those between the user\'s messages. About code in another repo? move_thread there first, then ask: seats get a copy of this thread\'s folder only, and measure in it. Then end your turn: you are woken with the answer.',
             {
               question: z.string().min(10).max(4000).describe('The question, neutrally worded, with the real options and constraints. Never which option you favour: seats must not be led.'),
               facts: z.array(z.string().max(500)).max(COUNCIL_ASK_FACTS).optional().describe('Things you have checked that the seats need (measurements, file paths, constraints the user gave). Not opinions.'),
@@ -2792,13 +2838,46 @@ export function buildThreadbearTools(
       },
       handle(async ({ threadId, id: alias, messages, ...more }: { threadId?: string; id?: string; messages?: number; fromSeq?: number; toSeq?: number; charOffset?: number }) => {
         const asked = threadId ?? alias;
+        if (archive && more.fromSeq !== undefined) {
+          // Refused before anything's asked for.
+          const a = await archiveNow();
+          const far = (id: string): Promise<string | undefined> => a.far?.(selfId, id, range, () => heldBack(a)) ?? Promise.resolve(undefined);
+          // One this computer can't read at all, and lists: its messages still show.
+          const said = (e: unknown, listed: boolean) => (listed && (e as { cant?: true }).cant ? new Error(`${(e as Error).message} Leave fromSeq out to read its messages.`) : e);
+          const range = { fromSeq: more.fromSeq, ...(more.toSeq !== undefined ? { toSeq: more.toSeq } : {}), ...(more.charOffset !== undefined ? { charOffset: more.charOffset } : {}) };
+          // Asked again of each answer just before it's given: marked by outside content while it waited, it gets none.
+          const give = async (text: string): Promise<string> => {
+            await archiveNow();
+            return text;
+          };
+          // A whole id that isn't here goes straight there (a hit's, as a
+          // search gives it), whatever this runner knows of the others'.
+          const straight = asked !== undefined && isWhole(asked) && !(await hasHere(asked));
+          // No thread's id is anything else (convex/runnerAccess.ts THREAD_ID).
+          if (straight && !/^[\w-]{1,64}$/.test(asked)) throw new Error(`No thread with id ${asked}. list_threads shows them.`);
+          let failed: unknown;
+          const text = straight ? await far(asked).catch((e: unknown) => void (failed = e)) : undefined;
+          if (text !== undefined) return give(text);
+          // Refused is refused, wherever the thread is by now. Any other failure too, unless it's here now or may be on its way (a handover).
+          if (failed && ((failed as { refused?: true }).refused || !(control.listEverywhere || (await hasHere(asked!))))) {
+            const rt = (failed as { cant?: true }).cant ? await inTime(others(), ID_REMOTE_TIMEOUT_MS, '').catch(() => undefined) : undefined;
+            throw said(failed, rt?.threads.some((t) => t.threadId === asked) === true);
+          }
+          // None there: it may be on its way between two runners here.
+          const hit = await (asked ? find(asked) : Promise.resolve({ id: selfId, other: undefined })).catch((e: unknown) => {
+            throw failed ?? e;
+          });
+          if (!hit.other) return give(await a.range(hit.id, range));
+          if (failed) throw said(failed, true);
+          const other = straight ? undefined : await far(hit.id).catch((e: unknown) => {
+            throw said(e, true);
+          });
+          if (other !== undefined) return give(other);
+          throw new Error(`"${hit.other.t.title}" runs on ${hit.other.runner}, and none of its tool calls can be read from here: that computer doesn't share its threads for search, or hasn't sent this one yet. Leave fromSeq out to read its messages.`);
+        }
         const hit = asked ? await find(asked) : { id: selfId };
         const id = hit.id;
         const far = hit.other;
-        if (archive && more.fromSeq !== undefined) {
-          if (far) throw new Error(`"${far.t.title}" runs on ${far.runner}: reading its tool calls works on this computer's threads only for now. Leave fromSeq out to read its messages.`);
-          return (await archiveNow()).range(id, { fromSeq: more.fromSeq, ...(more.toSeq !== undefined ? { toSeq: more.toSeq } : {}), ...(more.charOffset !== undefined ? { charOffset: more.charOffset } : {}) });
-        }
         const remote = opts.remote?.();
         // Another runner's thread pages through the backend, in relay seqs
         // (relay.ts), and says when there's nothing older.
@@ -3298,6 +3377,13 @@ function oversizeShotsNote(review: { options: { id: string; image: ImageRef; sho
   return ` Over ${SHOT_MAX_SIDE} px a side, so shown shrunk with less detail: ${named}. For full detail, split each into shots no more than ${SHOT_MAX_SIDE} px a side and call show_options again.`;
 }
 
+// And one naming its pages that don't say how big they are (review-media.ts, pageSize).
+function unsizedPagesNote(review: { options: { id: string; shots?: { media?: ImageRef }[] }[] }): string {
+  const bare = review.options.flatMap((option) => (option.shots ?? []).flatMap((shot, i) => (shot.media?.mediaType === 'text/html' && !shot.media.width ? [`${option.id} shot ${i + 1}`] : [])));
+  if (!bare.length) return '';
+  return ` No size, so drawn in a 1024 x 1024 square with the rest cut off: ${bare.join(', ')}. Unless that suits, add <meta name="viewport" content="width=1280, height=800"> with the page's own size and call show_options again.`;
+}
+
 // In the server's instructions, which every thread sees from its first
 // turn. Tool descriptions aren't enough: the CLI defers MCP tools, so an
 // agent sees only their names until it loads one, and an agent that made
@@ -3395,6 +3481,17 @@ export function patchesLine(guide = guidePath(), exists: (p: string) => boolean 
   );
 }
 
+// Instead of patchesLine while the plugins experiment is on.
+export function pluginsLine(guide = guidePath(), exists: (p: string) => boolean = fs.existsSync): string {
+  const how = path.join(path.dirname(guide), 'writing-plugins.md');
+  if (!exists(how)) return '';
+  return (
+    'When the user asks for a button above the message box (to run a command or message you), a panel beside the thread (a web page or rows) or a check after your turns, for this folder or a project, make it a Threadbear plugin: ' +
+    `\`tb plugin new .threadbear/plugins/<name>\` in that folder, then as ${how} describes. Look at it with \`tb plugin preview\`. ` +
+    'Only the user can turn it on, in Plugins on the left bar: tell them it is there and what it can reach. Not a Claude Code plugin, hook, mod or slash command, and not a pin.'
+  );
+}
+
 // What a Claude session's threadbear server tells it, standing in every
 // turn's context. Measured by the context budget test with the tools
 // (test/unit/context-budget.test.ts), so growth is a choice.
@@ -3403,9 +3500,9 @@ export function patchesLine(guide = guidePath(), exists: (p: string) => boolean 
 // council experiment is on).
 const COUNCIL_LINE = 'When the user asks for a council on something ("run a council on this", "ask the council", /council partway through a message), call ask_council with the question, then end your turn.';
 
-export function serverInstructions(selfId: string, o: { one: boolean; bulletReplies: boolean; projects: boolean; council?: boolean }): string {
+export function serverInstructions(selfId: string, o: { one: boolean; bulletReplies: boolean; projects: boolean; council?: boolean; plugins?: boolean }): string {
   const guide = guideLine();
-  const patches = patchesLine();
+  const patches = (o.plugins && pluginsLine()) || patchesLine();
   return (
     `This session is a thread in Threadbear, the app the user runs agent threads in (thread id ${selfId}). ` +
     userLine() +
@@ -3427,15 +3524,41 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
   );
 }
 
-export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: (shared?: boolean) => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, memory?: () => MemoryToolControl | undefined, tasks?: () => TaskControl | undefined, multiReview = false, archive?: () => ArchiveToolControl | undefined, council = false): McpSdkServerConfigWithInstance {
+// The SDK drops a name a tool's schema doesn't have before the handler runs,
+// so the schema it's given lists the same arguments and lets anything
+// through, and the call is checked here, as CodexTools.call and AcpMcpServer
+// check theirs. end_turn does this for itself (above).
+type SdkTool = ReturnType<typeof buildThreadbearTools>[number];
+// create_project, update_project and end_turn are whole loose objects
+// already, and check what they're given (coordinatorsGone, endTurn).
+const wholeSchema = (t: SdkTool): z.ZodObject | undefined => ('_zod' in t.inputSchema ? (t.inputSchema as unknown as z.ZodObject) : undefined);
+const shapeOf = (t: SdkTool): z.ZodRawShape => (wholeSchema(t)?.shape ?? t.inputSchema) as z.ZodRawShape;
+export function settlingNames(t: SdkTool): SdkTool {
+  if (t.name === END_TURN_TOOL) return t;
+  const whole = wholeSchema(t);
+  const shape = shapeOf(t);
+  const run = t.handler as (args: unknown, extra: unknown) => Promise<Result>;
+  const handler = async (args: Record<string, unknown>, extra: unknown): Promise<Result> => {
+    const settled = settleToolArgs(t.name, Object.keys(shape), args);
+    if ('problem' in settled) return fail(settled.problem);
+    if (whole) return run(settled.args, extra);
+    const fits = z.object(shape).safeParse(settled.args);
+    return fits.success ? run(fits.data, extra) : fail(`Those arguments don't fit ${t.name}: ${z.prettifyError(fits.error)}`);
+  };
+  return { ...t, inputSchema: letAnythingThrough(shape), handler } as unknown as SdkTool;
+}
+
+export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: (shared?: boolean) => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, memory?: () => MemoryToolControl | undefined, tasks?: () => TaskControl | undefined, archive?: () => ArchiveToolControl | undefined, council = false, plugins = false): McpSdkServerConfigWithInstance {
   const one = oneReply();
+  const tools = buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, oneReply: () => one, gateway, gatewayHealth, remote, memory, tasks, archive, council });
   const server = createSdkMcpServer({
     name: SERVER_NAME,
     version: RUNNER_VERSION,
-    instructions: serverInstructions(selfId, { one, bulletReplies: bulletReplies(), projects: Boolean(projects), council }),
-    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, oneReply: () => one, gateway, gatewayHealth, remote, memory, tasks, multiReview, archive, council }),
+    instructions: serverInstructions(selfId, { one, bulletReplies: bulletReplies(), projects: Boolean(projects), council, plugins }),
+    tools: tools.map(settlingNames),
   });
   server.tools = [...ALWAYS_ASK_TOOLS].map((name) => ({ name: name.split('__').at(-1)!, permission_policy: 'always_ask' as const }));
+  noteServerTakes(server, new Map(tools.filter((t) => t.name !== END_TURN_TOOL).map((t) => [t.name, Object.keys(shapeOf(t))])));
   return server;
 }
 

@@ -29,6 +29,7 @@ import path from 'node:path';
 import { RUNNER_VERSION } from '../../config.ts';
 import { stripModelSuffix } from '../../accounts.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, missingLinksNudge, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
+import { findServerArgProblem } from '../../tool-args.ts';
 import { missingFileLinks } from '../../highlights.ts';
 import { newlyLeftOut, pluginStorePaths, sharedPlugins, shareClaudeHome, type SharedPlugins } from '../../claude-home-share.ts';
 
@@ -770,6 +771,7 @@ class ClaudeSession implements AgentSession {
   // Whether this session has the threadbear server's end_turn, and whether
   // the turn now ending called it (a taken call, from the PostToolUse hook).
   private hasEndTurn = false;
+  private threadbearServer: object | undefined;
   private endTurnTaken = false;
   // askBeforeEveryTool was called.
   private askEvery = false;
@@ -931,6 +933,7 @@ class ClaudeSession implements AgentSession {
     };
     const servers = deps.mcpServersFor?.(opts.threadId);
     if (servers && Object.keys(servers).length) options.mcpServers = servers;
+    this.threadbearServer = servers?.threadbear;
     if (servers?.threadbear_shared && deps.replaceGateway?.(opts.account.configDir, opts.cwd)) options.disallowedTools = ['mcp__connectors'];
     this.hasEndTurn = Object.keys(servers ?? {}).some((k) => END_TURN_FULL_NAME.startsWith(`mcp__${k}__`));
     if (opts.model) options.model = opts.model;
@@ -1336,9 +1339,15 @@ class ClaudeSession implements AgentSession {
     }
   }
 
+  // Why a threadbear call will be refused by its server for a name in its
+  // arguments (tool-args.ts): it gets no card, of its own or on another's.
+  private findMisnamed(name: string, input: Record<string, unknown>): string | undefined {
+    return name.startsWith('mcp__threadbear__') ? findServerArgProblem(this.threadbearServer, name.slice('mcp__threadbear__'.length), input) : undefined;
+  }
+
   // Whether a call would come to a card in this mode, roughly (ASKS_IN_ASK).
   private wouldAsk(name: string, input: Record<string, unknown>): boolean {
-    if (name === 'AskUserQuestion' || name === 'ExitPlanMode') return false;
+    if (name === 'AskUserQuestion' || name === 'ExitPlanMode' || this.findMisnamed(name, input)) return false;
     if (this.deps.alwaysAsk?.has(name) || (this.outside && outsideAsks(name))) return true;
     if (this.deps.neverAsk?.has(name)) return false;
     if (this.mode === 'full' || this.mode === 'plan') return false;
@@ -1674,6 +1683,8 @@ class ClaudeSession implements AgentSession {
     const outsideSend = this.outsideSends.delete(o.toolUseID) || (this.outside && outsideAsks(name));
     if (!outsideSend && this.deps.neverAsk?.has(name) && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
     if (!outsideSend && this.mode === 'full' && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
+    const misnamed = this.findMisnamed(name, input);
+    if (misnamed) return { behavior: 'deny', message: misnamed, toolUseID: o.toolUseID };
     // "Plan first": the plan goes to Mike as a plan card, and this call
     // waits on it like any approval. Approving it answers with the mode to
     // leave plan mode for (setMode below), as the CLI's own prompt does.

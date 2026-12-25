@@ -761,9 +761,13 @@ test('the backfill brings clears from before their machine over, and the sweep a
 // way it did before the machine, and the clear's row has its clearState
 // (the release's schema needs it once the stone is done).
 test('during the stepping stone a removal needing a clear goes through with the rest of its batch', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
   try {
     const convex = path.join(import.meta.dirname, '../../../convex');
+    // Beside runner/ as in the repo, as the backend shares some of its files.
+    const root = path.join(top, 'convex');
+    fs.mkdirSync(root);
+    fs.symlinkSync(path.join(convex, '../runner'), path.join(top, 'runner'));
     for (const f of fs.readdirSync(convex)) if (f.endsWith('.ts')) fs.copyFileSync(path.join(convex, f), path.join(root, f));
     const stepping = path.join(root, 'stepping.ts');
     fs.writeFileSync(stepping, fs.readFileSync(stepping, 'utf8').replace('export const STEPPING: readonly string[] = [];', "export const STEPPING: readonly string[] = ['clearState'];"));
@@ -778,7 +782,7 @@ test('during the stepping stone a removal needing a clear goes through with the 
     assert.equal(s.rows('threadClears').length, 0, 'the id opens');
     assert.equal(s.rows('messages').filter((m) => m.threadId === 'BIG').length, 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(top, { recursive: true, force: true });
   }
 });
 
@@ -1777,6 +1781,68 @@ test('Daybreak 242: a take and a revoke in turn: whichever commits first wins, a
   assert.equal(commandRow(s, second).state, 'failed');
   assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: second, attempt: 'attempt-second' }), false);
   assert.equal(commandRow(s, second).takenAt, undefined);
+});
+
+test('owner rotation keeps both queues during handover, then only the new one can be listed or taken', async (t) => {
+  t.after(() => { process.env.RUNNER_KEY = OWNER; delete process.env.RUNNER_KEY_NEXT; });
+  const s = await setup();
+  const next = 'next-owner';
+  const queue = async (key: string) => await call(s.ctx, relay.queueCommand, { key, runnerId: MINI, kind: 'create', args: { text: 'hello' } }) as string;
+  const old = await queue(OWNER);
+  const taken = await queue(OWNER);
+  process.env.RUNNER_KEY_NEXT = next;
+  const fresh = await queue(next);
+  const pending = await call(s.ctx, sync.pendingCommands, { key: MINI_KEY, runnerId: MINI });
+  assert.deepEqual((await listed(s)).sort(), [old, taken, fresh].sort());
+  assert.ok(!JSON.stringify(pending).includes(await sha256(OWNER)));
+  const take = (commandId: string) => call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId, attempt: 'take-once' });
+  assert.equal(await take(taken), true);
+  process.env.RUNNER_KEY = next;
+  delete process.env.RUNNER_KEY_NEXT;
+  assert.deepEqual(await listed(s), [fresh]);
+  assert.equal(await take(old), false);
+  assert.equal(commandRow(s, old).state, 'failed');
+  assert.deepEqual(commandRow(s, old).args, {});
+  assert.equal(await take(taken), true);
+  await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: taken, ok: true });
+  assert.equal(commandRow(s, taken).state, 'done');
+  assert.equal(await take(fresh), true);
+});
+
+test('hourly cleanup clears old and unattributed owner commands and leaves the new key, phone and save alone', async (t) => {
+  t.after(() => { process.env.RUNNER_KEY = OWNER; });
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const send = async (key: string) => await call(s.ctx, relay.queueCommand, { key, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'hello' } }) as string;
+  const legacy = await send(OWNER);
+  delete commandRow(s, legacy).issuerOwnerHash;
+  const older = await send(OWNER);
+  delete commandRow(s, older).issuerOwnerHash;
+  const save = await s.ctx.db.insert('commands', { runnerId: MINI, threadId: 'B', kind: 'save', args: {}, state: 'pending', createdAt: Date.now() });
+  const old = await send(OWNER);
+  const phoneId = await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'hello' });
+  process.env.RUNNER_KEY = 'next-owner';
+  const fresh = await send(process.env.RUNNER_KEY);
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: older }), false);
+  assert.equal(commandRow(s, older).state, 'failed');
+  assert.deepEqual(commandRow(s, older).args, {});
+  assert.deepEqual((await listed(s)).sort(), [fresh, phoneId, save].sort());
+  await call(s.ctx, sync.dropExpiredSenders, {});
+  const sweep = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).find((j) => j.fn.endsWith('dropLegacyCommands'));
+  assert.ok(sweep);
+  await call(s.ctx, sync.dropLegacyCommands, sweep.args);
+  for (const id of [legacy, old]) assert.equal(commandRow(s, id).state, 'failed');
+  assert.deepEqual((await listed(s)).sort(), [fresh, phoneId, save].sort());
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: save }), true);
+});
+
+test('a box start needs its original key to still be active at insertion', async () => {
+  const s = await setup();
+  const fields = { runnerId: MINI, kind: 'create', args: { text: 'first', from: 'mac' }, createdAt: Date.now() };
+  const { queued } = load('machines');
+  await assert.rejects(queued(s.ctx, fields), /active owner key/);
+  await assert.rejects(queued(s.ctx, { ...fields, issuerOwnerHash: await sha256('retired') }), /active owner key/);
+  assert.equal(s.rows('commands').length, 0);
 });
 
 test("Daybreak 242: a phone's command from before issuerTokenId fails closed; the main Mac's and a box's own still run", async () => {

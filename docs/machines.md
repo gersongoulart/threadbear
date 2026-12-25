@@ -74,7 +74,7 @@ From `pending`:
 - `CANCEL (phone)` → `failed`. The phone takes the message back before its runner has it.
 - `WAKE_FAILED (server)` → `failed`. The personal cloud runner could not be reached before it took this command.
 - `THREAD_ELSEWHERE (runner)` → `failed`. Its thread moved to another runner or was deleted before it was taken, so this runner never runs it.
-- `SENDER_GONE (runner)` → `failed`. The phone or browser that asked was signed out, or its sign-in ran out, before its runner took it: nothing it asked for runs after that.
+- `SENDER_GONE (runner)` → `failed`. The sending device lost access or the owner key changed before the runner took the command.
 - `EXPIRED after 14 days` → `failed`. Nobody took it in two weeks.
 - `EXPIRE (server)` → `failed`. The sweep finds it waiting past two weeks (rows from before timers).
 
@@ -513,6 +513,7 @@ kept, and no key works for it.
   awake --> awake : SAVED(storageId, bytes) (runner) / saved
   awake --> asleep : PAUSED(attempt?) (server) [notStale] / pausedByGuard
   awake --> awake : CREATED(providerBoxId, attempt?) (server) [notStale] / noteBox
+  awake --> shelved : START_CANCELLED (owner) / shelve
   awake --> archiving : ARCHIVE (owner) / askArchiveSave
   saving --> asleep : SAVED(storageId, bytes) (runner) / sleep
   saving --> saving : CREATED(providerBoxId, attempt?) (server) [notStale] / noteBox
@@ -628,6 +629,7 @@ From `awake`:
 - `SAVED(storageId, bytes) (runner)` stays put. The box saved the thread unasked: the save replaces the last one, and it stays awake.
 - `PAUSED(attempt?) (server)` [notStale] → `asleep`. The billing guard paused the box (past its day's hours, or silent past its lease): the thread sleeps as it was.
 - `CREATED(providerBoxId, attempt?) (server)` [notStale] stays put. The provider's id for the box that's up, arriving late: kept, for pausing and deleting it.
+- `START_CANCELLED (owner)` → `shelved`. The key that asked for the thread retired before its first command ran. There is no thread to save. Pause the box and keep any work on it.
 - `ARCHIVE (owner)` → `archiving`. Mike archives the thread: the box is asked to save it first, so unarchiving comes back to where it was.
 
 From `saving`:
@@ -920,3 +922,105 @@ From `pending`:
 - `IGNORE (backend)` → `ignored`. The owner ignored the request.
 - `EXPIRE (backend)` → `expired`. The page was removed before the owner answered.
 - `TIMED_OUT at expiresAt` → `expired`. 24 hours passed without owner action.
+
+## cloudHost
+
+The owner's cloud runner: one machine and disk in a Fly app of its own, made from the app, woken for messages, and deleted when the owner says or when it never came up.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "creating" as creating
+  creating : retryAt, giveUpAt
+  note right of creating
+Fly is being asked for its disk and
+machine.
+  end note
+  state "booting" as booting
+  booting : machineId, giveUpAt
+  note right of booting
+The machine is on, installing the runner
+and the CLIs. It checks in once they are
+there.
+  end note
+  state "ready" as ready
+  ready : machineId, at
+  note right of ready
+In use: asleep when idle, and woken by a
+message (cloudRunner.ts).
+  end note
+  state "removing" as removing
+  removing : settledAt, retryAt, tries, error?, refused?
+  note right of removing
+Its key is dead, and its machine, disk
+and app are being deleted. This goes on
+until Fly says they are gone.
+  end note
+  state "failed" as failed
+  failed : error, at
+  note right of failed
+It never came up, and nothing of it is
+on Fly. The owner can see why, and set
+one up again.
+  end note
+  state "removed" as removed
+  removed : at
+  note right of removed
+Gone: the row is deleted in the step
+that put it here.
+  end note
+  [*] --> creating : CREATE (owner) / create
+  creating --> booting : CREATED(machineId) (server) / created
+  creating --> removing : FAILED(error) (server) / failed
+  creating --> creating : RETRY at retryAt [1. timeLeft] / createAgain
+  creating --> removing : RETRY at retryAt [else] / createTimeout
+  creating --> removing : REMOVE (owner) / cancel
+  booting --> ready : READY (runner) / ready
+  booting --> removing : BOOT_TIMEOUT at giveUpAt / bootTimeout
+  booting --> removing : REMOVE (owner) / remove
+  ready --> removing : REMOVE (owner) / remove
+  removing --> failed : GONE (server) [1. neverCameUp] / gone
+  removing --> removed : GONE (server) [2. settled] / removed
+  removing --> removing : REFUSED (server) / refused
+  removing --> removing : RETRY at retryAt / removeAgain
+  removing --> removed : FORGET (owner) [outOfReach] / removed
+  failed --> removed : REMOVE (owner) / removed
+  removed --> [*]
+```
+
+How a row is born:
+
+- `CREATE (owner)` → `creating`. The owner has connected Fly and said who pays: its disk and machine are asked for.
+
+From `creating`:
+
+- The clock sends `RETRY` at retryAt. This try has had long enough, and hasn't said the machine is made.
+- `CREATED(machineId) (server)` → `booting`. The machine is made and is starting.
+- `FAILED(error) (server)` → `removing`. Fly said no in a way that trying again won't change.
+- `RETRY at retryAt` [1. timeLeft] stays put. Another try, which finds whatever the last one made.
+- `RETRY at retryAt` [else] → `removing`. Ten minutes of trying: whatever was made is deleted.
+- `REMOVE (owner)` → `removing`. The owner cancels: whatever was made is deleted.
+
+From `booting`:
+
+- The clock sends `BOOT_TIMEOUT` at giveUpAt. Fifteen minutes, and its runner hasn't checked in.
+- `READY (runner)` → `ready`. Its runner's first heartbeat. Its boot token stops working.
+- `BOOT_TIMEOUT at giveUpAt` → `removing`. It never came up, so it is deleted rather than left on.
+- `REMOVE (owner)` → `removing`. The owner cancels.
+
+From `ready`:
+
+- `REMOVE (owner)` → `removing`. The owner deletes it, with everything on its disk.
+
+From `removing`:
+
+- The clock sends `RETRY` at retryAt. Fly hasn't said it's all gone.
+- `GONE (server)` [1. neverCameUp] → `failed`. Nothing is left on Fly. What went wrong is kept for the owner.
+- `GONE (server)` [2. settled] → `removed`. Nothing is left on Fly, and the row goes in this step.
+- `REFUSED (server)` stays put. Fly turned the app's key down: the owner is asked to delete the app on fly.io. It goes on being tried.
+- `RETRY at retryAt` stays put. Fly is asked again.
+- `FORGET (owner)` [outOfReach] → `removed`. The owner says they have deleted the app on fly.io themselves, or a copy of the data lets go of it.
+
+From `failed`:
+
+- `REMOVE (owner)` → `removed`. The owner puts it away, or sets up another.

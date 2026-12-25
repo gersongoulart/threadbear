@@ -88,12 +88,20 @@ final class TasksStore {
     /// The open tasks an agent says it finished, by task, with the thread
     /// whose Done card it waits on (the runner's heartbeat, backend API 161).
     var agentFinished: [String: String] = [:] {
-        didSet { if agentFinished != oldValue { settling.formIntersection(agentFinished.keys) } }
+        didSet {
+            guard agentFinished != oldValue else { return }
+            settling.formIntersection(agentFinished.keys)
+            recomputeInbox()
+        }
     }
     /// From 161 the user can say one isn't finished; before, only a new status settles it.
     var canSettle = false
     /// Said isn't finished here, till the runner's list drops it.
     private(set) var settling: Set<String> = []
+
+    /// The threads in the Inbox, for the tasks it lists over them; nil on the
+    /// Tasks page, and with no view ticked for it.
+    var inboxThreads: Set<String>? { didSet { if inboxThreads != oldValue { recomputeInbox() } } }
 
     // Month
     /// The first of the month shown.
@@ -113,6 +121,10 @@ final class TasksStore {
     private(set) var hiddenClosedCount = 0
     private(set) var columns: [TaskBoardColumn] = []
     private(set) var monthLayout: TaskMonthLayout?
+    /// The Inbox's tasks, most pressing first (InboxTasks).
+    private(set) var inboxTasks: [TaskView.Pair] = []
+    /// The task each thread in the Inbox stands for there, by thread.
+    private(set) var inboxHeld: [String: InboxTasks.Held] = [:]
 
     struct ProjectName: Equatable, Identifiable {
         var id: String
@@ -136,19 +148,21 @@ final class TasksStore {
         chip.findView(in: savedViews)?.name ?? chip.title
     }
 
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var ready = false
     @ObservationIgnored private var everyLines: [TaskLine] = []
 
-    init(defaults: UserDefaults = .standard, now: Date = .now) {
+    /// The page's choices are remembered in `defaults`; nil has none to read or
+    /// save (the Inbox, which would otherwise save over the page's).
+    init(defaults: UserDefaults? = .standard, now: Date = .now) {
         self.defaults = defaults
-        filter = TaskFilter(storageKey: defaults.string(forKey: "taskFilter") ?? "all")
-        layout = TasksLayout(rawValue: defaults.string(forKey: "taskLayout") ?? "") ?? .list
-        sort = TaskSort(rawValue: defaults.string(forKey: "taskSort") ?? "") ?? .added
-        group = TaskGroup(rawValue: defaults.string(forKey: "taskGroup") ?? "") ?? TaskGroup.none
-        showClosed = defaults.bool(forKey: "taskShowClosed")
-        subtaskRows = defaults.bool(forKey: "taskSubtaskRows")
-        agentAdded = defaults.object(forKey: "taskAgentAdded") as? Bool ?? true
+        filter = TaskFilter(storageKey: defaults?.string(forKey: "taskFilter") ?? "all")
+        layout = TasksLayout(rawValue: defaults?.string(forKey: "taskLayout") ?? "") ?? .list
+        sort = TaskSort(rawValue: defaults?.string(forKey: "taskSort") ?? "") ?? .added
+        group = TaskGroup(rawValue: defaults?.string(forKey: "taskGroup") ?? "") ?? TaskGroup.none
+        showClosed = defaults?.bool(forKey: "taskShowClosed") ?? false
+        subtaskRows = defaults?.bool(forKey: "taskSubtaskRows") ?? false
+        agentAdded = defaults?.object(forKey: "taskAgentAdded") as? Bool ?? true
         let day = TaskDay(date: now)
         today = day
         month = TaskMonth.getMonthStart(day)
@@ -156,7 +170,7 @@ final class TasksStore {
         ready = true
     }
 
-    private func save(_ value: Any, _ key: String) { defaults.set(value, forKey: key) }
+    private func save(_ value: Any, _ key: String) { defaults?.set(value, forKey: key) }
 
     /// A new list of views: a choice it no longer has falls back (to All, or
     /// Pressing to its view) and is remembered so. With no list yet, the
@@ -188,6 +202,10 @@ final class TasksStore {
         ProjectTasks.status(task) { [threadLive] in threadLive[$0] }
     }
 
+    func getNeedsYou(_ task: PhoneTask) -> Bool {
+        ProjectTasks.needsYou(task) { [threadLive] in threadLive[$0] }
+    }
+
     // MARK: Following the runner
 
     /// Reads the runner's tasks live until cancelled.
@@ -200,18 +218,25 @@ final class TasksStore {
             recompute()
         }
         loadNote = nil
-        do {
-            for try await list in backend.allTasks(runnerId: runnerId) {
+        while !Task.isCancelled {
+            do {
+                for try await list in backend.allTasks(runnerId: runnerId) {
+                    guard !Task.isCancelled else { return }
+                    loadNote = nil
+                    serverTasks = list
+                    prune()
+                    recompute()
+                }
+                return
+            } catch {
                 guard !Task.isCancelled else { return }
-                serverTasks = list
-                prune()
+                loadNote = error.localizedDescription
+                if serverTasks == nil { serverTasks = [] }
                 recompute()
+                // Signed out: only a new connection helps, which starts this again.
+                if case TransportError.unauthorized = error { return }
+                try? await Task.sleep(for: .seconds(2))
             }
-        } catch {
-            guard !Task.isCancelled else { return }
-            loadNote = error.localizedDescription
-            if serverTasks == nil { serverTasks = [] }
-            recompute()
         }
     }
 
@@ -350,13 +375,15 @@ final class TasksStore {
         for t in shown { byId[t.id] = t }
         tasksById = byId
         let live = threadLive
-        let status: (PhoneTask) -> TaskStatus = { t in ProjectTasks.status(t) { live[$0] } }
+        let pair: (PhoneTask, PhoneTask) -> TaskView.Pair = { t, from in
+            (t, ProjectTasks.status(from) { live[$0] }, ProjectTasks.needsYou(from) { live[$0] })
+        }
         all = shown.map { t in
             // Just ticked off: still in its place for a moment, ticked.
             if lingering.contains(t.id), t.isClosed, let was = serverTasks?.first(where: { $0.id == t.id }), !was.isClosed {
-                return (t, status(was))
+                return pair(t, was)
             }
-            return (t, status(t))
+            return pair(t, t)
         }
         let filter = activeFilter
         let views = savedViews ?? []
@@ -364,24 +391,37 @@ final class TasksStore {
         counts = TaskFilters.countOpenTasks(all, filters: chips + (filter.projectId == nil ? [] : [filter]), today: today,
                                             views: views, now: now)
         var perProject: [String: Int] = [:]
-        for (t, s) in all where s != .done && s != .dropped {
+        for (t, s, _) in all where !s.isClosed {
             for id in TaskView.memberships(t) { perProject[id, default: 0] += 1 }
         }
         projectCounts = perProject
         let today = today
         let query = query
         let matching = all.filter {
-            filter.matches($0.task, status: $0.status, today: today, views: views, now: now) && TaskFilters.matchesSearch($0.task, query: query)
+            filter.matches($0.task, status: $0.status, needsYou: $0.needsYou, today: today, views: views, now: now) && TaskFilters.matchesSearch($0.task, query: query)
         }
         let show = shownShow
         lines = TaskView.lines(matching, all: all, show: show, sort: shownSort)
         var every = show
         every.subtaskRows = true
         everyLines = TaskView.lines(matching, all: all, show: every, sort: shownSort)
-        hiddenClosedCount = show.closed ? 0 : matching.filter { $0.status == .done || $0.status == .dropped }.count
+        hiddenClosedCount = show.closed ? 0 : matching.filter { $0.status.isClosed }.count
         columns = TaskFilters.listBoardColumns(lines)
         recomputeRows()
         recomputeMonth()
+        recomputeInbox()
+    }
+
+    private func recomputeInbox() {
+        guard ready else { return }
+        guard let inboxThreads else {
+            if !inboxTasks.isEmpty { inboxTasks = [] }
+            if !inboxHeld.isEmpty { inboxHeld = [:] }
+            return
+        }
+        let listing = InboxTasks.list(views: savedViews ?? [], tasks: all, finished: agentFinished, inbox: inboxThreads, now: .now)
+        inboxTasks = listing.tasks
+        inboxHeld = listing.held
     }
 
     private func recomputeRows() {

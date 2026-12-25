@@ -31,6 +31,7 @@ import { BOX_KEY_DEAD, BOX_KEY_PREFIX, isThreadId, mayUseStorage } from './runne
 import { commandStorageIds, deleteIfUnused, endCommandFiles, failUntaken, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, moveView, uploadedBy } from './sync';
 import { senderGone } from './commandSender';
 import { HELD_BACK, scrubText } from './redaction';
+import { b64, seal, sealKey, unseal } from './sealing';
 
 // A virtual runner's limits when it's made (runnerServices.limits).
 // The smallest box a virtual runner may have (setRunnerService).
@@ -51,49 +52,10 @@ const REPO_CHARS = 2048;
 const bad = (message: string) => new ConvexError({ kind: 'badArgs', message });
 const conflict = (message: string) => new ConvexError({ kind: 'conflict', message });
 
-// ------------------------------------------------------------ sealing (actions only)
-
-const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
-const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+// ------------------------------------------------------------ sealing (sealing.ts, actions only)
 
 export function randomHex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-// This file's deployment settings (BOX_SEAL_KEY, FLY_APP), read in one place.
-const setting = (name: 'BOX_SEAL_KEY' | 'FLY_APP'): string | undefined => process.env[name];
-
-// BOX_SEAL_KEY: 32 random bytes in base64, set once per deployment
-// (`npx convex env set BOX_SEAL_KEY "$(openssl rand -base64 32)"`).
-// Changing it makes every sealed token and thread key unreadable.
-async function sealKey(): Promise<CryptoKey> {
-  const raw = setting('BOX_SEAL_KEY');
-  let bytes: Uint8Array | undefined;
-  try {
-    bytes = raw ? unb64(raw.trim()) : undefined;
-  } catch {
-    bytes = undefined;
-  }
-  if (!bytes || bytes.length !== 32) throw new ConvexError({ kind: 'config', message: 'BOX_SEAL_KEY must be set on this deployment to 32 random bytes in base64' });
-  return crypto.subtle.importKey('raw', bytes as Uint8Array<ArrayBuffer>, 'AES-GCM', false, ['encrypt', 'decrypt']);
-}
-
-// AES-GCM with a fresh 12-byte IV, as base64(iv || ciphertext). `purpose`
-// is bound in as associated data, so one sealed value can't be passed off
-// as another (a thread key handed back as a login's token, or one login's
-// token as another's).
-async function seal(key: CryptoKey, plain: Uint8Array, purpose: string): Promise<string> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(purpose) }, key, plain as Uint8Array<ArrayBuffer>));
-  const out = new Uint8Array(iv.length + ct.length);
-  out.set(iv);
-  out.set(ct, iv.length);
-  return b64(out);
-}
-
-async function unseal(key: CryptoKey, sealed: string, purpose: string): Promise<Uint8Array> {
-  const b = unb64(sealed);
-  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.slice(0, 12), additionalData: new TextEncoder().encode(purpose) }, key, b.slice(12)));
 }
 
 const tokenPurpose = (login: string) => `cloudToken:${login}`;
@@ -333,7 +295,7 @@ const IMAGE = /^[\x21-\x7e]{1,300}$/;
 // machines with no credentials. A fork's workflow pushes to its own app
 // (docs/forking.md).
 function defaultBoxImage(provider: string): string {
-  const app = setting('FLY_APP')?.trim();
+  const app = process.env.FLY_APP?.trim();
   if (provider !== 'fly' || !app) throw bad("image must be given: there's no default box image without FLY_APP set on this deployment");
   return followMainImage(app);
 }
@@ -469,12 +431,12 @@ export const startThread = action({
     const sealedThreadKey = await seal(await sealKey(), crypto.getRandomValues(new Uint8Array(32)), threadKeyPurpose(a.threadId));
     // Shaped as a runner's own (runner.json's sync.runnerId): 12 hex.
     const runnerId = randomHex(6);
-    return await ctx.runMutation(internal.boxes.beginThread, { ...a, runnerId, sealedThreadKey });
+    return await ctx.runMutation(internal.boxes.beginThread, { ...a, runnerId, sealedThreadKey, issuerOwnerHash: await sha256(key) });
   },
 });
 
 export const beginThread = internalMutation({
-  args: { ...startArgs, runnerId: v.string(), sealedThreadKey: v.string() },
+  args: { ...startArgs, runnerId: v.string(), sealedThreadKey: v.string(), issuerOwnerHash: v.string() },
   returns: v.object({ runnerId: v.string(), commandId: v.id('commands') }),
   handler: async (ctx, a) => {
     const service = await ctx.db.get("runnerServices", a.serviceId);
@@ -491,7 +453,7 @@ export const beginThread = internalMutation({
     await ctx.db.insert('runners', { runnerId: a.runnerId, name: service.name, version: '', startedAt: '', draining: false, threadCount: 0, lastSeenAt: 0, box: { serviceId: a.serviceId } });
     await addBox(ctx, { serviceId: a.serviceId, threadId: a.threadId, runnerId: a.runnerId, login: a.login, repo: a.repo, sealedThreadKey: a.sealedThreadKey });
     // For its own thread (the box takes only that), from the main Mac.
-    const commandId = await queued(ctx, { runnerId: a.runnerId, threadId: a.threadId, kind: 'create', args: { ...create, from: 'mac' }, createdAt: Date.now() });
+    const commandId = await queued(ctx, { issuerOwnerHash: a.issuerOwnerHash, runnerId: a.runnerId, threadId: a.threadId, kind: 'create', args: { ...create, from: 'mac' }, createdAt: Date.now() });
     // Listed at once, everywhere, before its box has written anything (it may wait a while for a token).
     await ctx.db.insert('threadIndex', firstIndexRow(a));
     return { runnerId: a.runnerId, commandId };
@@ -1046,6 +1008,16 @@ export const wakeWaiting = machines.internalMutation({
     // waiting for a token (ROOM's other step) and uses none of the room.
     for (const row of await ctx.db.query('boxes').withIndex('by_service_state', (q) => q.eq('serviceId', serviceId).eq('boxState.kind', 'waitingForRoom')).take(WAKE_BATCH)) {
       if ((await countRunning(ctx, serviceId, max)) >= max) break;
+      // Rotation may have finished before the hourly cleanup. A box
+      // started here has its create first, queued when its runner was made.
+      const first = await ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', row.runnerId).eq('state', 'pending')).first();
+      if (first?.kind === 'create' && first.threadId === row.threadId) {
+        const gone = await senderGone(ctx, first);
+        if (gone) {
+          await failUntaken(ctx, first, 'SENDER_GONE', gone);
+          continue;
+        }
+      }
       const r = await boxMachine.send(machineCtx, row._id, { type: 'ROOM' });
       if (r.status === 'done' && r.to === 'creating') woken++;
     }
@@ -1122,11 +1094,11 @@ async function archiveMirrorRows(ctx: MutationCtx, row: Pick<Doc<'boxes'>, 'runn
   const thread = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', row.threadId)).unique();
   if (thread && thread.runnerId === row.runnerId && thread.view !== 'den') {
     const from = thread.view;
-    await ctx.db.patch('threads', thread._id, { view: 'den', wantView: undefined, archivedAt: thread.archivedAt ?? nowIso, status: 'idle', needsYou: false, updatedMs: now });
+    await ctx.db.patch('threads', thread._id, { view: 'den', wantView: undefined, archivedAt: thread.archivedAt ?? nowIso, status: 'idle', turnStartedAt: undefined, needsYou: false, updatedMs: now });
     await moveView(ctx, row.runnerId, from, 'den');
   }
   const index = await ctx.db.query('threadIndex').withIndex('by_runner_thread', (q) => q.eq('runnerId', row.runnerId).eq('threadId', row.threadId)).unique();
-  if (index && !index.archivedAt && !index.deleted) await ctx.db.patch('threadIndex', index._id, { archivedAt: nowIso, status: 'idle', updatedMs: now });
+  if (index && !index.archivedAt && !index.deleted) await ctx.db.patch('threadIndex', index._id, { archivedAt: nowIso, status: 'idle', turnStartedAt: undefined, updatedMs: now });
 }
 
 /**

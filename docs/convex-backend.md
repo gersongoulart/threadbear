@@ -80,6 +80,10 @@ dashboard panel.
   that token is good (`commandSender.ts senderGone`, Daybreak 242); revoking a token
   fails what it left waiting (`sync:dropSenderCommands`), as an hourly cron
   does for tokens that ran out (`sync:dropExpiredSenders`).
+  The same checks apply to commands from the main Mac, including a new
+  thread in a box. Each keeps the full SHA-256 digest of the issuing owner
+  key (`issuerOwnerHash`). The hourly job also clears pending commands
+  whose key is gone or unknown (`sync:dropLegacyCommands`).
 - `runner/src/sync.ts`: the mirror, documented in docs/protocol/moves.md
   ("Sync"): on with `sync.url` in `runner.json` and `secrets/convex-key`;
   threads, messages (all of them, backfilled once), the pending
@@ -241,6 +245,7 @@ Queries:
   rows, newest `lastActivityAt` first; the den is capped at 100. A row is
   `threadId, runnerId, title, cwd, accountId, provider, model?, status,
   needsYou, unread, preview, createdAt, lastActivityAt, lastActivityMs,
+  turnStartedAt? (API 170, during a turn: what a working row's timer counts from),
   snoozedUntil?, snoozedUntilRestart?, archivedAt?, costUsd?, projects?:
   [{ id, title }], working?, pendingApproval?, asks?, asksSeq?, next?,
   needs?, pendingReviews?, waitingForRoom?, links?, view`. `links` (API 28) are an active (unarchived) thread's patch link buttons (`{ title, url, icon? }`, web pages only), which the phone shows over its message box and opens itself. `asks` and `asksSeq`
@@ -288,8 +293,11 @@ Queries:
   the divider before the turn it started ("5 min later · Codex
   answered"), as the Mac does. A note carries `noteCard` (API 149), what
   its pill shows (kind, `warning`, headline, detail, facts; docs/protocol/moves.md,
-  "Messages"); one without it is drawn as a plain pill of its words. It
-  reads Convex alone, so it works while the Mac is asleep. The website watches only the newest 30 with it and
+  "Messages"); one without it is drawn as a plain pill of its words. A
+  follow-up's note carries `startedThreadId` (API 167), the thread its pill
+  opens. The message or note about the reply that woke a thread carries
+  `reply` (on these pages since API 174), who sent what, for the phones and
+  the website to draw as theirs. It reads Convex alone, so it works while the Mac is asleep. The website watches only the newest 30 with it and
   reads older pages once, with `beforeSeq` (`web/src/transcript.ts`). The
   iPhone does the same with an 80-row live page and chunks of 200
   (`MessageHistory.swift`), watching `phone:images` from the first row read
@@ -314,7 +322,9 @@ Queries:
 - `phone:command({ token, commandId })` → `{ state: "pending" | "taken" |
   "done" | "failed", note?, threadId?, result? }`. `result` (API 62) is a
   `slashCommands` command's answer, the thread's list; (API 159) a
-  `parseView` command's, the runner's `tasks.parseView` reply.
+  `parseView` command's, the runner's `tasks.parseView` reply; (API 175) a
+  `prStates` command's, `[{ url, state, title? }]`; (API 177) an `askTask`
+  command's, the runner's `tasks.ask` reply, or `{ undo }`.
 - `phone:waiting({ token, threadId })` (API 57) → the thread's `send`
   commands not yet finished, oldest first: `{ commandId, state: "pending" |
   "taken", text, photos, videos?, createdAt }` (`videos`, API 114, only when
@@ -382,6 +392,21 @@ phone names must be one that has heartbeated (or `"any"`), else
   (docs/protocol/task-workspace.md, "Saved views on the website"). Only for a
   runner `phone:runners` marks `parseView: true`; another is refused with
   `badArgs`.
+- `phone:prStates({ token, threadId, urls })` (API 175) → commandId or
+  null: asks the thread's runner for the title and state (`open`, `draft`,
+  `merged`, `closed`) of up to 40 pull requests its replies link to, for
+  their pills. A `prStates` command for no thread, so it holds up nothing
+  sent to one; the runner answers from its own `gh`, leaving out a PR it
+  can't place. `urls` are tidy (`https://github.com/o/r/pull/1`). Null, with
+  nothing queued, unless that runner is online and `phone:runners` marks it
+  `prStates: true`; never a box, so reading a thread wakes nothing.
+- `phone:askTask({ token, runnerId, taskId, text, turns? })` and
+  `phone:applyTaskChanges({ token, runnerId, changes, undo? })` (API 177) →
+  commandId: a task's Ask librarian box, and its buttons and Undo, each an
+  `askTask` command for no thread (docs/protocol/task-workspace.md, "Asking
+  from the phone and the website"). Only for a runner `phone:runners` marks
+  `askTask: true`; another is refused with `badArgs`. `phone:cancel` takes
+  one back while its runner hasn't started it.
 - `phone:designReviews({ token, threadId, reviewId? })`,
   `phone:respondReview({ token, threadId, reviewId, revision, draft })` →
   commandId, and `phone:reviewImages({ token, threadId, sources })` (API
@@ -647,8 +672,9 @@ nothing.
 
 ## Archive text (API 151, 18 Dec 2026)
 
-Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch`
-experiment. The runner uploads each thread's scrubbed text as files in
+Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch` and
+`archiveShare` experiments, both on (`threadSearch` on the heartbeat, API 183,
+says how far that is on each runner: `off`, `here` or `shared`). The runner uploads each thread's scrubbed text as files in
 `runner/src/archive-format.ts`'s format (`convex/archive.ts`,
 `convex/archiveFiles.ts`):
 
@@ -692,13 +718,20 @@ experiment. The runner uploads each thread's scrubbed text as files in
   files. A runner key uploads only once `archive:allowTextUploads` (owner only)
   allows it, up to 300 MiB and 20,000 files; a new, revoked or audited
   key loses that. None of it counts against the picture allowance.
+  `archive:clearRunnerArchive` (owner only, API 180) takes out all one
+  runner has and leaves its row at nothing; `archive:listRunnerArchives`
+  reads every other runner's for `tb runner archive`. `searches` on the same
+  row (`archive:allowSearch`, owner only, API 182) lets that runner's agents
+  search and read what the others share, and goes with the key too; what each
+  key's searches read is in `archiveSearchUse`.
   Stage 3: `indexBytes` and `indexFiles`, the runner's index uploads,
   counted apart (`countArchive` with its kind) but summed with the text
   against the limit. An index part's ticket (`archive:indexUploadUrl`,
-  owner only until stage 4) says which live segments its put replaces
+  a runner key's from API 179, once allowed) says which live segments its put replaces
   (`replaces`), and `archiveFiles.ts indexRoom` admits it: a segment where
-  there's none under the limit and the allowance, a growing replacement
-  into the 64 MiB re-send margin, and one that doesn't grow (its parts
+  there's none, or what a replacement grows by, with everything stored within 92% of
+  the limit, and within the allowance (a
+  replacement 64 MiB past that last), and one that doesn't grow (its parts
   within the old segments' bytes and files) always. A stored part carries
   `expireAt`, an hour on: no segment names it by then, it's deleted
   (`archive:expireIndexUpload`, and `pruneFiles`'s sweep behind it).
@@ -710,6 +743,12 @@ experiment. The runner uploads each thread's scrubbed text as files in
   `archive:purgeRetired`, `pruneFiles` behind it), and a runner's live ones are one
   range of `by_runner_retire_t0`. Every `by_retireAt` scan is bounded below
   (`.gt('retireAt', 0)`). `storageInUse` counts their files as in use.
+- `archiveReports` (API 178): what each runner says of its own part of the
+  index, a row a runner (`archive:indexReport`): from when its text may be
+  missing, and which threads. Amended by whatever takes its text out of
+  reach (`archiveFiles.ts` `noteTaken`) or makes a thread private
+  (`neverName`). Read by a search and by the guard
+  of what may be shown.
 - `archiveSettings` (API 152, 19 Dec 2026): the owner's text limit `L`
   (`archive:setLimits`, `archive:textLimits`, `tb archive limits`), 450 MiB
   when there's no row: with the 64 MiB re-send margin, two runners'
@@ -718,7 +757,8 @@ experiment. The runner uploads each thread's scrubbed text as files in
   mark's `throughSeq` and up to its `high`, by the mark) may go 64 MiB and
   2,000 files past it, one margin for the deployment, and its file is
   deleted an hour after it came if nothing names it; drops are never
-  checked. The runner stops its backfill itself at 65%.
+  checked. The runner stops its backfill itself once
+  text is at 45%.
 
 Files are never served by URL. Box keys get none of these calls.
 

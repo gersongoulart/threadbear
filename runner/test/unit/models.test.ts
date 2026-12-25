@@ -103,6 +103,10 @@ test('models: private folders and everything under them are never sent', async (
   // A sibling that merely starts with the same letters isn't under it.
   assert.ok((await s.models.generate({ feature: 'titles', cwd: '/work/client-other', prompt: 'x' })).ok);
   assert.equal(isPrivate('~/dev/x', ['~/dev']), true);
+  // A repo's worktrees sit beside it, and hold the same work.
+  assert.equal(isPrivate('/dev/client-threads/slot-3', ['/dev/client']), true);
+  assert.equal(isPrivate('/dev/client-threads/slot-3/src', ['/dev/client/']), true);
+  assert.equal(isPrivate('/dev/client-site', ['/dev/client']), false);
 });
 
 test('models: extract reads fields, null for ones not given, and an unreadable answer fails', async () => {
@@ -133,7 +137,7 @@ test('models: classify answers one of the labels or fails', async () => {
 test('models: strong generates go to Opus', async () => {
   const s = setup();
   await s.models.generate({ feature: 'wake', prompt: 'x', strong: true });
-  assert.equal(s.cli[0].model, 'claude-opus-5-5');
+  assert.equal(s.cli[0].model, 'opus', 'the newest Opus, not a pinned version');
   assert.equal(s.ledger()[0].job, 'decide');
 });
 
@@ -202,15 +206,17 @@ test('settings: experiments lists each with its switch, and update saves only kn
   assert.ok(listed.every((x) => x.name && x.does), 'each has a name and what it does');
   const r = s.methods['settings.update']({ experiments: { [other]: true } }) as { settings: any };
   assert.equal(r.settings.experiments.find((x: any) => x.id === other).on, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'the others are kept');
+  // Sharing threads for search is always written down, off here (archive-share.ts).
+  const kept = { nestedThreads: true, archiveShare: false, [other]: true };
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, kept, 'the others are kept');
   assert.equal(s.published.at(-1)?.method, 'settings.updated');
   for (const bad of [{ experiments: { nope: true } }, { experiments: { [other]: 'yes' } }, { experiments: [] }, { experiments: null }]) {
     assert.throws(() => s.methods['settings.update'](bad), (e: RpcError) => e.code === ErrorCode.badParams, JSON.stringify(bad));
   }
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'a refused update changed nothing');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, kept, 'a refused update changed nothing');
   // A removed experiment's switch, from an app that still shows it, is taken and dropped.
   s.methods['settings.update']({ experiments: { coordinators: true } });
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, kept);
   // Its key left in runner.json is no error either, and lists nothing.
   fs.writeFileSync(file, JSON.stringify({ experiments: { coordinators: true } }));
   assert.ok(!s.svc.get().experiments.some((x) => x.id === 'coordinators'));

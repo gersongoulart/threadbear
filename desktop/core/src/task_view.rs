@@ -2,52 +2,11 @@
 //! show, in what order, and under which headings. Newest added first with
 //! no headings until the sort or group menu says otherwise.
 use crate::inbox::{ago, parse_ms};
-use crate::project_tasks::{Priority, ProjectTask, Status};
+use crate::project_tasks::{Priority, ProjectTask, Standing, Status, StatusGroup};
+use crate::task_table::{TaskColumn, TaskSort};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
-
-/// The sort menu's choice, saved with the app's settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TaskSort {
-    #[default]
-    Added,
-    Oldest,
-    Changed,
-    Priority,
-    Due,
-}
-
-impl TaskSort {
-    pub const ALL: [Self; 5] = [
-        Self::Added,
-        Self::Oldest,
-        Self::Changed,
-        Self::Priority,
-        Self::Due,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Added => "Newest added",
-            Self::Oldest => "Oldest added",
-            Self::Changed => "Recently changed",
-            Self::Priority => "Priority",
-            Self::Due => "Due date",
-        }
-    }
-
-    pub fn symbol(self) -> &'static str {
-        match self {
-            Self::Added => "arrow.down",
-            Self::Oldest => "arrow.up",
-            Self::Changed => "clock",
-            Self::Priority => "flag",
-            Self::Due => "calendar",
-        }
-    }
-}
 
 /// The group menu's choice, saved with the app's settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +66,7 @@ impl Default for Show {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line<'a> {
     pub task: &'a ProjectTask,
-    pub status: Status,
+    pub standing: Standing,
     /// Subtasks folded into this row: how many are done, of how many.
     pub subtasks: Option<(usize, usize)>,
 }
@@ -163,10 +122,6 @@ pub fn quiet_key(task_id: &str) -> String {
     format!("quiet:{task_id}")
 }
 
-fn closed(status: Status) -> bool {
-    matches!(status, Status::Done | Status::Dropped)
-}
-
 /// When it was added. A task from before the runner stamped that falls back
 /// to its last change, so it still has a place in the order.
 pub fn added_ms(task: &ProjectTask) -> i64 {
@@ -203,23 +158,69 @@ fn newest_first(a: &ProjectTask, b: &ProjectTask) -> Ordering {
         .then(a.id.cmp(&b.id))
 }
 
-fn compare(sort: TaskSort, a: &ProjectTask, b: &ProjectTask) -> Ordering {
-    match sort {
-        TaskSort::Added => newest_first(a, b),
-        TaskSort::Oldest => newest_first(b, a),
-        TaskSort::Changed => changed_ms(b)
-            .cmp(&changed_ms(a))
-            .then_with(|| newest_first(a, b)),
-        TaskSort::Priority => priority_rank(a.priority)
-            .cmp(&priority_rank(b.priority))
-            .then_with(|| newest_first(a, b)),
-        // Dates are ISO, so they order as text. Undated tasks come after.
-        TaskSort::Due => match (a.due.as_deref(), b.due.as_deref()) {
-            (Some(x), Some(y)) => x.cmp(y).then_with(|| newest_first(a, b)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => newest_first(a, b),
+/// What a sort goes by, so that smaller comes first on a column's first click.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Number(i64),
+    Text(String),
+}
+
+/// A line's place in `column`, None when it has nothing there. `projects` is
+/// every project's id and title.
+fn sort_key(column: TaskColumn, line: &Line, projects: &[(String, String)]) -> Option<SortKey> {
+    let task = line.task;
+    let number = |n: i64| Some(SortKey::Number(n));
+    let text = |s: &str| (!s.is_empty()).then(|| SortKey::Text(s.to_lowercase()));
+    match column {
+        TaskColumn::Task => text(&task.title),
+        TaskColumn::Priority => task
+            .priority
+            .and_then(|p| number(i64::from(priority_rank(Some(p))))),
+        // Needs you is what the column shows for one that does, so it leads.
+        TaskColumn::Status => number(if line.standing.needs_you {
+            -1
+        } else {
+            line.standing.status as i64
+        }),
+        // As the row shows them, so the order is the one on screen.
+        TaskColumn::Tags => text(&task.tags.join(" ")),
+        TaskColumn::Project => task.memberships().first().and_then(|id| {
+            let title = projects.iter().find(|(known, _)| known == id);
+            text(title.map_or(id.as_str(), |(_, title)| title))
+        }),
+        // Dates are ISO, so they order as text.
+        TaskColumn::Due => task.due.as_deref().and_then(text),
+        TaskColumn::Threads => match task.thread_ids.len() {
+            0 => None,
+            n => number(-i64::try_from(n).unwrap_or(i64::MAX)),
         },
+        TaskColumn::Added => number(-added_ms(task)),
+        TaskColumn::Changed => number(-changed_ms(task)),
+    }
+}
+
+/// Puts the lines in order: ties newest added first, and a line with
+/// nothing in the column last, whichever way the column goes.
+fn sort_lines(lines: &mut Vec<Line>, sort: TaskSort, projects: &[(String, String)]) {
+    match sort {
+        TaskSort::Added => lines.sort_by(|a, b| newest_first(a.task, b.task)),
+        TaskSort::Oldest => lines.sort_by(|a, b| newest_first(b.task, a.task)),
+        _ => {
+            let (column, reversed) = (TaskColumn::of(sort), sort.is_reversed());
+            let mut keyed: Vec<_> = lines
+                .drain(..)
+                .map(|line| (sort_key(column, &line, projects), line))
+                .collect();
+            keyed.sort_by(|(x, a), (y, b)| {
+                match (x, y) {
+                    (Some(x), Some(y)) if reversed => y.cmp(x),
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (x, y) => x.is_none().cmp(&y.is_none()),
+                }
+                .then_with(|| newest_first(a.task, b.task))
+            });
+            lines.extend(keyed.into_iter().map(|(_, line)| line));
+        }
     }
 }
 
@@ -229,12 +230,12 @@ fn is_child_of(child: &ProjectTask, parent: &ProjectTask) -> bool {
 
 /// A task's subtasks as its row counts them: how many are done, of how many
 /// that weren't dropped.
-fn folded(task: &ProjectTask, all: &[(&ProjectTask, Status)]) -> Option<(usize, usize)> {
+fn folded(task: &ProjectTask, all: &[(&ProjectTask, Standing)]) -> Option<(usize, usize)> {
     let kids = all
         .iter()
-        .filter(|(kid, status)| is_child_of(kid, task) && *status != Status::Dropped);
-    let (done, total) = kids.fold((0, 0), |(done, total), (_, status)| {
-        (done + usize::from(*status == Status::Done), total + 1)
+        .filter(|(kid, s)| is_child_of(kid, task) && s.status != Status::Dropped);
+    let (done, total) = kids.fold((0, 0), |(done, total), (_, s)| {
+        (done + usize::from(s.status == Status::Done), total + 1)
     });
     (total > 0).then_some((done, total))
 }
@@ -244,16 +245,17 @@ fn folded(task: &ProjectTask, all: &[(&ProjectTask, Status)]) -> Option<(usize, 
 /// two weeks. It sinks, without a nag: the user never asked for it.
 fn is_quiet(
     task: &ProjectTask,
-    status: Status,
-    all: &[(&ProjectTask, Status)],
+    standing: Standing,
+    all: &[(&ProjectTask, Standing)],
     now_ms: i64,
 ) -> bool {
     task.by.as_deref().is_some_and(|by| by != "you")
-        && matches!(status, Status::Todo | Status::Waiting)
+        && !standing.needs_you
+        && (standing.status.group() == StatusGroup::Todo || standing.status == Status::Waiting)
         && now_ms - changed_ms(task) > QUIET_MS
         && !all
             .iter()
-            .any(|(kid, status)| is_child_of(kid, task) && !closed(*status))
+            .any(|(kid, s)| is_child_of(kid, task) && !s.status.closed())
 }
 
 /// One heading's rows with each unfolded task's subtasks under it, every
@@ -263,7 +265,7 @@ fn is_quiet(
 /// ones show only with done and dropped tasks switched on.
 pub fn rows<'a>(
     lines: &[Line<'a>],
-    all: &[(&'a ProjectTask, Status)],
+    all: &[(&'a ProjectTask, Standing)],
     unfolded: &BTreeSet<String>,
     show: Show,
     now_ms: i64,
@@ -272,7 +274,7 @@ pub fn rows<'a>(
         out: &mut Vec<Row<'a>>,
         line: Line<'a>,
         (depth, quiet): (usize, bool),
-        all: &[(&'a ProjectTask, Status)],
+        all: &[(&'a ProjectTask, Standing)],
         unfolded: &BTreeSet<String>,
         show: Show,
         now_ms: i64,
@@ -289,25 +291,26 @@ pub fn rows<'a>(
         if open != Some(true) {
             return;
         }
-        let mut kids: Vec<(&ProjectTask, Status)> = all
+        let mut kids: Vec<(&ProjectTask, Standing)> = all
             .iter()
             .copied()
-            .filter(|(kid, status)| {
-                is_child_of(kid, line.task) && (show.closed || *status != Status::Dropped)
+            .filter(|(kid, s)| {
+                is_child_of(kid, line.task) && (show.closed || s.status != Status::Dropped)
             })
             .collect();
         kids.sort_by(|a, b| {
-            closed(a.1)
-                .cmp(&closed(b.1))
+            a.1.status
+                .closed()
+                .cmp(&b.1.status.closed())
                 .then(a.0.order.total_cmp(&b.0.order))
                 .then(a.0.number.cmp(&b.0.number))
         });
         let (sunk, live): (Vec<_>, Vec<_>) = kids
             .into_iter()
-            .partition(|(kid, status)| is_quiet(kid, *status, all, now_ms));
-        let under = |(task, status): (&'a ProjectTask, Status)| Line {
+            .partition(|(kid, standing)| is_quiet(kid, *standing, all, now_ms));
+        let under = |(task, standing): (&'a ProjectTask, Standing)| Line {
             task,
-            status,
+            standing,
             subtasks: folded(task, all),
         };
         for kid in live {
@@ -355,17 +358,19 @@ pub fn rows<'a>(
 /// The list's rows in order. `matching` is what the left bar's filter lets
 /// through and `all` is every task, so a folded parent counts subtasks the
 /// filter or the switches hide. A subtask that needs you keeps its own row:
-/// folded away, nothing on the page would say so.
+/// folded away, nothing on the page would say so. `projects` is every
+/// project's id and title, for the order by project.
 pub fn lines<'a>(
-    matching: &[(&'a ProjectTask, Status)],
-    all: &[(&'a ProjectTask, Status)],
+    matching: &[(&'a ProjectTask, Standing)],
+    all: &[(&'a ProjectTask, Standing)],
     show: Show,
     sort: TaskSort,
+    projects: &[(String, String)],
 ) -> Vec<Line<'a>> {
-    let visible: Vec<(&ProjectTask, Status)> = matching
+    let visible: Vec<(&ProjectTask, Standing)> = matching
         .iter()
         .copied()
-        .filter(|(_, status)| show.closed || !closed(*status))
+        .filter(|(_, s)| show.closed || !s.status.closed())
         .filter(|(task, _)| show.agent_added || task.by.as_deref().is_none_or(|by| by == "you"))
         .collect();
     let shown: HashSet<(&str, &str)> = visible
@@ -374,24 +379,24 @@ pub fn lines<'a>(
         .collect();
     let mut lines: Vec<Line<'a>> = visible
         .iter()
-        .filter(|(task, status)| {
+        .filter(|(task, standing)| {
             show.subtask_rows
-                || *status == Status::NeedsYou
+                || standing.needs_you
                 || task
                     .parent_id
                     .as_deref()
                     .is_none_or(|parent| !shown.contains(&(task.project_id.as_str(), parent)))
         })
-        .map(|(task, status)| {
+        .map(|(task, standing)| {
             let subtasks = (!show.subtask_rows).then(|| folded(task, all)).flatten();
             Line {
                 task,
-                status: *status,
+                standing: *standing,
                 subtasks,
             }
         })
         .collect();
-    lines.sort_by(|a, b| compare(sort, a.task, b.task));
+    sort_lines(&mut lines, sort, projects);
     lines
 }
 
@@ -401,6 +406,7 @@ pub fn lines<'a>(
 pub fn sections<'a>(
     lines: Vec<Line<'a>>,
     group: TaskGroup,
+    sort: TaskSort,
     projects: &[(String, String)],
 ) -> Vec<Section<'a>> {
     let section = |key: String, title: &str, lines: Vec<Line<'a>>| Section {
@@ -410,15 +416,20 @@ pub fn sections<'a>(
     };
     let mut out = match group {
         TaskGroup::None => vec![section(String::new(), "", lines)],
-        TaskGroup::Status => STATUS_ORDER
+        TaskGroup::Status => StatusGroup::LISTED
             .iter()
-            .map(|name| {
-                let rows = lines
+            .map(|group| {
+                // In the group's own order, each status keeping the sort.
+                let mut rows: Vec<Line<'a>> = lines
                     .iter()
-                    .filter(|l| l.task.workspace_group(l.status) == *name)
+                    .filter(|l| l.standing.status.group() == *group)
                     .copied()
                     .collect();
-                section(format!("status:{name}"), name, rows)
+                // A sort by status already has them the way it was asked for.
+                if TaskColumn::of(sort) != TaskColumn::Status {
+                    rows.sort_by_key(|l| l.standing.status);
+                }
+                section(format!("status:{}", group.heading()), group.heading(), rows)
             })
             .collect(),
         TaskGroup::Priority => (0..=4)
@@ -477,23 +488,37 @@ pub fn sections<'a>(
     out
 }
 
-/// The list's status headings, most pressing first.
-pub const STATUS_ORDER: [&str; 8] = [
-    "Needs you",
-    "In progress",
-    "Waiting",
-    "Up next",
-    "To do",
-    "Backlog",
-    "Done",
-    "Dropped",
-];
+/// The board: each status group with a column per status that has a task,
+/// the way a task moves. A group with none is left out.
+pub fn columns(lines: Vec<Line<'_>>) -> Vec<(StatusGroup, Vec<Section<'_>>)> {
+    StatusGroup::ALL
+        .into_iter()
+        .map(|group| {
+            let columns: Vec<Section> = group
+                .across()
+                .into_iter()
+                .map(|status| Section {
+                    key: format!("column:{}", status.heading()),
+                    title: status.heading().to_owned(),
+                    lines: lines
+                        .iter()
+                        .filter(|l| l.standing.status == status)
+                        .copied()
+                        .collect(),
+                })
+                .filter(|c| !c.lines.is_empty())
+                .collect();
+            (group, columns)
+        })
+        .filter(|(_, columns)| !columns.is_empty())
+        .collect()
+}
 
-pub fn counts(matching: &[(&ProjectTask, Status)], now_ms: i64) -> Counts {
+pub fn counts(matching: &[(&ProjectTask, Standing)], now_ms: i64) -> Counts {
     let mut counts = Counts::default();
-    for (task, status) in matching {
-        counts.open += usize::from(!closed(*status));
-        counts.needs_you += usize::from(*status == Status::NeedsYou);
+    for (task, standing) in matching {
+        counts.open += usize::from(!standing.status.closed());
+        counts.needs_you += usize::from(standing.needs_you);
         let added = added_ms(task);
         counts.added_this_week += usize::from(added > 0 && now_ms - added < WEEK_MS);
     }
@@ -511,8 +536,8 @@ pub fn when(task: &ProjectTask, sort: TaskSort, now_ms: i64) -> String {
         }
     };
     match sort {
-        TaskSort::Changed => since(changed_ms(task)),
-        TaskSort::Due => task
+        TaskSort::Changed | TaskSort::ChangedReversed => since(changed_ms(task)),
+        TaskSort::Due | TaskSort::DueReversed => task
             .due
             .as_deref()
             .and_then(due_day)
@@ -550,8 +575,8 @@ mod tests {
         serde_json::from_value(v).expect("a task")
     }
 
-    fn with_status(tasks: &[ProjectTask]) -> Vec<(&ProjectTask, Status)> {
-        tasks.iter().map(|t| (t, t.status(|_| None))).collect()
+    fn with_status(tasks: &[ProjectTask]) -> Vec<(&ProjectTask, Standing)> {
+        tasks.iter().map(|t| (t, t.standing(|_| None))).collect()
     }
 
     fn numbers(lines: &[Line]) -> Vec<u32> {
@@ -570,12 +595,66 @@ mod tests {
             task(4, json!({ "due": "2026-12-20T10:00:00.000Z" })),
         ];
         let all = with_status(&tasks);
-        let order = |sort| numbers(&lines(&all, &all, Show::default(), sort));
+        let order = |sort| numbers(&lines(&all, &all, Show::default(), sort, &[]));
         assert_eq!(order(TaskSort::Added), [4, 3, 2, 1]);
         assert_eq!(order(TaskSort::Oldest), [1, 2, 3, 4]);
         assert_eq!(order(TaskSort::Changed), [2, 4, 3, 1]);
         assert_eq!(order(TaskSort::Priority), [2, 1, 4, 3], "none comes last");
         assert_eq!(order(TaskSort::Due), [4, 1, 3, 2], "undated after dated");
+    }
+
+    #[test]
+    fn a_column_sorts_both_ways_with_its_empty_cells_last() {
+        let tasks = [
+            task(
+                1,
+                json!({ "title": "beta", "tags": ["home"], "projectIds": ["p2"], "threadIds": ["a"], "due": "2026-12-30", "priority": "low" }),
+            ),
+            task(
+                2,
+                json!({ "title": "Alpha", "projectIds": [], "list": "Backlog" }),
+            ),
+            task(
+                3,
+                json!({ "title": "gamma", "tags": ["Garden"], "projectIds": ["p1"], "threadIds": ["b", "c"], "due": "2026-12-20", "priority": "high", "state": "doing" }),
+            ),
+        ];
+        let mut all = with_status(&tasks);
+        let projects = [("p1", "Walkies"), ("p2", "blog")].map(|(a, b)| (a.into(), b.into()));
+        let order = |all: &[(&ProjectTask, Standing)], sort| {
+            numbers(&lines(all, all, Show::default(), sort, &projects))
+        };
+        for (sort, expected) in [
+            (TaskSort::Title, [2, 1, 3]),
+            (TaskSort::TitleReversed, [3, 1, 2]),
+            (TaskSort::Tags, [3, 1, 2]),
+            (TaskSort::TagsReversed, [1, 3, 2]),
+            (TaskSort::Project, [1, 3, 2]),
+            (TaskSort::ProjectReversed, [3, 1, 2]),
+            (TaskSort::Threads, [3, 1, 2]),
+            (TaskSort::ThreadsReversed, [1, 3, 2]),
+            (TaskSort::Due, [3, 1, 2]),
+            (TaskSort::DueReversed, [1, 3, 2]),
+            (TaskSort::Priority, [3, 1, 2]),
+            (TaskSort::PriorityReversed, [1, 3, 2]),
+            (TaskSort::ChangedReversed, [1, 2, 3]),
+            (TaskSort::Status, [3, 1, 2]),
+            (TaskSort::StatusReversed, [2, 1, 3]),
+        ] {
+            assert_eq!(order(&all, sort), expected, "{sort:?}");
+        }
+        // Needs you is what its Status cell says, so it leads.
+        all[1].1.needs_you = true;
+        assert_eq!(order(&all, TaskSort::Status), [2, 3, 1]);
+        // Under a status heading, a sort by status keeps its own direction.
+        let by_status = |sort| {
+            let rows = lines(&all, &all, Show::default(), sort, &projects);
+            let todo = sections(rows, TaskGroup::Status, sort, &projects);
+            numbers(&todo.last().expect("To do").lines)
+        };
+        assert_eq!(by_status(TaskSort::Status), [2, 1]);
+        assert_eq!(by_status(TaskSort::StatusReversed), [1, 2]);
+        assert_eq!(by_status(TaskSort::Title), [1, 2]);
     }
 
     #[test]
@@ -590,7 +669,7 @@ mod tests {
         ];
         let all = with_status(&tasks);
         assert_eq!(
-            numbers(&lines(&all, &all, Show::default(), TaskSort::Added)),
+            numbers(&lines(&all, &all, Show::default(), TaskSort::Added, &[])),
             [9, 1, 5]
         );
     }
@@ -604,7 +683,7 @@ mod tests {
             task(4, json!({})),
         ];
         let all = with_status(&tasks);
-        let order = |show| numbers(&lines(&all, &all, show, TaskSort::Added));
+        let order = |show| numbers(&lines(&all, &all, show, TaskSort::Added, &[]));
         assert_eq!(order(Show::default()), [4, 3, 2]);
         assert_eq!(
             order(Show {
@@ -633,7 +712,7 @@ mod tests {
             task(6, json!({ "parentId": "gone" })),
         ];
         let all = with_status(&tasks);
-        let folded = lines(&all, &all, Show::default(), TaskSort::Added);
+        let folded = lines(&all, &all, Show::default(), TaskSort::Added, &[]);
         assert_eq!(
             numbers(&folded),
             [6, 5, 1],
@@ -649,7 +728,7 @@ mod tests {
             subtask_rows: true,
             ..Show::default()
         };
-        let apart = lines(&all, &all, rows, TaskSort::Added);
+        let apart = lines(&all, &all, rows, TaskSort::Added, &[]);
         assert_eq!(numbers(&apart), [6, 5, 3, 1]);
         assert!(apart.iter().all(|l| l.subtasks.is_none()));
     }
@@ -699,7 +778,7 @@ mod tests {
             ),
         ];
         let all = with_status(&tasks);
-        let top = lines(&all, &all, Show::default(), TaskSort::Added);
+        let top = lines(&all, &all, Show::default(), TaskSort::Added, &[]);
         assert_eq!(numbers(&top), [1]);
         let seen = |open: &[&str], show: Show| -> Vec<String> {
             let unfolded: BTreeSet<String> = open.iter().map(|s| (*s).to_owned()).collect();
@@ -762,7 +841,7 @@ mod tests {
             subtask_rows: true,
             ..Show::default()
         };
-        let flat = lines(&all, &all, apart, TaskSort::Added);
+        let flat = lines(&all, &all, apart, TaskSort::Added, &[]);
         let none = BTreeSet::from(["t1".to_owned()]);
         assert_eq!(rows(&flat, &all, &none, apart, now).len(), flat.len());
     }
@@ -773,7 +852,13 @@ mod tests {
         let all = with_status(&tasks);
         let matching = vec![all[1]];
         assert_eq!(
-            numbers(&lines(&matching, &all, Show::default(), TaskSort::Added)),
+            numbers(&lines(
+                &matching,
+                &all,
+                Show::default(),
+                TaskSort::Added,
+                &[]
+            )),
             [2]
         );
     }
@@ -788,13 +873,13 @@ mod tests {
             task(5, json!({ "state": "doing", "projectIds": ["old"] })),
         ];
         let all = with_status(&tasks);
-        let rows = lines(&all, &all, Show::default(), TaskSort::Added);
+        let rows = lines(&all, &all, Show::default(), TaskSort::Added, &[]);
         let projects = [
             ("q".to_owned(), "Quill".to_owned()),
             ("p".to_owned(), "Pine".to_owned()),
         ];
         let shape = |group| -> Vec<(String, Vec<u32>)> {
-            sections(rows.clone(), group, &projects)
+            sections(rows.clone(), group, TaskSort::Added, &projects)
                 .into_iter()
                 .map(|s| (s.title, s.lines.iter().map(|l| l.task.number).collect()))
                 .collect()
@@ -807,10 +892,25 @@ mod tests {
             shape(TaskGroup::Status),
             [
                 ("In progress".to_owned(), vec![5, 2]),
-                ("To do".to_owned(), vec![4, 3]),
-                ("Backlog".to_owned(), vec![1]),
+                ("To do".to_owned(), vec![4, 3, 1]),
             ]
         );
+        let board: Vec<(StatusGroup, Vec<(String, Vec<u32>)>)> = columns(rows.clone())
+            .into_iter()
+            .map(|(group, columns)| {
+                let columns = columns
+                    .into_iter()
+                    .map(|c| (c.title, c.lines.iter().map(|l| l.task.number).collect()))
+                    .collect();
+                (group, columns)
+            })
+            .collect();
+        let backlog = ("Backlog".to_owned(), vec![1]);
+        let todo = ("To do".to_owned(), vec![4, 3]);
+        let doing = ("In progress".to_owned(), vec![5, 2]);
+        assert_eq!(board.len(), 2);
+        assert!(board.contains(&(StatusGroup::Todo, vec![backlog, todo])));
+        assert!(board.contains(&(StatusGroup::InProgress, vec![doing])));
         assert_eq!(
             shape(TaskGroup::Project),
             [

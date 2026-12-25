@@ -6,6 +6,12 @@ pub mod pictures;
 pub mod preview_rules;
 #[cfg(target_os = "macos")]
 mod webkit;
+// Only for its test: this app has no Chromium to make room for, so it never calls it.
+#[cfg(target_os = "macos")]
+#[path = "mac/early_zone.rs"]
+mod early_zone;
+#[cfg(target_os = "macos")]
+pub use early_zone::reserve_malloc_zone;
 
 #[cfg(target_os = "macos")]
 pub use native::{

@@ -75,6 +75,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mikerosoft.threadbear.android.LocalModel
 import com.mikerosoft.threadbear.android.LocalSnackbar
 import com.mikerosoft.threadbear.kit.InboxSections
+import com.mikerosoft.threadbear.kit.InboxTasks
 import com.mikerosoft.threadbear.kit.PhoneProject
 import com.mikerosoft.threadbear.kit.PhoneSection
 import com.mikerosoft.threadbear.kit.PhoneThread
@@ -85,6 +86,7 @@ import com.mikerosoft.threadbear.kit.RowStatus
 import com.mikerosoft.threadbear.kit.RunnerOrder
 import com.mikerosoft.threadbear.kit.ScheduleWake
 import com.mikerosoft.threadbear.kit.StartingThread
+import com.mikerosoft.threadbear.kit.TasksButton
 import com.mikerosoft.threadbear.kit.ThreadChange
 import com.mikerosoft.threadbear.kit.ThreadSearch
 import com.mikerosoft.threadbear.kit.changedHeadings
@@ -111,6 +113,8 @@ private class RowContext(
     val hibernate: (PhoneThread) -> Unit,
     /** Rows glide to their new places only when a thread changed heading (InboxMoves). */
     val glide: Boolean,
+    /** The Inbox's tasks, for the one a thread there stands for. */
+    val tasks: InboxTasksRows,
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -119,6 +123,7 @@ fun InboxScreen(
     open: (String) -> Unit,
     newThread: () -> Unit = {},
     settings: () -> Unit = {},
+    openTasks: () -> Unit = {},
 ) {
     val model = LocalModel.current
     val shell = model.shell
@@ -139,6 +144,7 @@ fun InboxScreen(
     val starting by shell.starting.collectAsStateWithLifecycle()
     val cached by shell.cachedTargets.collectAsStateWithLifecycle()
     val targets = runners.ifEmpty { cached }
+    val tasks = remember(runners) { TasksButton.of(runners) }
     val now = rememberNow()
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     var menu by remember { mutableStateOf(false) }
@@ -161,8 +167,10 @@ fun InboxScreen(
     val glide = remember(sections) { previous[0]?.changedHeadings(sections) ?: false }
     SideEffect { previous[0] = sections }
     val projectsByRunner = remember(projects) { ProjectsByRunner(projects) }
-    val rows = RowContext(now, projectsByRunner, wakeMap, open, { hibernating = it }, glide)
     val searching = query.isNotBlank()
+    val inboxIds = remember(sections) { sections.inbox.mapTo(HashSet()) { it.threadId } }
+    val taskRows = rememberInboxTasks(inboxIds, now)
+    val rows = RowContext(now, projectsByRunner, wakeMap, open, { hibernating = it }, glide, taskRows)
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -207,6 +215,7 @@ fun InboxScreen(
                                 Icon(Line.CloudOff, "Not connected", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
+                        if (tasks != null) TasksAction(tasks, openTasks)
                         IconButton(onClick = newThread) { Icon(Line.SquarePen, "New thread", Modifier.size(21.dp)) }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -280,8 +289,9 @@ fun InboxScreen(
                 heading(PhoneSection.STARRED, sections.starred.size)
                 if (!folds.isFolded(PhoneSection.STARRED)) threadRows(sections.starred, PhoneSection.STARRED, rows)
             }
-            if (sections.inbox.isNotEmpty()) {
+            if (sections.inbox.isNotEmpty() || taskRows.tasks.isNotEmpty()) {
                 heading(PhoneSection.INBOX, null)
+                inboxTaskRows(taskRows)
                 threadRows(sections.inbox, PhoneSection.INBOX, rows)
             } else if (sections.isInboxZero) {
                 // In the Inbox's place, so anything still running sits under it.
@@ -534,6 +544,7 @@ private fun InboxRow(t: PhoneThread, under: PhoneSection, rows: RowContext, modi
     val model = LocalModel.current
     // Only under Starred can a row be asleep: elsewhere it's in Hibernating.
     val asleep = under == PhoneSection.STARRED && InboxSections.isAsleep(t, rows.now)
+    val task = if (under == PhoneSection.INBOX) rows.tasks.state.inboxHeld[t.threadId] else null
     var menu by remember { mutableStateOf(false) }
     val state = rememberSwipeToDismissBoxState()
     LaunchedEffect(state.currentValue) {
@@ -575,9 +586,10 @@ private fun InboxRow(t: PhoneThread, under: PhoneSection, rows: RowContext, modi
                 underRunning = under == PhoneSection.RUNNING,
                 wake = if (under == PhoneSection.HIBERNATING) rows.wakes[t.threadId] else null,
                 asleep = asleep,
+                held = task,
             )
         }
-        RowMenu(t, asleep, menu, dismiss = { menu = false }, hibernate = { rows.hibernate(t) })
+        RowMenu(t, asleep, menu, dismiss = { menu = false }, hibernate = { rows.hibernate(t) }, task = task?.task, openTask = { rows.tasks.actions.open(it) })
     }
 }
 
@@ -689,6 +701,8 @@ fun ThreadRow(
     wake: ScheduleWake? = null,
     /** Under Starred and hibernating: a moon says so, as there's no heading to. */
     asleep: Boolean = false,
+    /** The task it stands for in the Inbox, which isn't listed over the threads. */
+    held: InboxTasks.Held? = null,
 ) {
     val signals = LocalSignals.current
     val kind = RowStatus.kind(t)
@@ -729,6 +743,10 @@ fun ThreadRow(
                     Icon(Line.startedBy(it.kind), null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(4.dp))
                 }
+                held?.let {
+                    ThreadTaskTag(it, now)
+                    Spacer(Modifier.width(6.dp))
+                }
                 val model = LocalModel.current
                 val runners by model.runners.collectAsStateWithLifecycle()
                 val runner = if (runners.size > 1) runners.firstOrNull { it.runnerId == t.runnerId }?.name else null
@@ -743,7 +761,7 @@ fun ThreadRow(
                 val (text, color) = when (kind) {
                     // The gutter dot says it, as on the Mac; the time stays.
                     RowStatus.Kind.NEEDS_YOU -> RelativeTime.short(t.lastActivityAt, now) to faint
-                    RowStatus.Kind.WORKING -> RowStatus.workingLabel(t.lastActivityAt, now).let { if (underRunning) it else "Working $it" } to signals.accent
+                    RowStatus.Kind.WORKING -> RowStatus.workingLabel(t.workingSince(now), now).let { if (underRunning) it else "Working $it" } to signals.accent
                     RowStatus.Kind.FAILED -> "Failed" to signals.failed
                     // Its turn lost the internet; it carries on by itself.
                     RowStatus.Kind.WAITING_FOR_CONNECTION -> RowStatus.text(t, now) to faint

@@ -13,6 +13,7 @@ pub(crate) mod list;
 pub(crate) mod markdown;
 mod note;
 mod parts;
+mod person_wait;
 mod review_note;
 pub(crate) use markdown::reading_style;
 pub(crate) mod metrics;
@@ -46,7 +47,6 @@ impl EventEmitter<OpenThreadRequest> for ThreadPane {}
 #[derive(Default)]
 pub(crate) struct RowsState {
     pub(crate) task_receipts: crate::task_receipts::Receipts,
-    pub(crate) watch: crate::event_watch::WatchDisplay,
     /// Parsed markdown by row id, so scrolling a row away and back doesn't
     /// parse it again and a streaming reply only parses what's new.
     pub(crate) documents: HashMap<String, Entity<gpui_kit::base::TextViewState>>,
@@ -54,6 +54,9 @@ pub(crate) struct RowsState {
     /// Keyed by appearance and zoom: its sizes are zoomed when it's built.
     pub(crate) reading_style:
         Option<(crate::style::ReadingStyleKey, gpui_kit::base::TextViewStyle)>,
+    /// What decided the height of each row person_wait.rs draws, as last
+    /// measured (`sync_wait_rows`).
+    pub(crate) wait_rows: Vec<(String, person_wait::WaitRow)>,
     /// Question cards' "Something else" fields, and their typed text.
     pub(crate) others: HashMap<String, Entity<gpui_kit::component::input::InputState>>,
     /// Secret cards' masked fields. Never kept past the card's own answer.
@@ -234,17 +237,11 @@ impl ThreadPane {
         let Some(row) = self.feed.model().rows().get(ix).cloned() else {
             return div().into_any_element();
         };
-        // The live watch has its own menu. Keep the transcript's generic
-        // right-click actions off the chips.
-        if matches!(&row.content, RowContent::Note(_) | RowContent::Asks(_))
-            && self.find_watch_row() == Some(ix)
-        {
-            if let Some(watch) = self.render_event_watch(cx) {
-                return row_wrap(&row, watch);
-            }
-        }
         let body: AnyElement = match &row.content {
-            RowContent::User(message) => self.user_row(ix, &row, message, window, cx),
+            RowContent::User(message) => match message.woken_by() {
+                Some(by) => self.woken_by_row(&row, by, cx),
+                None => self.user_row(ix, &row, message, window, cx),
+            },
             RowContent::Assistant(item) => self.assistant_row(ix, &row, item, cx),
             RowContent::Reasoning(item) => self.thinking_row(ix, &row, item, cx),
             RowContent::Tool(tool) => self.tool_row(ix, &row, tool, cx),
@@ -285,22 +282,8 @@ impl ThreadPane {
                 }
             }
             RowContent::Asks(asks) => self.asks_row(ix, asks, cx),
-            RowContent::Note(note)
-                if self.subagent_id.is_none()
-                    && self
-                        .summary
-                        .find_local_watch()
-                        .is_some_and(|w| w.covers_note(note))
-                    && !self.feed.model().rows()[ix + 1..].iter().any(|later| {
-                        matches!(
-                            &later.content,
-                            RowContent::User(_) | RowContent::Assistant(_)
-                        )
-                    }) =>
-            {
-                div().into_any_element()
-            }
             RowContent::Note(note) if row.fork_note => self.fork_note_row(&row, note, cx),
+            RowContent::Note(_) if self.person_wait_note_at(ix) => self.person_wait_row(&row, cx),
             RowContent::Note(note) if row.in_group => self.grouped_note_row(ix, &row, note, cx),
             RowContent::Note(note) => self.note_row(ix, &row, note, cx),
             RowContent::Error { message, kind } => self.error_row(message, *kind, cx),
@@ -462,7 +445,11 @@ impl ThreadPane {
                     line = line.child(
                         mark_box()
                             .id(("queued", ix))
-                            .tip("Waiting for the current turn to finish")
+                            .tip(if self.summary.cloud_start.is_some() {
+                                "Goes once this thread starts on Cloud"
+                            } else {
+                                "Waiting for the current turn to finish"
+                            })
                             .child(parts::icon("clock", 14., quiet)),
                     )
                 }
@@ -881,6 +868,10 @@ impl ThreadPane {
         let chips = crate::chips::ThreadChipPills {
             row: row_id.to_owned(),
         };
+        let prs = crate::pr_pills::Pills {
+            row: row_id.to_owned(),
+            pane: weak.clone(),
+        };
         let row_id = row_id.to_owned();
         let local = self.summary.runner_id.is_none();
         crate::open_gate::text_view(doc, self.origin(), &self.summary.cwd)
@@ -918,10 +909,31 @@ impl ThreadPane {
             .plugin(crate::thread_link_marks::Marks)
             // A PR's state before a link to it (pr_view.rs).
             .plugin(crate::pr_view::PrMarks)
+            // A PR a link names, as its pill.
+            .plugin(prs)
             // A closed ```mermaid or ```html fence as what it shows (rich_boxes.rs).
             .plugin(crate::rich_boxes::RichBoxes::default())
             // A live page's card (live_pages.rs).
             .plugin(crate::live_pages::Cards)
+    }
+
+    /// How to ask for the pictures in the reply `item_id` of another Mac's
+    /// thread. None for this Mac's, whose files are here.
+    fn reply_pictures(
+        &self,
+        item_id: &str,
+        cx: &App,
+    ) -> Option<crate::remote_pictures::ReplyPictures> {
+        let runner = self.summary.runner_id.as_deref()?;
+        let app = self.composer.read(cx).app.upgrade();
+        crate::remote_pictures::ReplyPictures::new(
+            runner,
+            app.map(|app| app.read(cx).runner_name_of(runner))
+                .unwrap_or_default(),
+            self.client_handle(),
+            &self.summary.id,
+            item_id,
+        )
     }
 
     /// The reading column's text: markdown, selectable, links going where they
@@ -944,11 +956,14 @@ impl ThreadPane {
         } else {
             std::borrow::Cow::Borrowed(item.text.as_str())
         };
-        let source = markdown::dead_file_links(
-            &markdown::prepare(&markdown::pictures(&text, local), &self.summary.id),
-            local,
-        )
-        .into_owned();
+        // Another Mac's reply draws the pictures that Mac puts up.
+        let theirs = self.reply_pictures(&item.item_id, cx);
+        let drawn = match &theirs {
+            Some(_) => markdown::pictures_if(&text, crate::remote_pictures::put_up),
+            None => markdown::pictures(&text, local),
+        };
+        let source = markdown::dead_file_links(&markdown::prepare(&drawn, &self.summary.id), local)
+            .into_owned();
         // Thread ids as chips (chips.rs), and a live mark before each link
         // to another thread (thread_link_marks.rs).
         let source = self.with_thread_chips(source, cx);
@@ -977,7 +992,20 @@ impl ThreadPane {
         };
         let text = self
             .linked_text(&doc, &row.id, cx)
-            .when(local, |text| text.plugin(markdown::pictures::Pictures))
+            .when_some(theirs.clone(), |text, theirs| {
+                // Those among words, at the height of a line.
+                text.image_source(move |uri| match theirs.path(uri.as_ref()) {
+                    Some(path) => crate::remote_pictures::source(
+                        theirs.runner.clone(),
+                        path,
+                        theirs.client.clone(),
+                    ),
+                    None => markdown::picture_source(uri, false),
+                })
+            })
+            .when(local || theirs.is_some(), |text| {
+                text.plugin(markdown::pictures::Pictures { theirs })
+            })
             .plugin(crate::task_pills::Pills {
                 row: row.id.clone(),
                 tasks,
@@ -1230,9 +1258,6 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if asks.is_done() && crate::composer_card::done_card_empty_for(&self.summary, asks) {
-            return div().into_any_element();
-        }
         let origin = if self.summary.is_remote() {
             crate::open_gate::Origin::OtherMac
         } else {
@@ -1241,6 +1266,15 @@ impl ThreadPane {
         let cwd = self.summary.cwd.clone();
         let hides_done_archive = self.summary.hides_done_archive();
         let is_archived = self.summary.is_archived();
+        let person_waiting = asks.is_done() && self.person_wait().is_some();
+        // Nothing left on it once it can't say Done.
+        if person_waiting
+            && !asks.still_running()
+            && asks.next.is_empty()
+            && asks.loose_ends.as_ref().is_none_or(|ends| ends.is_empty())
+        {
+            return div().into_any_element();
+        }
         let mut link_cards = HashMap::new();
         if !asks.is_done() {
             // Pre-build any hovered link peek card while we hold `&self`, so the
@@ -1277,6 +1311,7 @@ impl ThreadPane {
                 cwd,
                 hides_done_archive,
                 is_archived,
+                person_waiting,
                 link_cards,
                 tasks,
                 window,
@@ -1285,10 +1320,7 @@ impl ThreadPane {
         });
         let accent = if !asks.is_done() {
             Some(style::needs_you(cx))
-        } else if !asks.still_running()
-            && !crate::composer_card::done_heading_dropped_for(&self.summary)
-            && !self.summary.waiting_on_work()
-        {
+        } else if !asks.still_running() && !person_waiting && !self.summary.waiting_on_work() {
             Some(style::tick_green(cx))
         } else {
             None
